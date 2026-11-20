@@ -7,11 +7,11 @@ import { afterEach, beforeEach, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { MockExecutor } from '../../executor/mock.js'
 import { btrfsUsageArgs } from '../../parsers/btrfs-usage.js'
-import { LVS_ARGS, VGS_ARGS } from '../../parsers/lvm-report.js'
+import { LVS_ARGS, PVS_ARGS, VGS_ARGS } from '../../parsers/lvm-report.js'
 import { mdadmDetailExportArgs } from '../../parsers/mdadm-detail.js'
 import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
 import { isPvUnderSized, PV_UNDERSIZE_MARGIN_BYTES } from '../ahr-layout.js'
-import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS, ahrPoolHolding, AhrTopologyUnreadableError, buildAhrPoolBriefs, buildAhrWarnings, readAhrPools, withExpansionIntent } from '../ahr-topology.js'
+import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS, ahrPoolHolding, ahrPoolNamed, AhrPoolUnreadableError, ahrTopologyPoolMountedAt, AhrTopologyUnreadableError, allAhrPools, buildAhrPoolBriefs, buildAhrWarnings, readAhrPools, readAhrTopology, withExpansionIntent } from '../ahr-topology.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const fixturesDir = join(__dirname, '../../fixtures/ahr')
@@ -1239,5 +1239,442 @@ describe('ahrPoolHolding — the deepest mountpoint holds', () => {
   it('returns the pool object it was given, unchanged', () => {
     const pool = { name: 'pool-a', mountpoint: '/mnt/a', extra: true }
     assert.equal(ahrPoolHolding('/mnt/a/x.raw', [pool]), pool)
+  })
+})
+
+// ---- ahr.r1 step 5 — readAhrTopology, the per-pool door ---------------------
+// Two ANAS pools in one mdstat: healthyExecutor's `ahr0` plus a second pool
+// `bulk` (one band md125 = bulk-r1, one PV, one LV, mounted) and a foreign
+// md40 beside them. Built as a CHILD of healthyExecutor — the parent's
+// fixtures are never redefined; the child prepends the rows its own world
+// adds. A conf pin names `bulk`, so its unread band is a KNOWN pool's.
+
+describe('readAhrTopology — the per-pool door (ahr.r1 step 5)', () => {
+  const BULK_UUID = '11111111:22222222:33333333:44444444'
+  const FOREIGN_UUID = '99999999:88888888:77777777:66666666'
+  const INJECTED = 'injected by the w2b node pass'
+
+  /** mdstat-clean + bulk's band md125 + the foreign md40. */
+  const TWO_POOL_MDSTAT = loadFixture('mdstat-clean.txt').replace('unused devices: <none>', [
+    'md125 : active raid1 sdf1[1] sde1[0]',
+    '      1048576 blocks super 1.2 [2/2] [UU]',
+    '',
+    'md40 : active raid1 sdy1[1] sdx1[0]',
+    '      1048576 blocks super 1.2 [2/2] [UU]',
+    '',
+    'unused devices: <none>',
+  ].join('\n'))
+
+  function exportOf(devName: string, uuid: string): string {
+    return `MD_LEVEL=raid1\nMD_DEVICES=2\nMD_METADATA=1.2\nMD_UUID=${uuid}\nMD_DEVNAME=${devName}\n`
+  }
+  function detailFails(dev: string) {
+    return { stdout: '', stderr: `mdadm: cannot open /dev/${dev}: ${INJECTED}`, exitCode: 1 }
+  }
+
+  /** One raw row of a captured report, spread into a fixture — never re-typed. */
+  function rawRows(fixture: string, key: 'vg' | 'lv' | 'pv'): Record<string, string>[] {
+    return JSON.parse(loadFixture(fixture)).report[0][key] as Record<string, string>[]
+  }
+  function twoPoolFindmnt(): string {
+    const table = JSON.parse(loadFixture('findmnt-ahr0.json')) as { filesystems: Record<string, string>[] }
+    const poolFs = table.filesystems.find(fs => fs.target.startsWith('/mnt/anas-ahr/'))
+    assert.ok(poolFs)
+    return JSON.stringify({
+      filesystems: [...table.filesystems, { ...poolFs, target: '/mnt/anas-ahr/bulk', source: '/dev/mapper/bulk-bulk--vol' }],
+    })
+  }
+
+  /** The two-pool world with `broken` (or neither) failing its --detail. */
+  function twoPoolExecutor(broken: 'md125' | 'md40' | ''): MockExecutor {
+    const mock = healthyExecutor({ mdstat: TWO_POOL_MDSTAT, findmnt: twoPoolFindmnt() })
+    mock.addFixture({
+      command: '/usr/sbin/mdadm',
+      args: mdadmDetailExportArgs('/dev/md125'),
+      result: broken === 'md125' ? detailFails('md125') : ok(exportOf('bulk-r1', BULK_UUID)),
+    })
+    mock.addFixture({
+      command: '/usr/sbin/mdadm',
+      args: mdadmDetailExportArgs('/dev/md40'),
+      result: broken === 'md40' ? detailFails('md40') : ok(exportOf('backup40', FOREIGN_UUID)),
+    })
+    mock.prependFixture({
+      command: '/usr/sbin/vgs',
+      args: VGS_ARGS,
+      result: ok(JSON.stringify({ report: [{ vg: [...rawRows('lvm-vgs.json', 'vg'), { ...rawRows('lvm-vgs.json', 'vg')[0], vg_name: 'bulk', pv_count: '1' }] }], log: [] })),
+    })
+    mock.prependFixture({
+      command: '/usr/sbin/lvs',
+      args: LVS_ARGS,
+      result: ok(JSON.stringify({ report: [{ lv: [...rawRows('lvm-lvs.json', 'lv'), { ...rawRows('lvm-lvs.json', 'lv')[0], lv_name: 'bulk-vol', vg_name: 'bulk' }] }], log: [] })),
+    })
+    // The parent answers pvs with NO rows (the cr3 M5 shape); the two-pool
+    // world answers with the captured ahr0 rows plus bulk's band PV — and
+    // passing PVS_ARGS makes the exact-args match win over the parent's
+    // command-only fixture.
+    mock.prependFixture({
+      command: '/usr/sbin/pvs',
+      args: [...PVS_ARGS],
+      result: ok(JSON.stringify({ report: [{ pv: [...rawRows('lvm-pvs.json', 'pv'), { ...rawRows('lvm-pvs.json', 'pv')[0], pv_name: '/dev/md125', vg_name: 'bulk' }] }], log: [] })),
+    })
+    return mock
+  }
+
+  /**
+   * No AHR array readable at all: a readable foreign md33 beside an unread
+   * md40, an empty LVM and no mounts — the world in which rows 6-9 still need
+   * the shared reads (a pinned pool could be the only name it can answer).
+   */
+  function noAhrArrayExecutor(): MockExecutor {
+    const mock = new MockExecutor()
+    mock.addFixture({
+      command: '/usr/bin/cat',
+      args: MDSTAT_CAT_ARGS,
+      result: ok([
+        'Personalities : [raid1] ',
+        'md33 : active raid1 sdy1[1] sdx1[0]',
+        '      1048576 blocks super 1.2 [2/2] [UU]',
+        '',
+        'md40 : active raid1 sdz1[1] sdw1[0]',
+        '      1048576 blocks super 1.2 [2/2] [UU]',
+        '',
+        'unused devices: <none>',
+      ].join('\n')),
+    })
+    mock.addFixture({ command: '/usr/sbin/mdadm', args: mdadmDetailExportArgs('/dev/md33'), result: ok(exportOf('backup33', FOREIGN_UUID)) })
+    mock.addFixture({ command: '/usr/sbin/mdadm', args: mdadmDetailExportArgs('/dev/md40'), result: detailFails('md40') })
+    mock.addFixture({ command: '/usr/bin/lsblk', args: AHR_LSBLK_ARGS, result: ok('{"blockdevices":[]}') })
+    mock.addFixture({ command: '/usr/bin/ls', args: ['-la', '/dev/disk/by-id/'], result: ok('') })
+    mock.addFixture({ command: '/usr/sbin/vgs', args: VGS_ARGS, result: ok('{"report":[{"vg":[]}],"log":[]}') })
+    mock.addFixture({ command: '/usr/sbin/lvs', args: LVS_ARGS, result: ok('{"report":[{"lv":[]}],"log":[]}') })
+    mock.addFixture({ command: '/usr/sbin/pvs', args: PVS_ARGS, result: ok('{"report":[{"pv":[]}],"log":[]}') })
+    mock.addFixture({ command: '/usr/bin/findmnt', args: AHR_FINDMNT_ARGS, result: ok('{"filesystems":[]}') })
+    return mock
+  }
+
+  let confDir: string
+  let confPath: string
+  beforeEach(async () => {
+    confDir = await mkdtemp(join(tmpdir(), 'ahrr1-step5-'))
+    confPath = join(confDir, 'mdadm.conf')
+    // ANAS's own record says `bulk` has a band. The pin alone would be
+    // row 9's `pin` hold; case A's PV row makes it the stronger `pv` hold.
+    await writeFile(confPath, `ARRAY /dev/md/bulk-r1 metadata=1.2 UUID=${BULK_UUID}\n`)
+  })
+  afterEach(async () => {
+    await rm(confDir, { recursive: true, force: true })
+  })
+
+  it('nothing unread: both pools read, nothing held, nothing stray', async () => {
+    const t = await readAhrTopology(twoPoolExecutor(''), confPath)
+    assert.deepEqual(t.pools.map(p => p.name), ['ahr0', 'bulk'])
+    assert.deepEqual(t.unreadable, [])
+    assert.deepEqual(t.strays, [])
+    assert.equal(allAhrPools(t), t.pools)
+  })
+
+  it('bulk unread by PV: ahr0 is still read, bulk is held with cause pv and known', async () => {
+    const t = await readAhrTopology(twoPoolExecutor('md125'), confPath)
+    assert.deepEqual(t.pools.map(p => p.name), ['ahr0'])
+    assert.equal(t.unreadable.length, 1)
+    const bulk = t.unreadable[0]
+    assert.equal(bulk.name, 'bulk')
+    assert.equal(bulk.cause, 'pv')
+    assert.equal(bulk.known, true)
+    assert.deepEqual(bulk.unread.map(u => u.mdstat.kernelName), ['md125'])
+    // The mount comes from the SAME location rule the builder uses (step 4).
+    assert.equal(bulk.mountpoint, '/mnt/anas-ahr/bulk')
+    assert.deepEqual(t.strays, [])
+  })
+
+  it('the per-pool sentence, verbatim, for cause pv', async () => {
+    const t = await readAhrTopology(twoPoolExecutor('md125'), confPath)
+    const err = t.unreadable[0].error
+    assert.ok(err instanceof AhrPoolUnreadableError)
+    assert.ok(err instanceof AhrTopologyUnreadableError, 'the base class keeps every existing 503')
+    assert.equal(err.pool, 'bulk')
+    assert.equal(
+      err.message,
+      'AHR pool \'bulk\' could not be read: mdadm --detail --export /dev/md125 exited 1 (mdadm: cannot open /dev/md125: injected by the w2b node pass), and /dev/md125 is in its volume group. Every AHR pool that is listed was read in full. Run mdadm --detail /dev/md125 on the node to see the array, then refresh.',
+    )
+  })
+
+  it('the sentence for cause unknown-pv: a PV of its VG that no read accounts for', async () => {
+    const mock = twoPoolExecutor('md125')
+    const rows = rawRows('lvm-pvs.json', 'pv')
+    mock.prependFixture({
+      command: '/usr/sbin/pvs',
+      args: [...PVS_ARGS],
+      result: ok(JSON.stringify({ report: [{ pv: [...rows, { ...rows[0], pv_name: '[unknown]', vg_name: 'bulk' }] }], log: [] })),
+    })
+    const t = await readAhrTopology(mock, confPath)
+    assert.equal(t.unreadable[0].cause, 'unknown-pv')
+    assert.equal(
+      t.unreadable[0].error.message,
+      'AHR pool \'bulk\' could not be read: mdadm --detail --export /dev/md125 exited 1 (mdadm: cannot open /dev/md125: injected by the w2b node pass), and its volume group has a physical volume that no array ANAS could read accounts for. Every AHR pool that is listed was read in full. Run mdadm --detail /dev/md125 on the node to see the array, then refresh.',
+    )
+  })
+
+  it('the sentence for cause no-pv: a VG with no PV rows at all', async () => {
+    const mock = twoPoolExecutor('md125')
+    mock.prependFixture({
+      command: '/usr/sbin/pvs',
+      args: [...PVS_ARGS],
+      result: ok(JSON.stringify({ report: [{ pv: rawRows('lvm-pvs.json', 'pv') }], log: [] })),
+    })
+    const t = await readAhrTopology(mock, confPath)
+    assert.equal(t.unreadable[0].cause, 'no-pv')
+    assert.equal(
+      t.unreadable[0].error.message,
+      'AHR pool \'bulk\' could not be read: mdadm --detail --export /dev/md125 exited 1 (mdadm: cannot open /dev/md125: injected by the w2b node pass), and LVM lists no physical volume for its volume group. Every AHR pool that is listed was read in full. Run mdadm --detail /dev/md125 on the node to see the array, then refresh.',
+    )
+  })
+
+  it('the sentence for cause pin: a pinned array this read did not find', async () => {
+    const mediaConf = join(confDir, 'media.conf')
+    await writeFile(mediaConf, 'ARRAY /dev/md/media-r1 metadata=1.2 UUID=aaaaaaaa:bbbbbbbb:cccccccc:dddddddd\n')
+    const t = await readAhrTopology(noAhrArrayExecutor(), mediaConf)
+    assert.equal(t.unreadable[0].cause, 'pin')
+    assert.equal(
+      t.unreadable[0].error.message,
+      'AHR pool \'media\' could not be read: mdadm --detail --export /dev/md40 exited 1 (mdadm: cannot open /dev/md40: injected by the w2b node pass), and mdadm.conf pins an array for it that this read did not find. Every AHR pool that is listed was read in full. Run mdadm --detail /dev/md40 on the node to see the array, then refresh.',
+    )
+  })
+
+  it('the sentence for known:false names the volume group and never calls it an AHR pool', async () => {
+    const mock = healthyExecutor({
+      mdstat: loadFixture('mdstat-clean.txt').replace('unused devices: <none>', 'md0 : active raid1 sda2[1] sdb2[0]\n      1048576 blocks super 1.2 [2/2] [UU]\n\nunused devices: <none>'),
+    })
+    mock.addFixture({ command: '/usr/sbin/mdadm', args: mdadmDetailExportArgs('/dev/md0'), result: detailFails('md0') })
+    const vg = rawRows('lvm-vgs.json', 'vg')[0]
+    const pv = rawRows('lvm-pvs.json', 'pv')[0]
+    mock.prependFixture({ command: '/usr/sbin/vgs', args: VGS_ARGS, result: ok(JSON.stringify({ report: [{ vg: [...rawRows('lvm-vgs.json', 'vg'), { ...vg, vg_name: 'pve' }] }], log: [] })) })
+    mock.prependFixture({ command: '/usr/sbin/pvs', args: [...PVS_ARGS], result: ok(JSON.stringify({ report: [{ pv: [...rawRows('lvm-pvs.json', 'pv'), { ...pv, pv_name: '/dev/md0', vg_name: 'pve' }] }], log: [] })) })
+    const emptyConf = join(confDir, 'empty.conf')
+    await writeFile(emptyConf, '')
+    const t = await readAhrTopology(mock, emptyConf)
+    assert.equal(t.unreadable[0].name, 'pve')
+    assert.equal(t.unreadable[0].known, false)
+    assert.equal(
+      t.unreadable[0].error.message,
+      'The volume group \'pve\' may be an AHR pool that could not be read: mdadm --detail --export /dev/md0 exited 1 (mdadm: cannot open /dev/md0: injected by the w2b node pass), and /dev/md0 is in its volume group. Every AHR pool that is listed was read in full. Run mdadm --detail /dev/md0 on the node to see the array, then refresh.',
+    )
+  })
+
+  it('the sentence for several unread arrays names them all, stderr of the first', async () => {
+    const mock = twoPoolExecutor('md125')
+    // md40 also fails its detail; bulk's PV row is [unknown], so the cause
+    // is not pv and the several-arrays form is the one used.
+    mock.prependFixture({ command: '/usr/sbin/mdadm', args: mdadmDetailExportArgs('/dev/md40'), result: detailFails('md40') })
+    const rows = rawRows('lvm-pvs.json', 'pv')
+    mock.prependFixture({
+      command: '/usr/sbin/pvs',
+      args: [...PVS_ARGS],
+      result: ok(JSON.stringify({ report: [{ pv: [...rows, { ...rows[0], pv_name: '[unknown]', vg_name: 'bulk' }] }], log: [] })),
+    })
+    const t = await readAhrTopology(mock, confPath)
+    assert.equal(t.unreadable[0].cause, 'unknown-pv')
+    assert.deepEqual(t.unreadable[0].unread.map(u => u.mdstat.kernelName), ['md125', 'md40'])
+    assert.equal(
+      t.unreadable[0].error.message,
+      'AHR pool \'bulk\' could not be read: mdadm --detail --export exited non-zero for /dev/md125, /dev/md40 (mdadm: cannot open /dev/md125: injected by the w2b node pass), and its volume group has a physical volume that no array ANAS could read accounts for. Every AHR pool that is listed was read in full. Run mdadm --detail /dev/md125 on the node to see the array, then refresh.',
+    )
+  })
+
+  it('readAhrPools keeps today’s throw, byte for byte: plain class, first unread array', async () => {
+    await assert.rejects(
+      readAhrPools(twoPoolExecutor('md125'), confPath),
+      (err: unknown) => {
+        assert.ok(err instanceof AhrTopologyUnreadableError)
+        assert.equal(err instanceof AhrPoolUnreadableError, false, 'the strict door never reports the per-pool subclass')
+        assert.equal(err.command, 'mdadm --detail --export /dev/md125')
+        assert.equal(err.exitCode, 1)
+        assert.equal(
+          err.message,
+          'the AHR topology could not be read (mdadm --detail --export /dev/md125 exited 1: mdadm: cannot open /dev/md125: injected by the w2b node pass)',
+        )
+        return true
+      },
+    )
+  })
+
+  it('an unread array no pool name explains is a stray: every pool is still read, allAhrPools stays strict', async () => {
+    const t = await readAhrTopology(twoPoolExecutor('md40'), confPath)
+    assert.deepEqual(t.pools.map(p => p.name), ['ahr0', 'bulk'])
+    assert.deepEqual(t.unreadable, [])
+    assert.deepEqual(t.strays.map(s => s.mdstat.kernelName), ['md40'])
+    assert.throws(
+      () => allAhrPools(t),
+      (err: unknown) => {
+        assert.ok(err instanceof AhrTopologyUnreadableError)
+        assert.equal(err instanceof AhrPoolUnreadableError, false)
+        assert.match(err.command, /\/dev\/md40/)
+        return true
+      },
+    )
+  })
+
+  it('ahrPoolNamed: the read pool answers, the held pool throws its own error, an unknown name is null', async () => {
+    const t = await readAhrTopology(twoPoolExecutor('md125'), confPath)
+    assert.equal(ahrPoolNamed(t, 'ahr0'), t.pools[0])
+    assert.throws(() => ahrPoolNamed(t, 'bulk'), (err: unknown) => {
+      assert.ok(err instanceof AhrPoolUnreadableError)
+      assert.equal(err.pool, 'bulk')
+      return true
+    })
+    assert.equal(ahrPoolNamed(t, 'nope'), null)
+  })
+
+  it('ahrTopologyPoolMountedAt: a held pool mounted here throws instead of answering null', async () => {
+    const t = await readAhrTopology(twoPoolExecutor('md125'), confPath)
+    assert.equal(ahrTopologyPoolMountedAt(t, '/mnt/anas-ahr/ahr0'), t.pools[0])
+    assert.throws(() => ahrTopologyPoolMountedAt(t, '/mnt/anas-ahr/bulk'), AhrPoolUnreadableError)
+    assert.equal(ahrTopologyPoolMountedAt(t, '/mnt/elsewhere'), null)
+  })
+
+  // ---- ahr.r1 step 2 — the helpers' fail-closed edges (probe 2's cases) ----
+
+  it('D3: a stray is not "proven absent" — a name neither built nor held throws the stray’s error', async () => {
+    const t = await readAhrTopology(twoPoolExecutor('md40'), confPath)
+    assert.deepEqual(t.pools.map(p => p.name), ['ahr0', 'bulk'])
+    assert.deepEqual(t.strays.map(s => s.mdstat.kernelName), ['md40'])
+    // The built pools still answer by name.
+    assert.equal(ahrPoolNamed(t, 'ahr0'), t.pools[0])
+    assert.equal(ahrPoolNamed(t, 'bulk'), t.pools[1])
+    // An unread array no pool name explains could be ANY unproven name.
+    assert.throws(() => ahrPoolNamed(t, 'tank'), (err: unknown) => {
+      assert.ok(err instanceof AhrTopologyUnreadableError)
+      assert.equal(err instanceof AhrPoolUnreadableError, false)
+      assert.equal(err.command, 'mdadm --detail --export /dev/md40')
+      return true
+    })
+  })
+
+  it('a stray is not "nothing mounted here" either — a built pool\'s mount answers, any other mount throws the stray\'s error', async () => {
+    const t = await readAhrTopology(twoPoolExecutor('md40'), confPath)
+    assert.equal(ahrTopologyPoolMountedAt(t, t.pools[0]!.mountpoint), t.pools[0])
+    assert.throws(() => ahrTopologyPoolMountedAt(t, '/mnt/anas-ahr/tank'), (err: unknown) => {
+      assert.ok(err instanceof AhrTopologyUnreadableError)
+      assert.equal(err.command, 'mdadm --detail --export /dev/md40')
+      return true
+    })
+  })
+
+  it('D4: mount spelling is configPathKey — a trailing slash names the same mount', async () => {
+    const t = await readAhrTopology(twoPoolExecutor('md125'), confPath)
+    assert.throws(() => ahrTopologyPoolMountedAt(t, '/mnt/anas-ahr/bulk/'), AhrPoolUnreadableError)
+    assert.equal(ahrTopologyPoolMountedAt(t, '/mnt/anas-ahr/ahr0/'), t.pools[0])
+  })
+
+  it('D5: a mount table that could not be read is UNKNOWN, not "not mounted" — every mount refuses', async () => {
+    const mock = twoPoolExecutor('md125')
+    mock.prependFixture({ command: '/usr/bin/findmnt', args: AHR_FINDMNT_ARGS, result: { stdout: '', stderr: 'findmnt: failed', exitCode: 1 } })
+    const t = await readAhrTopology(mock, confPath)
+    assert.equal(t.mountsKnown, false)
+    assert.equal(t.unreadable[0].mountpoint, null)
+    // The held pool's mount is unknown, so no mount can be called clear of it.
+    assert.throws(() => ahrTopologyPoolMountedAt(t, '/mnt/anas-ahr/bulk'), AhrPoolUnreadableError)
+    assert.throws(() => ahrTopologyPoolMountedAt(t, '/mnt/somewhere-else'), AhrPoolUnreadableError)
+    // A readable pool's own mount still answers while the table was read.
+    const readable = await readAhrTopology(twoPoolExecutor(''), confPath)
+    assert.equal(readable.mountsKnown, true)
+    assert.equal(ahrTopologyPoolMountedAt(readable, '/mnt/anas-ahr/bulk'), readable.pools[1])
+  })
+
+  it('no readable AHR array and one unread: the per-pool door reaches the shared reads', async () => {
+    // Rows 6-9 need vgs/pvs/conf — the early `return []` for "no AHR names"
+    // must not fire while an array is unread (a `media` pool pinned in the
+    // conf is exactly the pool this world can still name).
+    const mediaConf = join(confDir, 'media.conf')
+    await writeFile(mediaConf, 'ARRAY /dev/md/media-r1 metadata=1.2 UUID=aaaaaaaa:bbbbbbbb:cccccccc:dddddddd\n')
+    const mock = noAhrArrayExecutor()
+    const t = await readAhrTopology(mock, mediaConf)
+    // The proof is in the calls: the door reached the shared batch instead
+    // of answering `[]` from the early return.
+    assert.equal(mock.calls.some(c => c.command === '/usr/sbin/vgs'), true)
+    assert.equal(mock.calls.some(c => c.command === '/usr/sbin/pvs'), true)
+    assert.deepEqual(t.pools, [])
+    // The conf's pin is the one name this world can answer: media holds the
+    // unread md40 (row 9), so the array is not a stray.
+    assert.deepEqual(t.unreadable.map(u => [u.name, u.cause, u.known]), [['media', 'pin', true]])
+    assert.deepEqual(t.strays, [])
+  })
+
+  // ---- ahr.r1 step 1 — the strict door throws the unread array's own error
+  // BEFORE any later read (probe 1's five failing cases, D1 + D2). A failing
+  // disk is exactly when a second read hangs, so the door must not spend a
+  // batch read (or hit a spawn failure) on an answer it will discard.
+
+  const md125Error = (err: unknown): true => {
+    assert.ok(err instanceof AhrTopologyUnreadableError)
+    assert.equal(err instanceof AhrPoolUnreadableError, false, 'the strict door never reports the per-pool subclass')
+    assert.equal(err.command, 'mdadm --detail --export /dev/md125')
+    assert.equal(err.exitCode, 1)
+    assert.equal(err.stderr, `mdadm: cannot open /dev/md125: ${INJECTED}`)
+    return true
+  }
+  const md40Error = (err: unknown): true => {
+    assert.ok(err instanceof AhrTopologyUnreadableError)
+    assert.equal(err.command, 'mdadm --detail --export /dev/md40')
+    assert.equal(err.exitCode, 1)
+    return true
+  }
+  /** The batch reads the strict door must not make while an array is unread. */
+  const BATCH = ['/usr/bin/lsblk', '/usr/sbin/vgs', '/usr/sbin/lvs', '/usr/sbin/pvs', '/usr/bin/findmnt', '/usr/bin/btrfs']
+
+  it('D1: detail fails AND the conf exists but is unreadable → still the detail error, no batch read', async () => {
+    const mock = twoPoolExecutor('md125')
+    await assert.rejects(readAhrPools(mock, confDir), md125Error)
+    assert.deepEqual(mock.calls.filter(c => BATCH.includes(c.command)), [])
+  })
+
+  it('D2: a foreign unread array only AND the conf unreadable → still the detail error, no batch read', async () => {
+    const mock = noAhrArrayExecutor()
+    await assert.rejects(readAhrPools(mock, confDir), md40Error)
+    assert.deepEqual(mock.calls.filter(c => BATCH.includes(c.command)), [])
+  })
+
+  it('D1: detail fails AND lsblk times out → still the detail error, never the lsblk timeout', async () => {
+    const mock = twoPoolExecutor('md125')
+    mock.prependFixture({ command: '/usr/bin/lsblk', args: AHR_LSBLK_ARGS, timesOut: {} })
+    await assert.rejects(readAhrPools(mock, confPath), md125Error)
+    assert.equal(mock.calls.some(c => c.command === '/usr/bin/lsblk'), false)
+  })
+
+  it('D1: detail fails AND the vgs spawn throws → still the detail error, never the spawn error', async () => {
+    const mock = twoPoolExecutor('md125')
+    mock.prependFixture({ command: '/usr/sbin/vgs', args: VGS_ARGS, throws: new Error('spawn /usr/sbin/vgs EACCES') })
+    await assert.rejects(readAhrPools(mock, confPath), md125Error)
+    assert.equal(mock.calls.some(c => c.command === '/usr/sbin/vgs'), false)
+  })
+
+  it('D1: bulk detail fails AND a READABLE pool’s btrfs usage spawn throws → still the detail error', async () => {
+    const mock = twoPoolExecutor('md125')
+    mock.prependFixture({ command: '/usr/bin/btrfs', throws: new Error('spawn /usr/bin/btrfs EACCES') })
+    await assert.rejects(readAhrPools(mock, confPath), md125Error)
+    assert.equal(mock.calls.some(c => c.command === '/usr/bin/btrfs'), false)
+  })
+
+  it('row 5: an unreadable mdadm.conf while an array is unread quotes the real file read, not a command exit', async () => {
+    // confDir is a DIRECTORY: the conf exists but cannot be read — the one
+    // strict-read null. "No pins" here would let a held pool vanish, so
+    // while an array is unread the read itself is the failure (fail closed).
+    await assert.rejects(
+      readAhrTopology(twoPoolExecutor('md125'), confDir),
+      (err: unknown) => {
+        assert.ok(err instanceof AhrTopologyUnreadableError)
+        assert.equal(err instanceof AhrPoolUnreadableError, false)
+        // The command carries the GROUNDED PATH to what could not be read
+        // (here the override as given), and the sentence quotes the file
+        // read's own failure — no command ran, so it never says "exited".
+        assert.equal(err.command, `read ${confDir}`)
+        assert.equal(err.exitCode, 0, 'no command ran; nothing reads this field')
+        assert.match(err.message, /EISDIR/)
+        assert.ok(err.message.includes(confDir))
+        assert.match(err.message, /\/dev\/md125/)
+        assert.doesNotMatch(err.message, /exited/)
+        return true
+      },
+    )
   })
 })

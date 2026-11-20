@@ -6,18 +6,19 @@ import type { MdadmDetailExport } from '../parsers/mdadm-detail.js'
 import type { MdstatArray } from '../parsers/mdstat.js'
 import { PoolName } from '@anas/shared'
 import { parsePvsReport, parseVgsReport, PVS_ARGS, VGS_ARGS } from '../parsers/lvm-report.js'
-import { getArrays, parseMdadmConfDoc } from '../parsers/mdadm-conf.js'
-import { matchAhrArrayName, mdadmDetailExportArgs, mdadmExamineExportArgs, parseMdadmDetailExport } from '../parsers/mdadm-detail.js'
-import { MDSTAT_CAT_ARGS, parseMdstat } from '../parsers/mdstat.js'
+import { parseMdadmConfDoc } from '../parsers/mdadm-conf.js'
+import { matchAhrArrayName, mdadmExamineExportArgs, parseMdadmDetailExport } from '../parsers/mdadm-detail.js'
 import { isMdPvName, matchCachePartitionLabel, poolOfCacheLabel, UNKNOWN_PV_NAME } from './ahr-cache-state.js'
 import { matchPartitionLabel } from './ahr-geometry.js'
-import { ahrArrayLinePool, DEFAULT_MDADM_CONF } from './ahr-mdadm-conf.js'
-// A runtime import cycle (ahr-topology imports this module too): safe, because
-// neither module touches the other's bindings at load time — the class is only
-// constructed inside readNamedMdArrays, long after both modules evaluated.
-import { AhrTopologyUnreadableError } from './ahr-topology.js'
+// The md read, its error and the md UUID / pin / PV-name facts moved to
+// ahr-md.ts (ahr.r1), which imports neither this module nor ahr-topology.
+// They are re-exported below so no other file's import changes.
+import { AhrTopologyUnreadableError, canonicalMdUuid, normalizeMdUuid, pinnedUuids, poolPvNames, readMdArrays, readMdstat } from './ahr-md.js'
+import { DEFAULT_MDADM_CONF } from './ahr-mdadm-conf.js'
 import { readConfig } from './config-writer.js'
 import { BLKID_AMBIVALENT, BLKID_FOUND, BLKID_NOTHING, blkidContentSignatures } from './partition-device.js'
+
+export { canonicalMdUuid, normalizeMdUuid, pinnedUuids, poolPvNames }
 
 /**
  * "Is this array / partition / slice OURS?" — the ONE answer every AHR verb
@@ -56,7 +57,6 @@ import { BLKID_AMBIVALENT, BLKID_FOUND, BLKID_NOTHING, blkidContentSignatures } 
  * written for, and {@link isIntentStale} compares them — nothing new is stored.
  */
 
-const CAT = '/usr/bin/cat'
 const MDADM = '/usr/sbin/mdadm'
 const PVS = '/usr/sbin/pvs'
 const VGS = '/usr/sbin/vgs'
@@ -65,35 +65,6 @@ const BLKID = '/usr/sbin/blkid'
 
 /** Labels only — the occupancy check needs nothing else from the tree. */
 const LSBLK_LABEL_ARGS = ['-J', '-o', 'NAME,PARTLABEL']
-
-/** mdadm UUID: four colon-separated groups of eight hex digits. */
-const MD_UUID_RE = /^[0-9a-f]{8}(?::[0-9a-f]{8}){3}$/i
-
-/**
- * coreutils cat's line for an ABSENT /proc/mdstat — the one failed read that is
- * honestly "no md arrays" (cr.33e). The twin of `CAT_MISSING_RE` in
- * ahr-topology.ts (not exported there); the two must say the same.
- */
-const MDSTAT_MISSING_RE = /No such file or directory/
-/**
- * The mdstat read runs in the C locale (cr3.followup, as readAhrPools'):
- * {@link MDSTAT_MISSING_RE} reads `cat`'s English strerror text, and a daemon
- * under a localized LANG would read "no md stack" as an unreadable topology.
- */
-const MDSTAT_READ_OPTS = { env: { LC_ALL: 'C' } }
-
-/** mdadm UUIDs compare case-insensitively; the canonical form is lowercase. */
-export function normalizeMdUuid(uuid: string): string {
-  return uuid.trim().toLowerCase()
-}
-
-/** The canonical (lowercase) form of a well-formed md UUID, else null. */
-export function canonicalMdUuid(uuid: string | null | undefined): string | null {
-  if (typeof uuid !== 'string')
-    return null
-  const u = normalizeMdUuid(uuid)
-  return MD_UUID_RE.test(u) ? u : null
-}
 
 /** The mdadm.conf the daemon edits (explicit > ANAS_MDADM_CONF > Debian default). */
 export function resolveMdadmConfPath(override?: string): string {
@@ -105,17 +76,27 @@ export async function readMdadmConfDoc(path?: string): Promise<MdadmConfDoc> {
   return parseMdadmConfDoc(await readConfig(resolveMdadmConfPath(path)).catch(() => ''))
 }
 
+/** The strict conf read's outcome — see {@link readMdadmConfDocStrict}. */
+export interface StrictMdadmConfRead {
+  /** The parsed conf, or null when an EXISTING conf could not be read. */
+  doc: MdadmConfDoc | null
+  /** Why `doc` is null — the `readConfig` rejection, kept so a caller can quote it. */
+  failure: unknown
+}
+
 /**
  * Read + parse mdadm.conf STRICTLY (cr3 review2 2): null when it exists but
  * cannot be read; an ABSENT conf is honestly no pins. For the questions where
- * "no pins" is not the safe answer — how many bands a pool has.
+ * "no pins" is not the safe answer — how many bands a pool has, and whether a
+ * pool the read could not see may vanish (ahr.r1 row 5). The rejection is
+ * returned rather than thrown away: the row-5 sentence quotes it.
  */
-export async function readMdadmConfDocStrict(path?: string): Promise<MdadmConfDoc | null> {
+export async function readMdadmConfDocStrict(path?: string): Promise<StrictMdadmConfRead> {
   try {
-    return parseMdadmConfDoc(await readConfig(resolveMdadmConfPath(path)))
+    return { doc: parseMdadmConfDoc(await readConfig(resolveMdadmConfPath(path))), failure: null }
   }
-  catch {
-    return null
+  catch (err) {
+    return { doc: null, failure: err }
   }
 }
 
@@ -135,28 +116,7 @@ export function poolBandCount(pool: string, arraysSeen: number, confDoc: MdadmCo
 
 /** {@link poolBandCount} with its own strict conf read. */
 export async function readPoolBandCount(pool: string, arraysSeen: number, mdadmConfPath?: string): Promise<number | null> {
-  return poolBandCount(pool, arraysSeen, await readMdadmConfDocStrict(mdadmConfPath))
-}
-
-/**
- * The md UUIDs pinned for `pool` — every ARRAY line whose device is
- * `/dev/md/<pool>-r<N>` (the form ANAS writes) or whose `name=` is
- * `<pool>-r<N>` (homehost-tolerant). Foreign ARRAY lines are never counted.
- */
-export function pinnedUuids(doc: MdadmConfDoc, pool: string): Set<string> {
-  const out = new Set<string>()
-  for (const a of getArrays(doc)) {
-    if (a.uuid === undefined)
-      continue
-    if (ahrArrayLinePool(a) === pool)
-      out.add(normalizeMdUuid(a.uuid))
-  }
-  return out
-}
-
-/** Names (as LVM reports them) of every PV in the VG named `pool`. */
-export function poolPvNames(pvs: LvmPv[], pool: string): Set<string> {
-  return new Set(pvs.filter(p => p.vgName === pool).map(p => p.name))
+  return poolBandCount(pool, arraysSeen, (await readMdadmConfDocStrict(mdadmConfPath)).doc)
 }
 
 /** The facts the ownership rule reads about one live `<pool>-r<N>`-named array. */
@@ -231,26 +191,18 @@ export interface NamedMdArray {
  * line) is the one failed read that is honestly no arrays (cr.33e).
  */
 export async function readNamedMdArrays(executor: CommandExecutor, mdstatText?: string): Promise<NamedMdArray[]> {
-  let text = mdstatText
-  if (text === undefined) {
-    const mdstatRes = await executor.exec(CAT, MDSTAT_CAT_ARGS, MDSTAT_READ_OPTS)
-    if (mdstatRes.exitCode !== 0) {
-      if (MDSTAT_MISSING_RE.test(mdstatRes.stderr))
-        return []
-      throw new AhrTopologyUnreadableError('cat /proc/mdstat', mdstatRes.exitCode, mdstatRes.stderr)
-    }
-    text = mdstatRes.stdout
-  }
+  // The ONE md read (ahr.r1 — ahr-md.ts `readMdArrays`), composed strictly:
+  // the first array in mdstat order whose detail could not be read fails the
+  // read with that array's error, exactly as the inline loop threw before.
+  const { read, unread } = await readMdArrays(executor, mdstatText)
+  if (unread.length > 0)
+    throw unread[0].error
   const out: NamedMdArray[] = []
-  for (const md of parseMdstat(text)) {
-    const res = await executor.exec(MDADM, mdadmDetailExportArgs(`/dev/${md.kernelName}`))
-    if (res.exitCode !== 0)
-      throw new AhrTopologyUnreadableError(`mdadm --detail --export /dev/${md.kernelName}`, res.exitCode, res.stderr)
-    const detail = parseMdadmDetailExport(res.stdout)
+  for (const { mdstat, detail } of read) {
     const named = matchAhrArrayName(detail.name ?? detail.devName ?? '')
     if (!named)
       continue
-    out.push({ ...named, kernelName: md.kernelName, uuid: detail.uuid, mdstat: md, detail })
+    out.push({ ...named, kernelName: mdstat.kernelName, uuid: detail.uuid, mdstat, detail })
   }
   return out
 }
@@ -807,8 +759,19 @@ export async function ahrNameOccupancy(
   opts: { mdadmConfPath?: string } = {},
 ): Promise<string[]> {
   const reasons: string[] = []
-  const mdstatRes = await executor.exec(CAT, MDSTAT_CAT_ARGS)
-  if (mdstatRes.exitCode !== 0) {
+  // The ONE mdstat read (ahr.r1). This door answers EVERY failed read with
+  // its own fail-closed reason (H6): the ABSENT file the owner reports as
+  // null, and a read that could not see it as a throw — either way the
+  // create must not proceed on guesswork.
+  let mdstatText: string | null = null
+  try {
+    mdstatText = await readMdstat(executor)
+  }
+  catch (err) {
+    if (!(err instanceof AhrTopologyUnreadableError))
+      throw err
+  }
+  if (mdstatText === null) {
     reasons.push('cannot read /proc/mdstat — the name cannot be confirmed free')
   }
   else {
@@ -816,7 +779,7 @@ export async function ahrNameOccupancy(
     // name — the name cannot be confirmed free (fail closed per source).
     let named: NamedMdArray[] | null = null
     try {
-      named = await readNamedMdArrays(executor, mdstatRes.stdout)
+      named = await readNamedMdArrays(executor, mdstatText)
     }
     catch (err) {
       if (!(err instanceof AhrTopologyUnreadableError))
