@@ -804,6 +804,21 @@ export function liveSessionsAtRunRefusal(iqn: string, sessions: { initiatorIqn: 
 // The run
 // ---------------------------------------------------------------------------
 
+/**
+ * The writing shape of the LUN a restore's `reverify` returned (story own.4
+ * (f)). The restore's door admits only a ZFS volume or an image file
+ * (`backing-not-restorable`), asked again by that same `reverify` before the
+ * target is disabled — so any other kind here is a broken invariant, and it
+ * throws rather than being mapped to `file` and streamed somewhere the door
+ * never vouched for.
+ */
+function imageRestoreKind(lun: IscsiLun): 'zvol' | 'file' {
+  if (lun.kind === 'zvol' || lun.kind === 'file')
+    return lun.kind
+  throw new Error(`unreachable: LUN ${lun.index} was re-read as '${lun.kind}' backing for a restore whose door `
+    + 'admits only a ZFS volume or an image file')
+}
+
 export interface ImageRestoreDeps {
   repo: BackupRepo
   secret: string
@@ -889,9 +904,16 @@ export async function runImageRestore(
   deps: ImageRestoreDeps,
   updateProgress: (message: string) => void,
 ): Promise<BackupImageRestoreResult> {
-  const { target, lun } = deps
-  const kind = lun.kind === 'zvol' ? 'zvol' : 'file'
-  const streamTarget = restoreStreamTarget(lun.backingPath, kind)
+  // The target, like the LUN below, is the one `reverify` re-read once the
+  // locked section has run: the disable and the re-enable address the same
+  // TPG, the one the tree holds when the job acts.
+  let target = deps.target
+  // own.4 (f): the LUN this job acts on is the one its `reverify` (under the
+  // iSCSI lock, below) re-read and re-proved — serial, backstore, backing path
+  // and served device, at the same index — never the request's. Its KIND
+  // decides how the image is written and its PATH is the stream target, so
+  // both are taken from that read (below), not from `deps.lun`.
+  let lun = deps.lun
   const warnings: string[] = []
 
   let disabledByUs = false
@@ -926,13 +948,22 @@ export async function runImageRestore(
   // and the act on it. The refusal is thrown from INSIDE the lock, before the
   // `try`, so a job that stops here has disabled nothing and has no `finally`
   // to unwind — the target is bit-for-bit as the job found it.
-  await withIscsiLock(async () => {
+  const proven = await withIscsiLock(async () => {
     // ident.2 (audit #10): the LUN itself, not just its sessions. The request
     // proved serial, path, served device and size; a queued job re-proves all
     // four before it disables anything, so a LUN re-created at the index or a
     // volume re-created at the path is refused with nothing touched.
     updateProgress(`re-reading LUN ${lun.index} of ${target.iqn} - serial, backing path, served device and size must be unchanged`)
     const now = await deps.reverify()
+    // own.4 (f): from here on this job works on the LUN it just re-proved —
+    // its kind decides how the image is written, its path is the stream
+    // target, and anything reading the object's size names ITS dataset. A
+    // kind that is neither a zvol nor a file throws HERE, before the disable:
+    // the reverify's gate list refuses it with the request's sentence, so it
+    // is unreachable — and it is never quietly written as a file.
+    target = now.target
+    lun = now.lun
+    const writeKind = imageRestoreKind(lun)
     if (now.size === null || now.size !== deps.imageSize) {
       throw new Error(`${lun.backingPath} is ${now.size === null ? 'of unknown size' : `${now.size} bytes`} now, not the `
         + `${deps.imageSize} bytes the restore was accepted for - the backing object changed while the job waited. `
@@ -973,13 +1004,17 @@ export async function runImageRestore(
         `disabling iSCSI target ${target.iqn} for the duration of the restore `
         + `(the whole target goes offline, not just LUN ${lun.index})`,
       )
-      await setIscsiTargetState(deps.mutate, now.target, 'disable')
+      await setIscsiTargetState(deps.mutate, target, 'disable')
       disabledByUs = true
     }
     else {
       updateProgress(`iSCSI target ${target.iqn} is already disabled - left as found`)
     }
+    return { kind: writeKind, path: lun.backingPath }
   })
+  // How the image is written, from the LUN the locked section just proved.
+  const { kind } = proven
+  const streamTarget = restoreStreamTarget(proven.path, kind)
 
   const mark = writingMark({ repo: deps.repo.name, ...(deps.namespace ? { namespace: deps.namespace } : {}), snapshot: deps.snapshot, archive: deps.archive })
   // Set when the target must stay disabled although nothing partial was

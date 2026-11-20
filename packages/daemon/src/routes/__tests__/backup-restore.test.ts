@@ -5,7 +5,7 @@ import type { LockClaim } from '../../jobs/locks.js'
 import type { JobQueue } from '../../jobs/queue.js'
 import assert from 'node:assert/strict'
 import { constants, readFileSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
@@ -470,8 +470,13 @@ describe('POST /v1/backup/restore — the whole-image LUN restore (backup2.7)', 
   /** TYPED, as in iscsi-backing-locks.test.ts: the gtiscsi pool's guid. */
   const GTISCSI_POOL_GUID = '7395061128366427419'
 
-  /** The image LUN's world: the extended manifest, the real sparse file, the re-pointed table. */
-  async function serveImageLun(): Promise<{ imageDir: string, imagePath: string }> {
+  /**
+   * The image LUN's world: the extended manifest, the real sparse file, the
+   * re-pointed table. `backingPresent: ''` drops the backing-existence seam so
+   * a path answers from the REAL stat (own.4 (f): a backing deleted while the
+   * job waited must read as gone); `deviceStat` re-points the served device.
+   */
+  async function serveImageLun(opts: { backingPresent?: string, deviceStat?: string } = {}): Promise<{ imageDir: string, imagePath: string }> {
     const imageDir = join(dir, 'gtiscsi', 'images')
     const imagePath = join(imageDir, 'lun2.raw')
     await mkdir(imageDir, { recursive: true })
@@ -485,8 +490,8 @@ describe('POST /v1/backup/restore — the whole-image LUN restore (backup2.7)', 
     await serve({
       manifest: anasManifest({ fileLunPath: imagePath }),
       saveconfigText: anasSaveconfig(false, imagePath),
-      backingPresent: `${ZVOL_PATH}:${imagePath}`,
-      deviceStat: `${ZVOL_PATH}=230:16;${imagePath}=file:66306:4242`,
+      backingPresent: opts.backingPresent ?? `${ZVOL_PATH}:${imagePath}`,
+      deviceStat: opts.deviceStat ?? `${ZVOL_PATH}=230:16;${imagePath}=file:66306:4242`,
     })
     const mock = mockOf()
     const mounts = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../../fixtures/backup/findmnt-nested.json'), 'utf-8')
@@ -2805,5 +2810,219 @@ describe('POST /v1/backup/restore — the whole-image LUN restore (backup2.7)', 
     assert.equal(job.status, 'failed')
     assert.equal(job.error?.code, 'IDENTITY_MISMATCH')
     assert.match(job.error!.message, /is not the one that was confirmed \(.* at the confirmation, .* now\) — nothing was done; confirm again$/)
+  })
+
+  // --- own.4 (f): the job asks the door's gates again, and acts on what it read
+  //
+  // The restore's refusals are ONE gate list (services/iscsi-guard.ts
+  // `imageRestoreGates`), asked at the request, again when the queue starts
+  // the job, and again under the iSCSI lock before anything is disabled. Each
+  // test below fills the queue, changes the world, then lets the job run: a
+  // fact the request proved may have moved, and the job refuses with the
+  // request's own reason code and sentence — before the target is disabled,
+  // the restore mark set, or a byte streamed.
+  describe('own.4 (f) — the in-place restore re-asks its gates in the job', () => {
+    /** Fill every queue slot so the restore waits until the world is changed. */
+    function holdQueue(): () => void {
+      let release!: () => void
+      const held = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const q = (server as unknown as { jobQueue: JobQueue }).jobQueue
+      for (let i = 0; i < 4; i++)
+        q.submit('test.hold', { user: 'test', uid: 0 }, () => held)
+      return release
+    }
+
+    /** Accept a restore, change the world while it waits, and hand back its job. */
+    async function acceptedThenChange(payload: unknown, change: () => void | Promise<void>): Promise<Job> {
+      const code = String((await restore(payload)).headers['x-anas-confirm-code'])
+      const release = holdQueue()
+      const accepted = await restore(payload, { 'x-anas-confirm': code })
+      assert.equal(accepted.statusCode, 202, JSON.stringify(accepted.body))
+      await change()
+      release()
+      return waitForJob(accepted.body.job!.id)
+    }
+
+    it('a file LUN re-classified into a kind a restore cannot write at while it waited: backing-not-restorable, the request\'s sentence, nothing disabled, no mark, no stream', async () => {
+      // The dataset's row leaves the mountpoint table AND the image file is
+      // gone: the LUN reads `unresolved` — not a kind a whole-image restore
+      // writes at, while the target stays ANAS-owned (an absence is a hole to
+      // repair, not a change of ownership, so the hands-off gate passes and
+      // THIS is the refusal that answers). Its serial, backstore and path are
+      // untouched; at the request it was a healthy `file` LUN.
+      const { imagePath } = await serveImageLun({ backingPresent: '' })
+      const job = await acceptedThenChange(imageBody(), async () => {
+        await rm(imagePath)
+        mockOf().prependFixture({
+          command: ZFS,
+          args: ['list', '-H', '-o', 'name,mountpoint'],
+          result: { stdout: '', stderr: '', exitCode: 0 },
+        })
+      })
+      assert.equal(job.status, 'failed', JSON.stringify(job.result))
+      assert.equal(job.error!.code, 'CONFLICT')
+      const expected = `LUN 1 of ${ANAS_IQN} is backed by '${imagePath}', which ANAS reports as 'unresolved'. `
+        + 'A whole-image restore writes directly at the backing object, so it is only offered for a ZFS volume or '
+        + 'an image file ANAS can resolve.'
+      assert.equal(job.error!.message, expected)
+      assertNothingDestructive()
+      assert.equal(mockOf().calls.some(c => c.command === SETFATTR), false, 'no restore mark was set')
+    })
+
+    it('a file LUN re-classified as FOREIGN while it waited: the target now reads hands-off, and the job refuses foreign-target before anything is touched', async () => {
+      // A LUN on storage ANAS does not manage takes its TARGET's ownership with
+      // it (iscsi-ownership's rule), so the hands-off gate — the one cr.40 put
+      // in the reverify list — answers before the backing's own gate would.
+      // What matters here is that the job refuses at all: at the request this
+      // LUN was a healthy `file`.
+      const { imagePath } = await serveImageLun({ backingPresent: '' })
+      const job = await acceptedThenChange(imageBody(), () => {
+        mockOf().prependFixture({
+          command: ZFS,
+          args: ['list', '-H', '-o', 'name,mountpoint'],
+          result: { stdout: '', stderr: '', exitCode: 0 },
+        })
+      })
+      assert.equal(job.status, 'failed', JSON.stringify(job.result))
+      assert.equal(job.error!.code, 'CONFLICT')
+      const expected = `Target '${ANAS_IQN}' is not managed by ANAS and is hands-off: LUN 'lun2' is backed by `
+        + `${imagePath}, which is not on storage ANAS manages`
+      assert.equal(job.error!.message, expected)
+      assertNothingDestructive()
+      assert.equal(mockOf().calls.some(c => c.command === SETFATTR), false, 'no restore mark was set')
+    })
+
+    it('a file LUN whose backing is GONE while it waited: backing-missing, the request\'s sentence, nothing disabled or written', async () => {
+      const { imagePath } = await serveImageLun({ backingPresent: '' })
+      const job = await acceptedThenChange(imageBody(), () => rm(imagePath))
+      assert.equal(job.status, 'failed', JSON.stringify(job.result))
+      assert.equal(job.error!.code, 'CONFLICT')
+      const expected = `The backing object '${imagePath}' does not resolve on this node right now, so there is `
+        + 'nothing to restore onto. Bring the storage back (import the pool, restore the image file) and repair '
+        + 'the LUN from the iSCSI screen first.'
+      assert.equal(job.error!.message, expected)
+      assertNothingDestructive()
+      assert.equal(mockOf().calls.some(c => c.command === SETFATTR), false, 'no restore mark was set')
+    })
+
+    it('a snapshot PRUNED while it waited: the route\'s 404 sentence, before anything is disabled or written', async () => {
+      await serveAnas()
+      const job = await acceptedThenChange(body(), () => {
+        mockOf().prependFixture({ command: PBC, result: { stdout: '[]', stderr: '', exitCode: 0 } })
+      })
+      assert.equal(job.status, 'failed', JSON.stringify(job.result))
+      assert.equal(job.error!.code, 'NOT_FOUND')
+      assert.equal(job.error!.message, `Snapshot '${SNAP}' is not in repository 'pbs-main' namespace 'gtrestore'.`)
+      assertNothingDestructive()
+      assert.equal(mockOf().calls.some(c => c.command === SETFATTR), false, 'no restore mark was set')
+    })
+
+    it('an archive whose manifest size CHANGED while it waited: STATE_CHANGED naming both sizes, nothing disabled or written', async () => {
+      await serveAnas()
+      const grown = IMAGE_SIZE + 4096
+      const job = await acceptedThenChange(body(), () => {
+        const changed = (JSON.parse(SNAPSHOT_LIST_JSON) as { files: { filename: string, size?: number }[] }[])
+          .map(s => ({ ...s, files: s.files.map(f => (f.filename === 'vol.img.fidx' ? { ...f, size: grown } : f)) }))
+        mockOf().prependFixture({ command: PBC, result: { stdout: JSON.stringify(changed), stderr: '', exitCode: 0 } })
+      })
+      assert.equal(job.status, 'failed', JSON.stringify(job.result))
+      assert.equal(job.error!.code, 'STATE_CHANGED')
+      const expected = `Archive 'vol.img' of snapshot '${SNAP}' is ${grown} bytes in repository 'pbs-main' now, `
+        + `not the ${IMAGE_SIZE} bytes the restore was confirmed for - nothing was disabled and nothing was written; `
+        + 'send the restore again.'
+      assert.equal(job.error!.message, expected)
+      assertNothingDestructive()
+      assert.equal(mockOf().calls.some(c => c.command === SETFATTR), false, 'no restore mark was set')
+    })
+
+    it('the TPG renumbered by hand while the job waited: the target is disabled and re-enabled at the tag the tree holds when the job acts', async () => {
+      await serveAnas()
+      const job = await acceptedThenChange(body(), async () => {
+        await rename(join(dir, 'target', 'iscsi', ANAS_IQN, 'tpgt_1'), join(dir, 'target', 'iscsi', ANAS_IQN, 'tpgt_2'))
+        const saved = await readFile(join(dir, 'saveconfig.json'), 'utf-8')
+        await writeFile(join(dir, 'saveconfig.json'), saved.replace('"tag":1', '"tag":2'))
+      })
+      assert.equal(job.status, 'completed', JSON.stringify(job.error))
+      const tpgCalls = mockOf().calls.filter(c => c.command === TARGETCLI && /\/tpg\d+$/.test(c.args[0] ?? '')).map(c => `${(c.args[0] ?? '').replace(/^.*\//, '')} ${c.args[1]}`)
+      assert.deepEqual(tpgCalls, ['tpg2 disable', 'tpg2 enable'])
+    })
+  })
+
+  // --- own.4 (f): the request's order of answers ---------------------------
+  //
+  // The gate list runs in the route's own order, before the served-device,
+  // PBS, size and session questions. Each test pins one neighbouring pair; the
+  // last pins the ONE order change the move allows (the guard's own 503 from
+  // the lock derivation now lands before the served-device refusal).
+  describe('own.4 (f) — the request\'s order of answers', () => {
+    it('hands-off before the LUN: a foreign target with no such LUN index is 409 foreign-target, not 404', async () => {
+      const foreign = 'iqn.2026-08.dev.example.gt:target1'
+      await serve({
+        manifest: anasManifest().replace(new RegExp(ANAS_IQN, 'g'), foreign),
+        saveconfigText: anasSaveconfig().replace(new RegExp(ANAS_IQN, 'g'), foreign),
+      })
+      const res = await restore(body({ lun: { targetIqn: foreign, index: 7 } }))
+      assert.equal(res.statusCode, 409, JSON.stringify(res.body))
+      assert.equal(res.body.error!.reason, 'foreign-target')
+      assertNothingDestructive()
+    })
+
+    it('not-restorable before backing-missing: a backing that is BOTH foreign and gone answers backing-not-restorable', async () => {
+      // No seam (the real stat decides), the image file never created and no
+      // mountpoint row for its directory: an `unresolved` backing — absent AND
+      // not a kind a restore can write at.
+      const imageDir = join(dir, 'gtiscsi', 'images')
+      const imagePath = join(imageDir, 'lun2.raw')
+      await serve({
+        manifest: anasManifest({ fileLunPath: imagePath }),
+        saveconfigText: anasSaveconfig(false, imagePath),
+        backingPresent: '',
+        deviceStat: `${ZVOL_PATH}=230:16;${imagePath}=file:66306:4242`,
+      })
+      const mock = mockOf()
+      mock.prependFixture({ command: '/usr/bin/findmnt', args: ['--json'], result: { stdout: '{"filesystems":[]}', stderr: '', exitCode: 0 } })
+      mock.prependFixture({ command: ZFS, args: ['list', '-H', '-o', 'name,mountpoint'], result: { stdout: 'gtiscsi\t/gtiscsi\n', stderr: '', exitCode: 0 } })
+      mock.prependFixture({ command: ZPOOL, args: ['get', '-H', '-o', 'value', 'guid', '--', 'gtiscsi'], result: { stdout: `${GTISCSI_POOL_GUID}\n`, stderr: '', exitCode: 0 } })
+      const res = await restore(imageBody())
+      assert.equal(res.statusCode, 409, JSON.stringify(res.body))
+      assert.equal(res.body.error!.reason, 'backing-not-restorable')
+      assert.match(res.body.error!.message, /which ANAS reports as 'unresolved'/)
+      assertNothingDestructive()
+    })
+
+    it('backing-missing before any PBS call: an absent backing answers before the snapshot is read', async () => {
+      await serveAnas({ present: false })
+      const res = await restore()
+      assert.equal(res.statusCode, 409, JSON.stringify(res.body))
+      assert.equal(res.body.error!.reason, 'backing-missing')
+      assert.equal(mockOf().calls.some(c => c.command === PBC), false, 'no PBS contact')
+      assertNothingDestructive()
+    })
+
+    it('the ONE order change: an unreadable mount table now refuses 503 UNAVAILABLE before the PBS read would answer', async () => {
+      // The guard's own refusal (the lock derivation's 503) is derived inside
+      // `guardCheck`, which now runs above the served-device and PBS checks —
+      // where before it ran after both. Both broken facts are in place: the
+      // mount table cannot be read AND PBS would fail; the guard answers first
+      // and PBS is never asked.
+      await serveImageLun()
+      const mock = mockOf()
+      const inner = mock.exec.bind(mock)
+      mock.exec = async (command, args, opts) => {
+        if (command === '/usr/bin/findmnt' && args.join(' ') === '--json')
+          return { stdout: '', stderr: 'findmnt: cannot read /proc/self/mountinfo\n', exitCode: 1 }
+        return inner(command, args, opts)
+      }
+      mock.prependFixture({ command: PBC, result: { stdout: '', stderr: 'pbs unreachable\n', exitCode: 1 } })
+      const res = await restore(imageBody())
+      assert.equal(res.statusCode, 503, JSON.stringify(res.body))
+      assert.equal(res.body.error!.code, 'UNAVAILABLE')
+      assert.match(res.body.error!.message, /the mount table could not be read/)
+      assert.equal(mock.calls.some(c => c.command === PBC), false, 'the guard refused before PBS was asked')
+      assert.equal(res.headers['x-anas-confirm-code'], undefined, 'the door refuses before it asks to confirm')
+      assertNothingDestructive()
+    })
   })
 })

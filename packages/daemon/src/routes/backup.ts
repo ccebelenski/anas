@@ -16,6 +16,7 @@ import type {
   BackupTaskDetail,
   BackupTaskEntry,
   BackupTaskView,
+  IscsiLun,
   IscsiTargetDetail,
 } from '@anas/shared'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
@@ -153,11 +154,10 @@ import {
 } from '../services/backup-units.js'
 import { configuredFstabPath } from '../services/fstab-file.js'
 import { CONFIGFS_TARGET_ROOT } from '../services/iscsi-configfs.js'
-import { conflict, foreignGate, lunClaims, lunNameFreeGate, saveableGate, targetView } from '../services/iscsi-guard.js'
+import { conflict, foreignGate, imageRestoreGates, lunClaims, lunNameFreeGate, saveableGate, targetView } from '../services/iscsi-guard.js'
 import { createIscsiClaimCache, heldByLun, heldByLunRefusal } from '../services/iscsi-held.js'
-import { assertInstalled, assertSaveable, imageFilePath, lunBackingClaims, readIscsiState, resolveFileBackingDir, resolveZvolBacking } from '../services/iscsi-mutate.js'
+import { imageFilePath, lunBackingClaims, readIscsiState, resolveFileBackingDir, resolveZvolBacking } from '../services/iscsi-mutate.js'
 import { classifyBacking } from '../services/iscsi-ownership.js'
-import { handsOffRefusal } from '../services/iscsi-rules.js'
 import { checkServedDevice, reverifyServedLun, servedLunIdentity, statDeviceFrom } from '../services/iscsi-served.js'
 import { buildIscsiTargets, iscsiAvailability, readIscsiContext } from '../services/iscsi.js'
 import { normalizeMountpointPath } from '../services/mounts.js'
@@ -2121,6 +2121,57 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
     return { repo, secret }
   }
 
+  /**
+   * A restore's snapshot and the image archive inside it, as its TWO doors
+   * read them (own.4 (f)): the route's pre-flight and the restore job's re-ask
+   * before it touches anything. One read, through backup2.5's picker layer —
+   * never a second parser — so a snapshot pruned (or an archive re-uploaded at
+   * another size) while the job waited is refused before the target is
+   * disabled, with the route's own sentence, instead of being found by
+   * `proxmox-backup-client` after the target was taken offline and the restore
+   * mark set.
+   *
+   * `size` is the manifest's logical size of the archive, or null when the
+   * manifest does not state it — the caller's size equality refuses that.
+   * A failed read answers the refusal the route sends today: 404 NOT_FOUND
+   * for a snapshot that is not there, 502 UPSTREAM_ERROR (no `Refusal`
+   * status, so a job throws it as a plain error) for a PBS that did not
+   * answer.
+   */
+  async function readImageArchive(
+    reference: string,
+    deps: { repo: BackupRepo, secret: string, namespace?: string },
+    snapshot: string,
+    archive: string,
+  ): Promise<
+    { ok: true, size: number | null }
+    | { ok: false, status: 404 | 502, code: 'NOT_FOUND' | 'UPSTREAM_ERROR', reason?: string, message: string }
+  > {
+    const group = snapshotGroup(snapshot)
+    const listed = await listSnapshots(executor, deps, group)
+    if (!listed.ok) {
+      const notFound = listed.verdict === 'not-found'
+      return {
+        ok: false,
+        status: notFound ? 404 : 502,
+        code: notFound ? 'NOT_FOUND' : 'UPSTREAM_ERROR',
+        reason: listed.verdict,
+        message: `Could not read '${group}' in repository '${reference}': ${listed.detail}`,
+      }
+    }
+    const entry = listed.data.find(s => s.snapshot === snapshot)
+    if (!entry) {
+      return {
+        ok: false,
+        status: 404,
+        code: 'NOT_FOUND',
+        message: `Snapshot '${snapshot}' is not in repository '${reference}'`
+          + `${deps.namespace ? ` namespace '${deps.namespace}'` : ''}.`,
+      }
+    }
+    return { ok: true, size: imageArchiveSize(entry, archive) }
+  }
+
   // --- GET /backup/tasks/:name/snapshots — the task's points in time --------
   //
   // The task knows its repository, its effective namespace and its backup-id,
@@ -2322,6 +2373,11 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
   //   7. the confirm gate (409 + X-Anas-Confirm-Code)
   //
   // Only then is a job submitted, and only inside that job does anything change.
+  //
+  // own.4 (f): 1-3 are ONE guard spec's gate list, asked at the request, again
+  // at the job door and again under the iSCSI lock before anything is
+  // disabled; 4 (and the size, session and mark reads behind it) are asked
+  // again by the job, at the moment of the act.
   async function restoreImage(
     request: FastifyRequest,
     reply: FastifyReply,
@@ -2344,18 +2400,14 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
 
     // (1) LIO present, and not mid-degraded-restore. Same two refusals every
     // iSCSI mutation takes, for the same reason: this operation ends in a
-    // `targetcli` enable, and enabling ends in `saveconfig` (GT-22).
+    // `targetcli` enable, and enabling ends in `saveconfig` (GT-22). Asked
+    // through the door's own gate (own.4 (f)) so the sentences have one owner;
+    // it is asked again in the spec below, from this same seeded read, and the
+    // 409 lands here — ahead of a missing target — as it always has.
     const state = await readIscsiState(executor, iscsiPaths)
-    const notInstalled = assertInstalled(state.ctx)
-    if (notInstalled) {
-      reply.code(409)
-      return { error: { code: 'CONFLICT', reason: notInstalled.reason, message: notInstalled.message } }
-    }
-    const degraded = assertSaveable(state.ctx, state.targets)
-    if (degraded) {
-      reply.code(409)
-      return { error: { code: 'CONFLICT', reason: degraded.reason, message: degraded.message } }
-    }
+    const unsaveable = await saveableGate({ state }, new GuardReads())
+    if (unsaveable)
+      return sendRefusal(reply, unsaveable)
 
     // backup2.10: the second door. A `newLun` target restores the image AS A
     // NEW LUN and the source is never touched, so it pre-flights a different
@@ -2378,54 +2430,39 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
       }
     }
 
-    // (2) The target and the LUN.
-    const target = state.targets.find(t => t.iqn === lunRef.targetIqn)
-    if (!target) {
-      reply.code(404)
-      return { error: { code: 'NOT_FOUND', message: `iSCSI target '${lunRef.targetIqn}' not found` } }
+    // (2)-(3) The target, the LUN and the backing — the door's ONE gate list
+    // (own.4 (f)): the state gate above, the target is ANAS's (a foreign
+    // target, one with more than one TPG, or one whose backing ownership could
+    // not be read is hands-off), the LUN at the index, and a backing a
+    // whole-image restore can write at (a block object ANAS understands, and
+    // one that is present). Asked here, again when the queue starts the job
+    // (`guarded`, from this spec), and again under the iSCSI lock before the
+    // target is disabled (the job body's `reverify`). The object view's
+    // `notFound` and the LUN gate answer the two 404s, in the same words.
+    const spec: GuardSpec<TargetObject> = {
+      operation: 'backup.restore.image',
+      object: targetView({ executor, paths: iscsiPaths }, lunRef.targetIqn, { seed: state, revision: false }),
+      gates: imageRestoreGates(lunRef.index),
+      // cr.64a (item 2): the target's key, the LUN's by serial, and the
+      // backing's SHARED — an in-place restore rewrites the backing object's
+      // bytes and changes nothing about the volume or filesystem underneath,
+      // exactly like a LUN add. Read from the object, so the job's recompute
+      // sees the LUN as it is when the job runs.
+      locks: async (o: TargetObject) => {
+        const now = o.target.luns.find(l => l.index === lunRef.index)
+        return [
+          ...lunClaims(lunRef.targetIqn, now?.serial ?? null),
+          ...(now ? await lunBackingClaims(executor, now, 'shared') : []),
+        ]
+      },
     }
-    // cr3 (merge, iSCSI): ONE hands-off rule with the iSCSI verbs: a foreign
-    // target, one with more than one TPG, or one whose backing ownership
-    // could not be read.
-    const handsOff = handsOffRefusal(target)
-    if (handsOff) {
-      reply.code(409)
-      return { error: { code: 'CONFLICT', reason: handsOff.reason, message: handsOff.message } }
-    }
-    const lun = target.luns.find(l => l.index === lunRef.index)
-    if (!lun) {
-      reply.code(404)
-      return { error: { code: 'NOT_FOUND', message: `Target '${target.iqn}' has no LUN ${lunRef.index}` } }
-    }
-
-    // (3) The backing has to be a block object ANAS understands, and it has to
-    // be present. A `foreign` backing is somebody else's storage; `unresolved`
-    // is the boot-restore hole (iscsi.5) — writing an image at either would be
-    // writing at a path ANAS cannot vouch for.
-    if (lun.kind !== 'zvol' && lun.kind !== 'file') {
-      reply.code(409)
-      return {
-        error: {
-          code: 'CONFLICT',
-          reason: 'backing-not-restorable',
-          message: `LUN ${lun.index} of ${target.iqn} is backed by '${lun.backingPath}', which ANAS reports as `
-            + `'${lun.kind}'. A whole-image restore writes directly at the backing object, so it is only offered `
-            + 'for a ZFS volume or an image file ANAS can resolve.',
-        },
-      }
-    }
-    if (lun.backingExists === false) {
-      reply.code(409)
-      return {
-        error: {
-          code: 'CONFLICT',
-          reason: 'backing-missing',
-          message: `The backing object '${lun.backingPath}' does not resolve on this node right now, so there is `
-            + 'nothing to restore onto. Bring the storage back (import the pool, restore the image file) and '
-            + 'repair the LUN from the iSCSI screen first.',
-        },
-      }
-    }
+    const pre = await guardCheck(spec)
+    if ('refusal' in pre)
+      return sendRefusal(reply, pre.refusal)
+    // The gate list just proved both exist; take them from the guard's own
+    // (seeded) read.
+    const target = pre.object.target
+    const lun = target.luns.find(l => l.index === lunRef.index) as IscsiLun
 
     // (3b) ident.2 (audit #10): the object at the path must be the one LIO
     // serves. After a rename + re-create under the live LUN the path names a
@@ -2437,45 +2474,23 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
     }
     const bound = servedLunIdentity(target.iqn, lun, served.device)
 
-    // (4) The snapshot, and the archive inside it — the FIRST PBS contact, and
-    // it is backup2.5's own read. Not a second parser: the restore resolves the
-    // manifest through exactly the call the picker used, so what is written back
-    // is what the operator was shown. Only the ONE group the snapshot names is
-    // listed (`snapshot list <group>`) — cheaper and more precise than listing
-    // the namespace and filtering.
-    //
-    // `readDepsFor` has already answered every LOCAL fault (unknown repository,
-    // no stored credential) with its own 4xx. A PBS-side outcome comes back as a
-    // VERDICT, which a picker renders as a message — but a restore cannot
-    // proceed on one, so here it becomes a refusal that quotes it.
+    // (4) The snapshot, and the archive inside it — the FIRST PBS contact,
+    // and backup2.5's own read (`readImageArchive`, shared with the job's
+    // re-ask). Not a second parser: the restore resolves the manifest through
+    // exactly the call the picker used, so what is written back is what the
+    // operator was shown. `readDepsFor` has already answered every LOCAL fault
+    // (unknown repository, no stored credential) with its own 4xx; a PBS-side
+    // outcome comes back as a VERDICT, and a restore cannot proceed on one, so
+    // here it becomes a refusal that quotes it.
     const deps = await readDepsForRequest(req.repo, reply, req.ns, req.task)
     if (!deps)
       return reply
-    const group = snapshotGroup(req.snapshot)
-    const listed = await listSnapshots(executor, deps, group)
-    if (!listed.ok) {
-      const notFound = listed.verdict === 'not-found'
-      reply.code(notFound ? 404 : 502)
-      return {
-        error: {
-          code: notFound ? 'NOT_FOUND' : 'UPSTREAM_ERROR',
-          reason: listed.verdict,
-          message: `Could not read '${group}' in repository '${req.repo}': ${listed.detail}`,
-        },
-      }
+    const archive = await readImageArchive(req.repo, deps, req.snapshot, req.archive)
+    if (!archive.ok) {
+      reply.code(archive.status)
+      return { error: { code: archive.code, ...(archive.reason ? { reason: archive.reason } : {}), message: archive.message } }
     }
-    const entry = listed.data.find(s => s.snapshot === req.snapshot)
-    if (!entry) {
-      reply.code(404)
-      return {
-        error: {
-          code: 'NOT_FOUND',
-          message: `Snapshot '${req.snapshot}' is not in repository '${req.repo}'`
-            + `${deps.namespace ? ` namespace '${deps.namespace}'` : ''}.`,
-        },
-      }
-    }
-    const imageSize = imageArchiveSize(entry, req.archive)
+    const imageSize = archive.size
 
     // (5) THE size check. GT-42: nothing below ANAS does this, and the failure
     // it prevents is silent and destructive in BOTH directions.
@@ -2525,37 +2540,17 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
       }
     }
 
-    // cr.64b2-iii (N, cr.64b1 report): the backing's keys move onto a guard
-    // spec's `locks` derivation — the new-LUN branch's idiom below — instead
+    // cr.64b2-iii (N, cr.64b1 report): the backing's keys move onto the guard
+    // spec's `locks` derivation (above) — the new-LUN branch's idiom — instead
     // of being computed at the route and passed outside any spec. Before, the
     // guard's job-time recompute never covered them, and a mount-table
     // (findmnt) failure at the route locked NOTHING for the backing: the job
     // read the table fine and its recompute then refused "changed while this
     // run waited" — a sentence that was false. Now the route door answers 503
     // UNAVAILABLE naming the read (cr.64b1 (B)), and the job door re-derives
-    // the claims at its own turn through the same spec. The door's own gates
-    // (1)–(6) stay above in their order; this spec carries the identity
-    // re-read and the claim derivation.
-    const spec: GuardSpec<TargetObject> = {
-      operation: 'backup.restore.image',
-      object: targetView({ executor, paths: iscsiPaths }, target.iqn, { seed: state, revision: false }),
-      gates: [],
-      // cr.64a (item 2): the target's key, the LUN's by serial, and the
-      // backing's SHARED — an in-place restore rewrites the backing object's
-      // bytes and changes nothing about the volume or filesystem underneath,
-      // exactly like a LUN add. Read from the object, so the job's recompute
-      // sees the LUN as it is when the job runs.
-      locks: async (o: TargetObject) => {
-        const now = o.target.luns.find(l => l.index === lun.index)
-        return [
-          ...lunClaims(target.iqn, now?.serial ?? null),
-          ...(now ? await lunBackingClaims(executor, now, 'shared') : []),
-        ]
-      },
-    }
-    const pre = await guardCheck(spec)
-    if ('refusal' in pre)
-      return sendRefusal(reply, pre.refusal)
+    // the claims at its own turn through the same spec. The lock derivation is
+    // the spec's own (above), so its 503 lands ahead of the served-device and
+    // PBS refusals below (own.4 (f)).
 
     // (7) The confirm gate. Everything above is a refusal; this is the one
     // choice the operator is allowed to make, and the warnings say exactly what
@@ -2676,62 +2671,108 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
       // re-derives the claims through the spec above before the body — the
       // service's own `reverify` (under the mutex, right before the disable)
       // still asks its identity and size questions.
-      guarded(spec, pre, async (_now, ctx) => runImageRestore(
-        executor,
-        {
-          ...(await restoreDepsNow(req.repo, repo).then(now => ({ ...now, env: buildBackupEnv(now.repo, now.secret) }))),
-          ...(deps.namespace ? { namespace: deps.namespace } : {}),
-          snapshot: req.snapshot,
-          archive: req.archive,
-          imageSize: imageSize as number,
-          target,
-          lun,
-          ...(req.rate ? { rate: req.rate } : {}),
-          readBack: async () => (await readIscsiState(executor, iscsiPaths)).targets,
-          // The run-time answer to the question the entry gate asked at the
-          // request. A target that has VANISHED in the meantime reports no
-          // sessions — the disable that follows is what discovers that, and it
-          // fails loudly with targetcli's own words rather than this read
-          // inventing a second story about it.
-          readSessions: async (iqn) => {
-            const now = await readIscsiState(executor, iscsiPaths)
-            const live = now.targets.find(t => t.iqn === iqn)
-            // cr3 (merge, iSCSI): sessions that could not be READ are not "none".
-            if (live?.sessionsUnknown === true)
-              throw new Error(sessionsUnknownSentence(iqn))
-            return live?.sessions ?? []
+      guarded(spec, pre, async (_now, ctx) => {
+        const depsNow = await restoreDepsNow(req.repo, repo)
+        // own.4 (f): the snapshot and the archive are asked again in the job,
+        // with the repository and secret as read NOW, before anything is
+        // touched. A snapshot pruned — or an archive whose manifest size
+        // moved — while the job waited refuses here, with the route's sentence
+        // (or the size sentence below), instead of after the target was
+        // disabled and the restore mark set.
+        const archiveNow = await readImageArchive(
+          req.repo,
+          { repo: depsNow.repo, secret: depsNow.secret, ...(deps.namespace ? { namespace: deps.namespace } : {}) },
+          req.snapshot,
+          req.archive,
+        )
+        if (!archiveNow.ok) {
+          // A PBS that did not answer has no guard status (502); the job fails
+          // with the route's own sentence.
+          if (archiveNow.status === 502)
+            throw new Error(archiveNow.message)
+          throw new GuardRefusalError({
+            status: 404,
+            code: 'NOT_FOUND',
+            ...(archiveNow.reason ? { reason: archiveNow.reason } : {}),
+            message: archiveNow.message,
+          })
+        }
+        if (archiveNow.size !== imageSize) {
+          // A manifest that now states no size cannot prove the equality the
+          // restore rests on: the request's own sentence refuses it (called
+          // with a null image size it always answers one, hence the cast).
+          if (archiveNow.size === null)
+            throw new GuardRefusalError({ status: 409, code: 'CONFLICT', reason: 'size-mismatch', message: assertSizeMatch(null, imageSize as number, { archive: req.archive, targetPath: lun.backingPath }) as string })
+          throw new GuardRefusalError({
+            status: 409,
+            code: 'STATE_CHANGED',
+            message: `Archive '${req.archive}' of snapshot '${req.snapshot}' is ${archiveNow.size} bytes in repository '${req.repo}' now, not the ${imageSize} bytes the restore was confirmed for - nothing was disabled and nothing was written; send the restore again.`,
+          })
+        }
+        return runImageRestore(
+          executor,
+          {
+            ...depsNow,
+            env: buildBackupEnv(depsNow.repo, depsNow.secret),
+            ...(deps.namespace ? { namespace: deps.namespace } : {}),
+            snapshot: req.snapshot,
+            archive: req.archive,
+            imageSize: imageSize as number,
+            target,
+            lun,
+            ...(req.rate ? { rate: req.rate } : {}),
+            readBack: async () => (await readIscsiState(executor, iscsiPaths)).targets,
+            // The run-time answer to the question the entry gate asked at the
+            // request. A target that has VANISHED in the meantime reports no
+            // sessions — the disable that follows is what discovers that, and it
+            // fails loudly with targetcli's own words rather than this read
+            // inventing a second story about it.
+            readSessions: async (iqn) => {
+              const now = await readIscsiState(executor, iscsiPaths)
+              const live = now.targets.find(t => t.iqn === iqn)
+              // cr3 (merge, iSCSI): sessions that could not be READ are not "none".
+              if (live?.sessionsUnknown === true)
+                throw new Error(sessionsUnknownSentence(iqn))
+              return live?.sessions ?? []
+            },
+            // ident.2: called under the lock by runImageRestore — same serial,
+            // backstore, path and served device (throws otherwise), and the
+            // backing object's size as read NOW.
+            //
+            // own.4 (f): and the door's ONE gate list, asked of the same read —
+            // the list the request and the job door ran, now at the moment of
+            // the act: LIO installed and not degraded (the disable and the
+            // re-enable each end in saveconfig, GT-22), the target still ANAS's,
+            // the LUN still at the index, its backing still a restorable,
+            // present object. A backing re-classified since the request refuses
+            // here, with the request's sentence, before anything is disabled.
+            // The returned target and LUN are the fresh ones: the target's
+            // `enabled` decides the disable, and the LUN's kind decides how the
+            // image is written (runImageRestore takes both from this answer).
+            reverify: async () => {
+              const fresh = await reverifyServedLun(executor, iscsiPaths, bound, { requireDevice: true })
+              const freshState = { ctx: fresh.ctx, targets: fresh.targets }
+              const reads = new GuardReads()
+              for (const gate of imageRestoreGates(lunRef.index)) {
+                const refused = await gate({ state: freshState, target: fresh.target }, reads)
+                if (refused)
+                  throw new GuardRefusalError(refused)
+              }
+              const size = await readTargetSize(executor, fresh.lun)
+              return { target: fresh.target, lun: fresh.lun, size: 'error' in size ? null : size.size }
+            },
+            mutate: {
+              executor,
+              configfsRoot: iscsiPaths.configfsRoot ?? CONFIGFS_TARGET_ROOT,
+              progress: ctx.updateProgress,
+            },
           },
-          // ident.2: called under the lock by runImageRestore — same serial,
-          // backstore, path and served device (throws otherwise), and the
-          // backing object's size as read NOW.
-          //
-          // cr.40: and the route's pre-flight gates (1)-(2), asked of the same
-          // read — LIO installed and not degraded (the disable and the
-          // re-enable each end in saveconfig, GT-22), the target still ANAS's.
-          // The returned target is the fresh one: its `enabled` decides the
-          // disable.
-          reverify: async () => {
-            const fresh = await reverifyServedLun(executor, iscsiPaths, bound, { requireDevice: true })
-            const freshState = { ctx: fresh.ctx, targets: fresh.targets }
-            for (const gate of [saveableGate, foreignGate]) {
-              const refused = await gate({ state: freshState, target: fresh.target }, new GuardReads())
-              if (refused)
-                throw new GuardRefusalError(refused)
-            }
-            const size = await readTargetSize(executor, fresh.lun)
-            return { target: fresh.target, lun: fresh.lun, size: 'error' in size ? null : size.size }
-          },
-          mutate: {
-            executor,
-            configfsRoot: iscsiPaths.configfsRoot ?? CONFIGFS_TARGET_ROOT,
-            progress: ctx.updateProgress,
-          },
-        },
-        ctx.updateProgress,
-      ).then((result) => {
-        auditParams.bytesWritten = result.bytesWritten
-        return result
-      })),
+          ctx.updateProgress,
+        ).then((result) => {
+          auditParams.bytesWritten = result.bytesWritten
+          return result
+        })
+      }),
       // cr.33 (§4.3): a restore is a data mover — the long lane. cr.40: it
       // holds the target's key and the LUN's for the run — the whole target
       // is disabled while the image streams. cr.64a: and the backing's keys,

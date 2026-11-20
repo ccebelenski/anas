@@ -732,6 +732,39 @@ describe('runImageRestore — the run-time LUN re-read (ident.2, audit #10)', ()
     )
     assert.deepEqual(mock.calls, [])
   })
+
+  // own.4 (f): the KIND decides HOW the image is written (a volume is opened
+  // write-only, an image file `w`), and it is taken from the LUN the reverify
+  // just re-proved — never the request's.
+  it('writes in the shape of the LUN reverify returned: a request-time FILE LUN that is a ZVOL now streams write-only at the volume', async () => {
+    const mock = successMock()
+    const path = fileURLToPath(import.meta.url)
+    const lun = fileLun(path)
+    // Same index, same serial, same path — only the CLASSIFICATION moved.
+    const nowLun = zvolLun({ index: 1, name: 'vmdisk2', plugin: 'block', backingPath: path, dataset: 'tank/images' })
+    const tgt = target([lun])
+    const result = await runImageRestore(mock, deps(mock, lun, tgt, {
+      reverify: async () => ({ target: target([nowLun]), lun: nowLun, size: IMAGE_SIZE }),
+      readBack: async () => [target([nowLun])],
+    }), noop)
+    assert.deepEqual(mock.streamCalls[0].target, { path, flags: constants.O_WRONLY })
+    assert.equal(result.complete, true)
+  })
+
+  it('a reverify that returns a kind a restore cannot write at throws BEFORE the disable — it is never mapped to a file', async () => {
+    const mock = successMock()
+    const path = fileURLToPath(import.meta.url)
+    const lun = fileLun(path)
+    const foreign = fileLun(path)
+    foreign.kind = 'foreign'
+    const tgt = target([lun])
+    await assert.rejects(
+      runImageRestore(mock, deps(mock, lun, tgt, { reverify: async () => ({ target: target([foreign]), lun: foreign, size: IMAGE_SIZE }) }), noop),
+      /unreachable: LUN 1 was re-read as 'foreign' backing for a restore whose door admits only a ZFS volume or an image file/,
+    )
+    assert.deepEqual(mock.calls, [])
+    assert.deepEqual(mock.streamCalls, [])
+  })
 })
 
 describe('runImageRestore — the run-time session re-check (R1, issue #52)', () => {

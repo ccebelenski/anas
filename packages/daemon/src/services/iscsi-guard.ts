@@ -538,12 +538,72 @@ function servedVerdict(deps: IscsiGuardDeps, reads: GuardReads, lun: IscsiLun, l
 
 // --- the gates both LUN specs share, each written ONCE ----------------------
 
+/**
+ * The LUN at `index` of a target as the door read it (absent = gone) — how a
+ * gate over a TARGET object asks about a LUN (own.4 (f): the in-place restore's
+ * object is the target, and its LUN is addressed by the request's index).
+ */
+function lunAt(target: IscsiTargetDetail, index: number): IscsiLun | undefined {
+  return target.luns.find(l => l.index === index)
+}
+
 /** The LUN at the index, or the route's 404. */
-function lunExistsGate(index: number): Gate<LunObject> {
-  const exists: Gate<LunObject> = async ({ target, lun }) => lun
+function lunExistsGate(index: number): Gate<TargetObject> {
+  const exists: Gate<TargetObject> = async ({ target }) => lunAt(target, index)
     ? null
     : { status: 404, code: 'NOT_FOUND', message: `Target '${target.iqn}' has no LUN ${index}` }
   return exists
+}
+
+/**
+ * own.4 (f): a whole-image restore writes AT the backing object, so the backing
+ * has to be a block object ANAS understands — a `foreign` backing is somebody
+ * else's storage and `unresolved` is the boot-restore hole (iscsi.5); writing
+ * an image at either would be writing at a path ANAS cannot vouch for. The
+ * sentence is the in-place restore route's, moved verbatim.
+ */
+function backingRestorableGate(index: number): Gate<TargetObject> {
+  const restorable: Gate<TargetObject> = async ({ target }) => {
+    const lun = lunAt(target, index)
+    if (!lun || lun.kind === 'zvol' || lun.kind === 'file')
+      return null
+    return conflict({
+      reason: 'backing-not-restorable',
+      message: `LUN ${lun.index} of ${target.iqn} is backed by '${lun.backingPath}', which ANAS reports as `
+        + `'${lun.kind}'. A whole-image restore writes directly at the backing object, so it is only offered `
+        + 'for a ZFS volume or an image file ANAS can resolve.',
+    })
+  }
+  return restorable
+}
+
+/** own.4 (f): and the backing has to be present — there is nothing to restore onto otherwise (the route's sentence, moved). */
+function backingPresentGate(index: number): Gate<TargetObject> {
+  const present: Gate<TargetObject> = async ({ target }) => {
+    const lun = lunAt(target, index)
+    if (!lun || lun.backingExists !== false)
+      return null
+    return conflict({
+      reason: 'backing-missing',
+      message: `The backing object '${lun.backingPath}' does not resolve on this node right now, so there is `
+        + 'nothing to restore onto. Bring the storage back (import the pool, restore the image file) and '
+        + 'repair the LUN from the iSCSI screen first.',
+    })
+  }
+  return present
+}
+
+/**
+ * The in-place image restore's gates (story own.4 (f)): the door's refusals are
+ * ONE list, in the route's own order, asked at the request, again when the
+ * queue starts the job (`guarded`, from the spec), and again under the iSCSI
+ * lock before the target is disabled (the job body's `reverify`, from this same
+ * list). The served-device, PBS, size and session questions are NOT here: they
+ * are asked after this list at the request, and again by the job's own readers
+ * at the moment of the act.
+ */
+export function imageRestoreGates(index: number): Gate<TargetObject>[] {
+  return [saveableGate, foreignGate, lunExistsGate(index), backingRestorableGate(index), backingPresentGate(index)]
 }
 
 /**
