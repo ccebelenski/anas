@@ -40,7 +40,7 @@ import type { Gate, GuardedBody, GuardPass, GuardReads, GuardSpec, ObjectView, R
 import type { IscsiRefusal } from './iscsi-mutate.js'
 import type { IscsiPaths, IscsiReadContext } from './iscsi.js'
 import { createHash } from 'node:crypto'
-import { portalKey } from '@anas/shared'
+import { anasTargetName, isAnasIqn, portalKey } from '@anas/shared'
 import { parseSnapshotNames, ZFS_DATASET_ABSENT_RE, zfsSnapshotListArgs } from '../parsers/zfs-list.js'
 import { guardCheck, guarded, GuardRefusalError, iscsiLunClaim, iscsiTargetClaim } from '../safety/guard.js'
 import { lunsMappingBackstore } from './iscsi-configfs.js'
@@ -150,8 +150,14 @@ export function targetRevision(target: IscsiTargetDetail): string {
 // Gates — each is the route's refusal, written once, run at both doors
 // ---------------------------------------------------------------------------
 
-/** LIO present, and the live tree is not a degraded restore (every sequence ends in `saveconfig`, GT-22). */
-export const saveableGate: Gate<TargetObject> = async ({ state }) => {
+/**
+ * LIO present, and the live tree is not a degraded restore (every sequence
+ * ends in `saveconfig`, GT-22) — the SAME two checks `preflight()` runs. Typed
+ * for the STATE alone (own.4 (f)): the create door's object is the node's
+ * whole iSCSI state with no target in it yet, and every other door's object
+ * carries a target on top of that state, so this ONE gate runs at every door.
+ */
+export const saveableGate: Gate<{ state: IscsiState }> = async ({ state }) => {
   const refused = assertInstalled(state.ctx) ?? assertSaveable(state.ctx, state.targets)
   return refused ? conflict(refused) : null
 }
@@ -263,6 +269,25 @@ export function notAlreadyGate(action: 'enable' | 'disable'): Gate<TargetObject>
   return async ({ target }) => target.enabled === (action === 'enable')
     ? { status: 400, code: 'VALIDATION_ERROR', message: `Target '${target.iqn}' is already ${action}d` }
     : null
+}
+
+/**
+ * A new target's NAME is free only if no ANAS target on this node carries it,
+ * whatever month its IQN was minted in (cr3 ISCSI-L9 — the IQN carries the
+ * `yyyy-mm` it was born in, and LIO has no rename, GT-10). The sentence names
+ * the target that got there first; the create route's predicate, moved (own.4
+ * (f)) so the job re-runs it and two creates of one name serialise on it.
+ */
+export function targetNameFreeGate(name: string, iqn: string): Gate<{ state: IscsiState }> {
+  return async ({ state }) => {
+    const namesake = state.targets.find(t => t.iqn === iqn || (isAnasIqn(t.iqn) && anasTargetName(t.iqn) === anasTargetName(iqn)))
+    if (!namesake)
+      return null
+    return conflict({
+      reason: 'target-exists',
+      message: `A target named '${name}' already exists on this node (${namesake.iqn}). There is no rename in LIO — pick another name.`,
+    })
+  }
 }
 
 /**
@@ -378,6 +403,54 @@ export function updateSessionsReadableGate(req: Pick<UpdateIscsiTargetRequest, '
 export const UPDATE_SESSION_SCOPE_LABELS: Record<string, string> = {
   dropped: 'live sessions this edit drops',
   stranded: 'live connections on portals this edit removes',
+}
+
+/** What a create's guard reads: the node's whole iSCSI state — there is no target yet. */
+export interface IscsiStateObject {
+  state: IscsiState
+}
+
+/**
+ * The node's iSCSI configuration as a guard object (story own.4 (f)). `read`
+ * is never null — an absent LIO stack is the FIRST GATE's refusal
+ * (`lio-not-installed`), not a 404 for an object that does not exist — so the
+ * id is a constant naming the configuration, and there is no revision or
+ * scope: a create changes nothing of what it reads.
+ */
+export function iscsiStateView(deps: IscsiGuardDeps, opts: { seed?: IscsiState } = {}): ObjectView<IscsiStateObject> {
+  const readState = iscsiStateReader(deps, opts.seed)
+  return {
+    what: 'the iSCSI configuration of this node',
+    read: async reads => ({ state: await readState(reads) }),
+    id: async () => ({ configuration: 'iscsi' }),
+    unbound: () => 'Could not read the iSCSI configuration of this node — refusing a create that cannot be bound to it',
+  }
+}
+
+/**
+ * The create door's guard spec (story own.4 (f)) — its refusals are ONE gate
+ * list, asked at the request and again inside the job, in the order the route
+ * always asked them: LIO installed and the tree saveable (the pre-flight's
+ * two checks — the job must never let a `saveconfig` write a truncated live
+ * tree over the saved one, GT-22), then the NAME free node-wide (cr3
+ * ISCSI-L9). The zero-ACL 400 is about the request body only and stays inline
+ * in the route, after this list.
+ */
+export function targetCreateSpec(
+  deps: IscsiGuardDeps,
+  iqn: string,
+  name: string,
+  opts: { seed?: IscsiState, locks: GuardSpec<IscsiStateObject>['locks'] },
+): GuardSpec<IscsiStateObject> {
+  return {
+    operation: 'iscsi.target.create',
+    object: iscsiStateView(deps, opts),
+    gates: [
+      saveableGate,
+      targetNameFreeGate(name, iqn),
+    ],
+    ...(opts.locks ? { locks: opts.locks } : {}),
+  }
 }
 
 /**
@@ -501,10 +574,11 @@ function lunServedScope(deps: IscsiGuardDeps): NonNullable<ObjectView<LunObject>
 
 /**
  * The LUN delete's guard spec. `destroyBacking` adds the gates about the
- * backing object (a backstore another LUN still maps is refused, cr3; the path
- * must name the device LIO serves, ident.2; a zvol with snapshots is refused
- * before anything is unmapped, M5) and binds the served device as the scope —
- * the object the operator agreed to destroy.
+ * backing object (a backing whose kind ANAS cannot destroy is refused before
+ * any confirm is offered, own.4 (f); a backstore another LUN still maps is
+ * refused, cr3; the path must name the device LIO serves, ident.2; a zvol with
+ * snapshots is refused before anything is unmapped, M5) and binds the served
+ * device as the scope — the object the operator agreed to destroy.
  */
 export function lunDeleteSpec(
   deps: IscsiGuardDeps,
@@ -557,6 +631,22 @@ export function lunDeleteSpec(
     })
   }
 
+  // own.4 (f): `deleteIscsiLun` destroys the backing only in its zvol and
+  // file branches — any other kind it deletes the LUN and backstore around
+  // and silently keeps the backing, while the confirm the operator read
+  // promised a removal. So "Also destroy" refuses an undeletable backing
+  // BEFORE any confirm is offered, and the job re-runs the answer.
+  const destroyable: Gate<LunObject> = async ({ lun }) => {
+    if (!lun || lun.kind === 'zvol' || lun.kind === 'file')
+      return null
+    return conflict({
+      reason: 'backing-not-destroyable',
+      message: `LUN ${index} of '${iqn}' is backed by ${lun.backingPath}, which ANAS reports as '${lun.kind}': `
+        + `it is not a volume or an image file that ANAS can destroy. Delete the LUN without "Also destroy"; `
+        + `that removes the LUN and keeps the backing. This refusal has no confirm bypass.`,
+    })
+  }
+
   // cr3 (ISCSI-M6): destroying the backing of a backstore another LUN still
   // maps would pull it from under that LUN (and any session on it).
   const shared: Gate<LunObject> = async ({ state, target, lun }) => {
@@ -596,7 +686,7 @@ export function lunDeleteSpec(
       foreignGate,
       lunExistsGate(index),
       sessions,
-      ...(destroyBacking ? [shared, lunServedGate(deps), snapshots] : []),
+      ...(destroyBacking ? [destroyable, shared, lunServedGate(deps), snapshots] : []),
     ],
     ...(opts.locks ? { locks: opts.locks } : {}),
   }

@@ -1530,6 +1530,46 @@ describe('the iSCSI mutation routes — every gate before the job', () => {
     mock.prependFixture({ command: ZFS, args: ['list', '-H', '-o', 'name,mountpoint'], result: { stdout: TANK_TABLE, stderr: '', exitCode: 0 } })
   }
 
+  /** The mount table that resolves the image LUN onto a dataset (kind `file`). */
+  const TANKLESS_TABLE = 'testpool\t/testpool\ntestpool/media\t/testpool/media\n'
+
+  /**
+   * Answer the ZFS mountpoint read and the mdstat read from values the test
+   * flips AFTER the 202 — the way to move a file LUN's owner or kind between
+   * the request and the job without touching the served device or the unit
+   * serial (which would fail the identity check instead of the gates).
+   * `table: null` / `mdstatFails: false` keep the fixtures answering.
+   */
+  function mountReadsFollow(mock: MockExecutor): {
+    table: { stdout: string, exitCode: number } | null
+    mdstatFails: boolean
+  } {
+    const state = { table: null as { stdout: string, exitCode: number } | null, mdstatFails: false }
+    const exec = mock.exec.bind(mock)
+    mock.exec = async (command, args, o) => {
+      if (state.table !== null && command === ZFS && args.join(' ') === 'list -H -o name,mountpoint') {
+        mock.calls.push({ command, args })
+        return { stdout: state.table.stdout, stderr: '', exitCode: state.table.exitCode }
+      }
+      if (state.mdstatFails && command === '/usr/bin/cat' && args.join(' ') === MDSTAT_CAT_ARGS.join(' ')) {
+        mock.calls.push({ command, args })
+        return { stdout: '', stderr: 'mock: mdstat unreadable', exitCode: 1 }
+      }
+      return exec(command, args, o)
+    }
+    return state
+  }
+
+  /** Anything that would change the node — the read-side `zfs list` excluded. */
+  const mutations = () => mockOf().calls.filter(c => c.command === TARGETCLI || (c.command === ZFS && c.args[0] !== 'list'))
+
+  /** Let today's job run its sequence if no gate stops it, so a red is a MISSING refusal. */
+  function letItRun() {
+    const mock = mockOf()
+    mock.addFixture({ command: ZFS, result: { stdout: '', stderr: '', exitCode: 0 } })
+    mock.addFixture({ command: TARGETCLI, result: { stdout: '', stderr: '', exitCode: 0 } })
+  }
+
   // --- own.4f: the update door's refusals are ONE gate list, asked twice ----
 
   describe('PUT luns/:n — every gate the request asked is asked again inside the job', () => {
@@ -1537,46 +1577,6 @@ describe('the iSCSI mutation routes — every gate before the job', () => {
 
     /** A logged-in session block, as the kernel's ACL `info` reports one (GT-38). */
     const SESSION_ON = `InitiatorName: ${INITIATOR}\nInitiatorAlias: anas-pve\nLIO Session ID: 1   ISID: 0x00 02 3d 00 00 02  TSIH: 1  SessionType: Normal\nSession State: TARG_SESS_STATE_LOGGED_IN\n----------------------[iSCSI Session Values]-----------------------\n----------------------[iSCSI Connections]-------------------------\nCID: 0  Connection State: TARG_CONN_STATE_LOGGED_IN\n   Address 192.168.200.60 TCP  StatSN: 0x6916c3e9\n`
-
-    /** The mount table that resolves the image LUN onto a dataset (kind `file`). */
-    const TANKLESS_TABLE = 'testpool\t/testpool\ntestpool/media\t/testpool/media\n'
-
-    /**
-     * Answer the ZFS mountpoint read and the mdstat read from values the test
-     * flips AFTER the 202 — the way to move a file LUN's owner or kind between
-     * the request and the job without touching the served device or the unit
-     * serial (which would fail the identity check instead of the gates).
-     * `table: null` / `mdstatFails: false` keep the fixtures answering.
-     */
-    function mountReadsFollow(mock: MockExecutor): {
-      table: { stdout: string, exitCode: number } | null
-      mdstatFails: boolean
-    } {
-      const state = { table: null as { stdout: string, exitCode: number } | null, mdstatFails: false }
-      const exec = mock.exec.bind(mock)
-      mock.exec = async (command, args, o) => {
-        if (state.table !== null && command === ZFS && args.join(' ') === 'list -H -o name,mountpoint') {
-          mock.calls.push({ command, args })
-          return { stdout: state.table.stdout, stderr: '', exitCode: state.table.exitCode }
-        }
-        if (state.mdstatFails && command === '/usr/bin/cat' && args.join(' ') === MDSTAT_CAT_ARGS.join(' ')) {
-          mock.calls.push({ command, args })
-          return { stdout: '', stderr: 'mock: mdstat unreadable', exitCode: 1 }
-        }
-        return exec(command, args, o)
-      }
-      return state
-    }
-
-    /** Anything that would change the node — the read-side `zfs list` excluded. */
-    const mutations = () => mockOf().calls.filter(c => c.command === TARGETCLI || (c.command === ZFS && c.args[0] !== 'list'))
-
-    /** Let today's job run its sequence if no gate stops it, so a red is a MISSING refusal. */
-    function letItRun() {
-      const mock = mockOf()
-      mock.addFixture({ command: ZFS, result: { stdout: '', stderr: '', exitCode: 0 } })
-      mock.addFixture({ command: TARGETCLI, result: { stdout: '', stderr: '', exitCode: 0 } })
-    }
 
     // A red test that throws before its release must not leave the iSCSI mutex
     // held forever — that would stall every later job in this file.
@@ -2703,6 +2703,277 @@ describe('the iSCSI mutation routes — every gate before the job', () => {
       const res = await call('POST', `${targetUrl()}/luns`, { name: 'vmdisk9', kind: 'zvol', backing: 'tank/vol2' })
       assert.equal(res.statusCode, 409, JSON.stringify(res.body))
       assert.equal(res.body.error!.reason, 'backing-already-mapped')
+    })
+  })
+
+  // --- own.4 (f): the create door is a guard door too ----------------------
+
+  describe('POST /v1/iscsi/targets — the create door asks its gate list again inside the job', () => {
+    // A red test that throws before its release must not leave the iSCSI mutex
+    // held forever — that would stall every later job in this file.
+    const parked: { release: () => void }[] = []
+    afterEach(() => {
+      for (const lock of parked.splice(0))
+        lock.release()
+    })
+
+    const createBody = (name: string) => ({
+      name,
+      portals: [{ address: '192.168.200.50' }],
+      acls: [{ initiatorIqn: INITIATOR }],
+    })
+
+    /**
+     * Pin the no-argument `new Date()` — what `newTargetIqn` reads for the
+     * `yyyy-mm` — to `ms` while `fn` runs; every other Date use passes through.
+     */
+    async function withFrozenDate<T>(ms: number, fn: () => Promise<T>): Promise<T> {
+      const RealDate = globalThis.Date
+      globalThis.Date = new Proxy(RealDate, {
+        construct(target, args) {
+          return Reflect.construct(target, args.length === 0 ? [ms] : args, target)
+        },
+      })
+      try {
+        return await fn()
+      }
+      finally {
+        globalThis.Date = RealDate
+      }
+    }
+
+    /** SYNTHETIC: an empty ANAS target under `iqn` — what a landed `/iscsi create` leaves. */
+    function landedTargetManifest(iqn: string): string {
+      const tpg = `iscsi/${iqn}/tpgt_1`
+      return [
+        `D iscsi/${iqn}`,
+        `D ${tpg}`,
+        `F ${tpg}/enable = 1`,
+        `D ${tpg}/attrib`,
+        `F ${tpg}/attrib/authentication = 0`,
+        `F ${tpg}/attrib/generate_node_acls = 0`,
+        `F ${tpg}/attrib/demo_mode_discovery = 0`,
+        `F ${tpg}/dynamic_sessions = `,
+        `D ${tpg}/np`,
+        `D ${tpg}/lun`,
+        `D ${tpg}/acls`,
+      ].join('\n')
+    }
+
+    /** Make the mock land a `/iscsi create <iqn>` in the tree the way LIO does. */
+    function createLands(): void {
+      const mock = mockOf()
+      const exec = mock.exec.bind(mock)
+      mock.exec = async (command, args, o) => {
+        if (command === TARGETCLI && args[0] === '/iscsi' && args[1] === 'create') {
+          mock.calls.push({ command, args })
+          await materializeConfigfsManifest(landedTargetManifest(args[2]), join(dir, 'target'))
+          return { stdout: '', stderr: '', exitCode: 0 }
+        }
+        return exec(command, args, o)
+      }
+    }
+
+    it('the tree becomes an incomplete restore while the job waits — the job refuses with the degraded sentence and runs no targetcli', async () => {
+      // RED before: the job asked nothing again — it created and saved the
+      // truncated tree over saveconfig.json, the exact permanent loss GT-22 exists to stop.
+      await serveAnas()
+      letItRun()
+      const lock = await parkRepairLock()
+      parked.push(lock)
+      const res = await call('POST', '/v1/iscsi/targets', createBody('other'))
+      assert.equal(res.statusCode, 202, JSON.stringify(res.body))
+      await writeFile(join(dir, 'saveconfig.json'), anasSaveconfig(true))
+      lock.release()
+      await lock.held
+      const job = await waitForJob(res.body.job!.id)
+      assert.equal(job.status, 'failed', JSON.stringify(job.error))
+      assert.equal(job.error!.code, 'CONFLICT', JSON.stringify(job.error))
+      assert.match(job.error!.message, /INCOMPLETE restore/)
+      assert.match(job.error!.message, /ghost/)
+      assert.deepEqual(mutations(), [], JSON.stringify(mutations().map(c => [c.command, c.args])))
+    })
+
+    it('two creates of one name mint different IQNs — the second job fails on the name gate and runs no targetcli', async () => {
+      // RED before: the job asked nothing again — the second create ran its whole
+      // sequence and LIO happily made a SECOND target carrying the same name:
+      // the IQN carries this month's `yyyy-mm`, and the lock key is the whole IQN.
+      await serveAnas()
+      letItRun()
+      createLands()
+      const lock = await parkRepairLock()
+      parked.push(lock)
+      const first = await call('POST', '/v1/iscsi/targets', createBody('dupname'))
+      assert.equal(first.statusCode, 202, JSON.stringify(first.body))
+      const thisMonth = anasIqn('dupname', { nodeName: NODE_NAME })
+      const older = anasIqn('dupname', { nodeName: NODE_NAME, date: new Date(Date.UTC(2020, 0, 15)) })
+      const second = await withFrozenDate(Date.UTC(2020, 0, 15), () => call('POST', '/v1/iscsi/targets', createBody('dupname')))
+      assert.equal(second.statusCode, 202, JSON.stringify(second.body))
+      lock.release()
+      await lock.held
+      const job1 = await waitForJob(first.body.job!.id)
+      assert.equal(job1.status, 'completed', JSON.stringify(job1.error))
+      const job2 = await waitForJob(second.body.job!.id)
+      assert.equal(job2.status, 'failed')
+      assert.equal(job2.error!.code, 'CONFLICT', JSON.stringify(job2.error))
+      // The request's sentence, naming the target that got there first.
+      assert.equal(
+        job2.error!.message,
+        `A target named 'dupname' already exists on this node (${thisMonth}). There is no rename in LIO — pick another name.`,
+      )
+      assert.deepEqual(
+        mockOf().calls.filter(c => c.command === TARGETCLI && c.args.join(' ').includes(older)),
+        [],
+        JSON.stringify(mutations().map(c => [c.command, c.args])),
+      )
+    })
+
+    it('the request-time refusal is byte-identical — LIO not installed', async () => {
+      await serve()
+      const res = await call('POST', '/v1/iscsi/targets', createBody('other'))
+      assert.equal(res.statusCode, 409)
+      assert.deepEqual(res.body.error, {
+        code: 'CONFLICT',
+        reason: 'lio-not-installed',
+        message: `The LIO iSCSI target stack is not present on this node, so nothing can be created: `
+          + `install 'targetcli-fb python3-rtslib-fb' first. The packages enable and start the restore service themselves, `
+          + `and the kernel modules load on the first targetcli call — nothing else has to be arranged.`,
+      })
+    })
+
+    it('the request-time refusal is byte-identical — degraded restore', async () => {
+      await serveAnas({ hole: true })
+      const res = await call('POST', '/v1/iscsi/targets', createBody('other'))
+      assert.equal(res.statusCode, 409)
+      assert.deepEqual(res.body.error, {
+        code: 'CONFLICT',
+        reason: 'degraded-restore',
+        message: `The live iSCSI configuration is an INCOMPLETE restore — the saved configuration has `
+          + `1 LUN the kernel does not: LUN 1 of ${ANAS_IQN} (backstore 'ghost', ${HOLE_PATH}). `
+          + `Every mutation ends in 'targetcli saveconfig', and saving now would write the hole into `
+          + `/etc/rtslib-fb-target/saveconfig.json permanently. Bring the backing storage back (import the pool, `
+          + `restore the image), then use Repair on the iSCSI screen, and retry.`,
+      })
+    })
+
+    it('the request-time refusal is byte-identical — namesake under the generated IQN', async () => {
+      await serveAnas()
+      const res = await call('POST', '/v1/iscsi/targets', createBody('vmstore'))
+      assert.equal(res.statusCode, 409)
+      assert.deepEqual(res.body.error, {
+        code: 'CONFLICT',
+        reason: 'target-exists',
+        message: `A target named 'vmstore' already exists on this node (${ANAS_IQN}). There is no rename in LIO — pick another name.`,
+      })
+    })
+
+    it('the request-time refusal is byte-identical — zero ACLs stays an inline 400', async () => {
+      await serveAnas()
+      const res = await call('POST', '/v1/iscsi/targets', { name: 'other', portals: [{ address: '192.168.200.50' }], acls: [] })
+      assert.equal(res.statusCode, 400)
+      assert.deepEqual(res.body.error, {
+        code: 'VALIDATION_ERROR',
+        message: `A target needs at least one initiator ACL — discovery is closed to initiators not listed here `
+          + `(demo mode is off), so a target with no ACLs is invisible to everyone; add the initiator IQN of each `
+          + `host that should see it`,
+      })
+    })
+  })
+
+  // --- own.4 (f): "Also destroy" refuses a backing ANAS cannot destroy ------
+
+  describe('DELETE luns/:n?destroyBacking=true — a backing ANAS cannot destroy is refused before any confirm', () => {
+    // The foreign kind that KEEPS the target ANAS's (cr4 D-11: the image matches
+    // no ZFS dataset and the AHR topology read failed, so the owner is unknown,
+    // never a positive hands-off) — the state where `foreignGate` passes and
+    // only the backing-kind answer stands between the door and a delete that
+    // promises a removal `deleteIscsiLun` would not perform.
+    const refusalSentence = `LUN 1 of '${ANAS_IQN}' is backed by ${SERVED_IMAGE}, which ANAS reports as 'foreign': `
+      + `it is not a volume or an image file that ANAS can destroy. Delete the LUN without "Also destroy"; `
+      + `that removes the LUN and keeps the backing. This refusal has no confirm bypass.`
+
+    // The image's existence check answers "there" — the foreignness comes from
+    // WHERE it sits, not from it being missing (an absent file would read
+    // `unresolved`, and the degraded guard would refuse for another reason).
+    let savedBackingPresent: string | undefined
+    beforeEach(() => {
+      savedBackingPresent = process.env.ANAS_ISCSI_BACKING_PRESENT
+      process.env.ANAS_ISCSI_BACKING_PRESENT = SERVED_IMAGE
+    })
+    afterEach(() => {
+      if (savedBackingPresent === undefined)
+        delete process.env.ANAS_ISCSI_BACKING_PRESENT
+      else
+        process.env.ANAS_ISCSI_BACKING_PRESENT = savedBackingPresent
+    })
+
+    // A red test that throws before its release must not leave the iSCSI mutex
+    // held forever — that would stall every later job in this file.
+    const parked: { release: () => void }[] = []
+    afterEach(() => {
+      for (const lock of parked.splice(0))
+        lock.release()
+    })
+
+    /** The image LUN now resolves onto no ZFS dataset, and the AHR read fails: kind `foreign`. */
+    function foreignOwnerReads(mocks: ReturnType<typeof mountReadsFollow>): void {
+      mocks.table = { stdout: TANKLESS_TABLE, exitCode: 0 }
+      mocks.mdstatFails = true
+    }
+
+    it('a foreign LUN with "Also destroy" — refused with the one sentence; no confirm code is minted', async () => {
+      // RED before: a CONFIRMATION_REQUIRED challenge whose warning promised
+      // "The image file /tank/images/imgdisk.raw WILL be removed." — and the
+      // confirmed job deleted the LUN and the backstore, saved, and silently
+      // kept the image: `deleteIscsiLun` destroys only a zvol or a file.
+      await serveAnas({ fileLun: SERVED_IMAGE })
+      foreignOwnerReads(mountReadsFollow(mockOf()))
+      const res = await call('DELETE', `${targetUrl()}/luns/1?destroyBacking=true`)
+      assert.equal(res.statusCode, 409, JSON.stringify(res.body))
+      assert.equal(res.body.error!.code, 'CONFLICT')
+      assert.equal(res.body.error!.reason, 'backing-not-destroyable')
+      assert.equal(res.body.error!.message, refusalSentence)
+      assert.ok(!res.headers['x-anas-confirm-code'], 'no confirm for a removal the door will not perform')
+      assert.deepEqual(mutations(), [], JSON.stringify(mutations().map(c => [c.command, c.args])))
+    })
+
+    it('the same foreign LUN WITHOUT "Also destroy" — unchanged: the confirm challenge still comes', async () => {
+      // Green before AND after: removing the LUN and keeping the backing is
+      // exactly what the refusal sentence tells the operator to do.
+      await serveAnas({ fileLun: SERVED_IMAGE })
+      foreignOwnerReads(mountReadsFollow(mockOf()))
+      const res = await call('DELETE', `${targetUrl()}/luns/1`)
+      assert.equal(res.statusCode, 409, JSON.stringify(res.body))
+      assert.equal(res.body.error!.code, 'CONFIRMATION_REQUIRED')
+      assert.ok(res.headers['x-anas-confirm-code'])
+      assert.ok(res.body.error!.warnings!.some(w => /is kept/.test(w)), JSON.stringify(res.body.error!.warnings))
+    })
+
+    it('a file LUN whose kind turns foreign while the job waits — the job fails with the sentence and removes nothing', async () => {
+      // RED before: the job unmapped, deleted the backstore, saved, and kept
+      // the image the confirm it honoured had promised to remove.
+      await serveAnas({ fileLun: SERVED_IMAGE })
+      const mock = mockOf()
+      resolveImageOnTank(mock)
+      const mounts = mountReadsFollow(mock)
+      letItRun()
+      const challenge = await call('DELETE', `${targetUrl()}/luns/1?destroyBacking=true`)
+      assert.equal(challenge.body.error!.code, 'CONFIRMATION_REQUIRED', JSON.stringify(challenge.body))
+      const code = String(challenge.headers['x-anas-confirm-code'])
+      const lock = await parkRepairLock()
+      parked.push(lock)
+      const res = await call('DELETE', `${targetUrl()}/luns/1?destroyBacking=true`, undefined, { 'x-anas-confirm': code })
+      assert.equal(res.statusCode, 202, JSON.stringify(res.body))
+      // While the job waited, `tank` unmounted and the AHR topology stopped
+      // reading: the same LUN at the same path now reports kind `foreign`.
+      foreignOwnerReads(mounts)
+      lock.release()
+      await lock.held
+      const job = await waitForJob(res.body.job!.id)
+      assert.equal(job.status, 'failed', JSON.stringify(job.error))
+      assert.equal(job.error!.code, 'CONFLICT', JSON.stringify(job.error))
+      assert.equal(job.error!.message, refusalSentence)
+      assert.deepEqual(mutations(), [], JSON.stringify(mutations().map(c => [c.command, c.args])))
     })
   })
 })

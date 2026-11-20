@@ -11,11 +11,9 @@ import {
   aclAuthRequirement,
   aclSatisfiesAuth,
   AddIscsiLunRequest,
-  anasTargetName,
   CreateIscsiTargetRequest,
   DeleteIscsiLunQuery,
   emptyAclsSentence,
-  isAnasIqn,
   IscsiIqn,
   IscsiTargetStateRequest,
   lunGrowGuidance,
@@ -39,6 +37,7 @@ import {
   notAlreadyGate,
   repairClaims,
   saveableGate,
+  targetCreateSpec,
   targetLunsGate,
   targetSessionsGate,
   targetView,
@@ -351,26 +350,33 @@ export async function iscsiMutationRoutes(server: FastifyInstance, opts: IscsiMu
     // the target's identity for life and must follow the one convention the read
     // layer recognises.
     const iqn = newTargetIqn(req.name)
-    // cr3 (ISCSI-L9): the NAME is what must be free, not the whole IQN — the
-    // IQN carries this month's `yyyy-mm`, so comparing it let the same name be
-    // created again next month beside the first.
-    const namesake = state.targets.find(t => t.iqn === iqn || (isAnasIqn(t.iqn) && anasTargetName(t.iqn) === anasTargetName(iqn)))
-    if (namesake) {
-      reply.code(409)
-      return {
-        error: {
-          code: 'CONFLICT',
-          reason: 'target-exists',
-          message: `A target named '${req.name}' already exists on this node (${namesake.iqn}). There is no rename in LIO — pick another name.`,
-        },
-      }
-    }
+
+    // Story own.4 (f): this door's refusals are ONE gate list, asked here and
+    // again inside the job — `targetCreateSpec` (services/iscsi-guard.ts).
+    // The pre-flight's read seeds the spec's first run; nothing the request
+    // reads reaches the job. The saveable gate closes the old gap where a tree
+    // that became an incomplete restore while the job waited had its truncated
+    // live state saved over `saveconfig.json` (GT-22); the name gate (cr3
+    // ISCSI-L9: the NAME must be free, the IQN carries this month's `yyyy-mm`)
+    // is re-asked under the iSCSI mutex, so a namesake created meanwhile under
+    // another IQN fails the second job with the request's sentence and zero
+    // `targetcli`.
+    const spec = targetCreateSpec(guardDeps, iqn, req.name, {
+      seed: state,
+      // cr.40 (§4.2): the IQN it creates is the target's key.
+      locks: async () => [iscsiTargetClaim(iqn)],
+    })
+    const pre = await guardCheck(spec)
+    if ('refusal' in pre)
+      return sendGuardRefusal(reply, pre.refusal)
 
     // A target with ZERO ACLs is invisible to every initiator: ANAS creates
     // every target with demo_mode_discovery=0 and generate_node_acls=0, so
     // discovery answers nothing for one nobody is listed on — the operator
     // would get "No portals found" and nothing on the node to say why.
-    // Refuse with the sentence rather than create the mystery.
+    // Refuse with the sentence rather than create the mystery. It depends on
+    // the request body only, so it stays inline, after the gate list as it
+    // always came after the name check.
     if (req.acls.length === 0) {
       reply.code(400)
       return {
@@ -390,14 +396,16 @@ export async function iscsiMutationRoutes(server: FastifyInstance, opts: IscsiMu
     const job = jobQueue.submit(
       'iscsi.target.create',
       { ...identity, params: { target: iqn, portals: req.portals.length, acls: req.acls.length, auth: req.auth } },
-      async updateProgress => withIscsiLock(async () => {
-        const result = await createIscsiTarget(mutateOptions(updateProgress), req, iqn)
+      // Ruling (j): the body acts only after the guard's job door re-read the
+      // state and re-ran every gate under the iSCSI mutex; what is left here is
+      // the act.
+      iscsiGuarded(spec, pre, async (_object, ctx) => {
+        const result = await createIscsiTarget(mutateOptions(ctx.updateProgress), req, iqn)
         return { ...result, warnings }
       }),
-      // cr.40 (§4.2): the IQN it creates is the target's key — two creates of
-      // one name serialise, and the second's `/iscsi create` refuses with
-      // nothing done.
-      { locks: [iscsiTargetClaim(iqn)] },
+      // The claims the spec derived at the route door; the job's recompute
+      // (cr.64b1 (D)) checks its own re-read against exactly these.
+      { locks: pre.locks },
     )
 
     reply.code(202)
