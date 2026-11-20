@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { MockExecutor } from '../../executor/mock.js'
 import { zfsSnapshotListArgs } from '../../parsers/zfs-list.js'
 import { lunsMappingBackstore } from '../iscsi-configfs.js'
-import { lunDeleteSpec, zvolSnapshotNames } from '../iscsi-guard.js'
+import { lunDeleteSpec, targetRevision, zvolSnapshotNames } from '../iscsi-guard.js'
 import { computeIscsiHealth } from '../iscsi-health.js'
 import { holeRepairVerdict } from '../iscsi-hole.js'
 import { assertSaveable, createSparseImage, deleteIscsiLun, resizeFileLun, runTargetcli, TARGETCLI, TargetcliArgError, updateIscsiTarget, ZFS } from '../iscsi-mutate.js'
@@ -642,5 +642,26 @@ describe('own.4 (c) — a hole Repair cannot put back is named as such, never "u
     assert.match(refused.message, /has 1 LUN the kernel does not: LUN 1 of /)
     assert.match(refused.message, /then use Repair on the iSCSI screen, and retry\./)
     assert.match(refused.message, /LUN 0 of .* is missing too, and Repair cannot put it back: the saved configuration records no size/)
+  })
+})
+
+describe('the portal key — address compared case-insensitively, port exactly (own.4 (g))', () => {
+  it('a target edit that resends the same portal in another case adds and removes nothing', async () => {
+    const t = { ...target(), portals: [{ address: 'fd00:6774:0:1::1', port: 3260, family: 'inet6' as const, carriedByInterface: true }] }
+    const mock = okExecutor()
+    const result = await updateIscsiTarget({ executor: mock }, t, { portals: [{ address: 'FD00:6774:0:1::1', port: 3260 }] })
+    assert.equal(result.portalsAdded, 0)
+    assert.equal(result.portalsRemoved, 0)
+    // No portal is created or deleted (the edit still saves, as every edit does).
+    assert.deepEqual(argv(mock), ['targetcli saveconfig'])
+  })
+
+  it('a target\'s revision does not move when a portal address only changes case', () => {
+    const lower = { ...target(), portals: [{ address: 'fd00:6774:0:1::1', port: 3260, family: 'inet6' as const, carriedByInterface: true }] }
+    const upper = { ...target(), portals: [{ address: 'FD00:6774:0:1::1', port: 3260, family: 'inet6' as const, carriedByInterface: true }] }
+    assert.equal(targetRevision(lower), targetRevision(upper))
+    // A different PORT is a different revision (the port is compared exactly).
+    const otherPort = { ...target(), portals: [{ address: 'fd00:6774:0:1::1', port: 3261, family: 'inet6' as const, carriedByInterface: true }] }
+    assert.notEqual(targetRevision(lower), targetRevision(otherPort))
   })
 })

@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
+import { LIO_AUTH_NULL } from '@anas/shared'
 import { MockExecutor } from '../../executor/mock.js'
 import { mockFixtures } from '../../fixtures/loader.js'
 import { LVS_ARGS, PVS_ARGS, VGS_ARGS } from '../../parsers/lvm-report.js'
@@ -13,13 +14,13 @@ import { mdadmDetailExportArgs } from '../../parsers/mdadm-detail.js'
 import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
 import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS, AhrTopologyUnreadableError } from '../ahr-topology.js'
 import {
-  ACL_AUTH_NULL,
   aclAuthPath,
   addIscsiLun,
   applyAclCredentials,
   assertConfigshellArgs,
   assertNoSecretArgs,
   assertSaveable,
+  backingRequestPath,
   claimsFromTargets,
   createIscsiTarget,
   createSparseImage,
@@ -45,7 +46,6 @@ import {
   TargetcliError,
   withIscsiLock,
   zvolDataset,
-  zvolDevicePath,
   zvolExistsArgs,
 } from '../iscsi-mutate.js'
 import { attributeTokens, ISCSI_MAX_UNMAP_LBA_COUNT, replayAttributes } from '../iscsi-rules.js'
@@ -511,8 +511,8 @@ describe('applyAclCredentials — value / null / omitted = set / clear / keep', 
     // A zero-length write would store an EMPTY credential and mark it as SET;
     // the kernel's auth store only treats the literal `NULL` as a clear.
     await applyAclCredentials(dir, IQN, 1, { initiatorIqn: INITIATOR, chapSecret: null, chapUserid: null })
-    assert.equal(await readFile(join(authDir(), 'password'), 'utf8'), ACL_AUTH_NULL)
-    assert.equal(await readFile(join(authDir(), 'userid'), 'utf8'), ACL_AUTH_NULL)
+    assert.equal(await readFile(join(authDir(), 'password'), 'utf8'), LIO_AUTH_NULL)
+    assert.equal(await readFile(join(authDir(), 'userid'), 'utf8'), LIO_AUTH_NULL)
   })
 
   it('a write failure names the FILE and never the value', async () => {
@@ -1139,8 +1139,8 @@ describe('resolveZvolBacking — PVE territory is never a candidate', () => {
   })
 
   it('the two path helpers round-trip', () => {
-    assert.equal(zvolDevicePath('tank/vol1'), '/dev/zvol/tank/vol1')
-    assert.equal(zvolDevicePath('/dev/zvol/tank/vol1'), '/dev/zvol/tank/vol1')
+    assert.equal(backingRequestPath('tank/vol1'), '/dev/zvol/tank/vol1')
+    assert.equal(backingRequestPath('/dev/zvol/tank/vol1'), '/dev/zvol/tank/vol1')
     assert.equal(zvolDataset('/dev/zvol/tank/vol1'), 'tank/vol1')
   })
 })

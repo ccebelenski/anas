@@ -46,6 +46,7 @@ import type { HoleIoFacts } from './iscsi-hole.js'
 import type { BackingClassification } from './iscsi-ownership.js'
 import type { IscsiReadContext } from './iscsi.js'
 import type { RestoreJobFacts, RestoreMarkRead } from './restore-mark.js'
+import { portalKey } from '@anas/shared'
 import { holeKey, holeRepairVerdict } from './iscsi-hole.js'
 import { classifyBacking } from './iscsi-ownership.js'
 import { iscsiAvailability, liveUnreadablePaths, normalizePlugin, targetTpgs } from './iscsi.js'
@@ -374,10 +375,10 @@ export function computeIscsiHealth(
           }
         }
 
-        const persistedPortals = new Set(persistedTpg.portals.map(p => `${p.address.toLowerCase()}:${p.port}`))
-        const livePortals = new Set(liveTpg.portals.map(p => `${p.address.toLowerCase()}:${p.port}`))
+        const persistedPortals = new Set(persistedTpg.portals.map(p => portalKey(p)))
+        const livePortals = new Set(liveTpg.portals.map(p => portalKey(p)))
         for (const p of liveTpg.portals) {
-          if (!persistedPortals.has(`${p.address.toLowerCase()}:${p.port}`)) {
+          if (!persistedPortals.has(portalKey(p))) {
             foreignChanges.push({
               kind: 'portal-not-persisted',
               targetIqn: target.iqn,
@@ -386,7 +387,7 @@ export function computeIscsiHealth(
           }
         }
         for (const p of persistedTpg.portals) {
-          if (!livePortals.has(`${p.address.toLowerCase()}:${p.port}`)) {
+          if (!livePortals.has(portalKey(p))) {
             foreignChanges.push({
               kind: 'portal-not-restored',
               targetIqn: target.iqn,

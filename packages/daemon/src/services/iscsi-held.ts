@@ -39,11 +39,9 @@ import type { IscsiClaim, IscsiHeldByLun, IscsiTargetDetail } from '@anas/shared
 import type { CommandExecutor } from '../executor/types.js'
 import type { Advisory } from '../safety/guard.js'
 import type { IscsiPaths } from './iscsi.js'
+import { configPathKey } from '@anas/shared'
 import { iscsiClaims, readIscsiState } from './iscsi-mutate.js'
 import { liveUnreadablePaths, targetTpgs } from './iscsi.js'
-
-/** Trailing slashes, stripped before any path comparison. */
-const TRAILING_SLASH_RE = /\/+$/
 
 /**
  * What the caller is about to touch. Any field that is set is tried; a claim
@@ -78,11 +76,6 @@ export interface IscsiClaimCache {
    * first-class healthy answer, not a failure.
    */
   readFailed: () => Promise<boolean>
-}
-
-/** Strip trailing slashes for path comparison (`/tank/` → `/tank`). */
-function canonical(path: string): string {
-  return path.replace(TRAILING_SLASH_RE, '') || '/'
 }
 
 /**
@@ -148,7 +141,7 @@ export function claimHoldsSubject(claim: IscsiClaim, subject: HeldByLunSubject):
     return true
   }
   if (subject.path !== undefined && subject.path.startsWith('/') && claim.backingPath.length > 0
-    && isUnder(canonical(claim.backingPath), canonical(subject.path))) {
+    && isUnder(configPathKey(claim.backingPath), configPathKey(subject.path))) {
     return true
   }
   return false

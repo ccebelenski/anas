@@ -39,7 +39,7 @@ import type { StatDevice } from './iscsi-served.js'
 import type { StubVerdict } from './iscsi-stub.js'
 import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { anasTargetName } from '@anas/shared'
+import { anasTargetName, portalKey } from '@anas/shared'
 import { LIO_SAVECONFIG_PATH, readLioSaveconfigState, storageObjectsByName } from '../parsers/lio-saveconfig.js'
 import { PVE_STORAGE_CFG, readPveStorages, readZfsMountpointsFull } from '../parsers/pve-storage.js'
 import { readAhrPools } from './ahr-topology.js'
@@ -532,11 +532,6 @@ export function attributesFromPersisted(s: SaveconfigStorageObject): IscsiLunAtt
   return out
 }
 
-/** Key a portal by its normalised address and port. */
-function portalKey(address: string, port: number): string {
-  return `${address.toLowerCase()}:${port}`
-}
-
 function buildPortal(p: ConfigfsPortal | { address: string, port: number, ipv6: boolean, iser?: boolean | null, offload?: boolean | null }, nodeAddresses: Set<string> | null): IscsiPortal {
   const portal: IscsiPortal = {
     address: p.address,
@@ -622,9 +617,9 @@ function buildTpg(
   // --- portals: union, live first ---------------------------------------
   const portals = new Map<string, IscsiPortal>()
   for (const p of liveTpg?.portals ?? [])
-    portals.set(portalKey(p.address, p.port), buildPortal(p, ctx.nodeAddresses))
+    portals.set(portalKey(p), buildPortal(p, ctx.nodeAddresses))
   for (const p of persistedTpg?.portals ?? []) {
-    const key = portalKey(p.address, p.port)
+    const key = portalKey(p)
     if (!portals.has(key))
       portals.set(key, buildPortal(p, ctx.nodeAddresses))
   }

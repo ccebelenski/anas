@@ -145,6 +145,12 @@ describe('CreateIscsiTargetRequest', () => {
       ...base,
       portals: [{ address: '192.168.200.50' }, { address: '192.168.200.50', port: 3260 }],
     }).success, false)
+    // LIO compares the address case-insensitively: the same IPv6 portal in a
+    // different case is still the same portal.
+    assert.equal(CreateIscsiTargetRequest.safeParse({
+      ...base,
+      portals: [{ address: 'fd00:6774:0:1::1' }, { address: 'FD00:6774:0:1::1' }],
+    }).success, false)
     assert.equal(CreateIscsiTargetRequest.safeParse({
       ...base,
       acls: [{ initiatorIqn: 'iqn.1993-08.org.debian:01:a' }, { initiatorIqn: 'iqn.1993-08.org.debian:01:a' }],

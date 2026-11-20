@@ -9,6 +9,17 @@
 import type { Dataset, DatasetProperties, Snapshot } from '@anas/shared'
 import { parseDedupRatio, parseHumanSize, parseZfsBool, parseZfsDate, parseZfsJson } from './utils.js'
 
+/**
+ * ZFS's own answer when a named dataset is not there — the `zfs list` stderr
+ * (captured: `fixtures/iscsi/zfs-list-t-volume-absent.stderr.txt`,
+ * `cannot open 'zfspool/anas-cr64cr-nonexistent': dataset does not exist`).
+ *
+ * `/i` keeps the datasets and replication doors — which also read a REMOTE
+ * zfs's stderr — byte-for-byte as they were; the iSCSI and restore doors widen
+ * only for a capitalised message zfs does not print.
+ */
+export const ZFS_DATASET_ABSENT_RE = /dataset does not exist/i
+
 interface ZfsPropertyRaw {
   /**
    * libzfs prints every property value as a JSON STRING, `-p` included — so a

@@ -336,6 +336,11 @@ export const IscsiPortal = z.object({
 })
 export type IscsiPortal = z.infer<typeof IscsiPortal>
 
+/** `address:port` the way LIO compares portals: address case-insensitive, port exact. */
+export function portalKey(p: { address: string, port: number }): string {
+  return `${p.address.toLowerCase()}:${p.port}`
+}
+
 // ---------------------------------------------------------------------------
 // LUNs and backstores
 // ---------------------------------------------------------------------------
@@ -1204,15 +1209,18 @@ function utf8Length(s: string): number {
  * username or secret that merely STARTS with `NULL` is stored as "not set",
  * and CHAP login fails with nothing to say why. Refused at the boundary.
  * (Read from the kernel source; a node check settles the exact compare.)
+ *
+ * It is also what a clear WRITES: a zero-length write would store an EMPTY
+ * credential and mark it as set, so clearing a CHAP value means writing `NULL`.
  */
-const LIO_AUTH_NULL_PREFIX = 'NULL'
+export const LIO_AUTH_NULL = 'NULL'
 /**
  * THE one rule for "is this stored CHAP value unset?" (cr3, ISCSI-L12) — the
  * kernel's own: empty, or anything that starts with `NULL`. The configfs
  * reader and the saveconfig parser both ask it, so they cannot disagree.
  */
 export function lioAuthUnset(value: string): boolean {
-  return value === '' || value.startsWith(LIO_AUTH_NULL_PREFIX)
+  return value === '' || value.startsWith(LIO_AUTH_NULL)
 }
 
 const CHAP_NULL_PREFIX_MESSAGE = 'A CHAP username or secret may not start with \'NULL\' — LIO reads any value beginning with those four letters as "not set"'
@@ -1220,7 +1228,7 @@ const CHAP_NULL_PREFIX_MESSAGE = 'A CHAP username or secret may not start with \
 export const IscsiChapSecret = z
   .string()
   .refine(s => !hasControlChars(s), 'Control characters are not allowed in a CHAP secret')
-  .refine(s => !s.startsWith(LIO_AUTH_NULL_PREFIX), CHAP_NULL_PREFIX_MESSAGE)
+  .refine(s => !s.startsWith(LIO_AUTH_NULL), CHAP_NULL_PREFIX_MESSAGE)
   .refine(
     s => utf8Length(s) >= ISCSI_CHAP_SECRET_MIN_BYTES && utf8Length(s) <= ISCSI_CHAP_SECRET_MAX_BYTES,
     `A CHAP secret must be ${ISCSI_CHAP_SECRET_MIN_BYTES}–${ISCSI_CHAP_SECRET_MAX_BYTES} bytes (initiators enforce this range; the target does not)`,
@@ -1238,7 +1246,7 @@ export const IscsiChapUserid = z
   // Printable ASCII, space excluded: U+0021 '!' through U+007E '~'. Spelled with
   // the escapes rather than the literal range so the bounds are unambiguous.
   .regex(/^[\u0021-\u007E]+$/, 'A CHAP username must be printable ASCII with no spaces')
-  .refine(s => !s.startsWith(LIO_AUTH_NULL_PREFIX), CHAP_NULL_PREFIX_MESSAGE)
+  .refine(s => !s.startsWith(LIO_AUTH_NULL), CHAP_NULL_PREFIX_MESSAGE)
 
 /**
  * How a target authenticates its initiators.
@@ -1277,8 +1285,11 @@ const IPV4_LINK_LOCAL_RE = /^169\.254\./
 /** One IPv6 hextet. */
 const HEXTET_RE = /^[0-9a-f]{1,4}$/i
 
-/** The wildcard addresses a portal must never be bound to (the threat model). */
-const WILDCARD_ADDRESSES = new Set(['0.0.0.0', '::'])
+/**
+ * The wildcard listen addresses: a portal must never be bound to one (the
+ * threat model), and targetcli's default portal is one (GT-8: `0.0.0.0:3260`).
+ */
+export const WILDCARD_ADDRESSES: ReadonlySet<string> = new Set(['0.0.0.0', '::'])
 
 function isIpv4(s: string): boolean {
   if (!IPV4_RE.test(s))
@@ -1504,7 +1515,7 @@ export const CreateIscsiTargetRequest = z
   .superRefine((req, ctx) => {
     const seen = new Set<string>()
     for (const p of req.portals) {
-      const key = `${p.address.toLowerCase()}:${p.port}`
+      const key = portalKey(p)
       if (seen.has(key))
         ctx.addIssue({ code: 'custom', path: ['portals'], message: `Portal ${p.address}:${p.port} is listed twice` })
       seen.add(key)
@@ -1544,7 +1555,7 @@ export const UpdateIscsiTargetRequest = z
   .superRefine((req, ctx) => {
     const seen = new Set<string>()
     for (const p of req.portals ?? []) {
-      const key = `${p.address.toLowerCase()}:${p.port}`
+      const key = portalKey(p)
       if (seen.has(key))
         ctx.addIssue({ code: 'custom', path: ['portals'], message: `Portal ${p.address}:${p.port} is listed twice` })
       seen.add(key)

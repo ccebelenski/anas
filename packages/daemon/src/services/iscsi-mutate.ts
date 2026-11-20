@@ -53,7 +53,8 @@ import { randomUUID } from 'node:crypto'
 import { open, unlink, writeFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
-import { anasIqn, IscsiIqn } from '@anas/shared'
+import { anasIqn, IscsiIqn, LIO_AUTH_NULL, portalKey, WILDCARD_ADDRESSES } from '@anas/shared'
+import { ZFS_DATASET_ABSENT_RE } from '../parsers/zfs-list.js'
 import { zfsDatasetClaims } from '../safety/guard.js'
 import { readPoolGuid } from '../safety/stable-id.js'
 import { ahrPoolHolding, readAhrPools } from './ahr-topology.js'
@@ -306,9 +307,6 @@ function refuseBeforeFirstAct(refusal: IscsiRefusal | null): void {
     throw new Error(refusal.message)
 }
 
-/** The wildcard listen addresses (GT-8: targetcli's default portal is `0.0.0.0:3260`). */
-const WILDCARD_PORTAL_ADDRESSES = new Set(['0.0.0.0', '::'])
-
 // ---------------------------------------------------------------------------
 // CHAP secrets — configfs, never argv
 // ---------------------------------------------------------------------------
@@ -316,16 +314,6 @@ const WILDCARD_PORTAL_ADDRESSES = new Set(['0.0.0.0', '::'])
 /** The four ACL auth value files, and nothing else, may be written. */
 export const ACL_AUTH_FILES = ['userid', 'password', 'userid_mutual', 'password_mutual'] as const
 export type AclAuthFile = (typeof ACL_AUTH_FILES)[number]
-
-/**
- * LIO's sentinel for "this credential is not set".
- *
- * The kernel's node-ACL auth store treats the literal string `NULL` as a clear
- * (it drops the corresponding `NAF_*_IN_SET` flag); a zero-length write would
- * instead store an EMPTY credential and mark it as set. So clearing a CHAP
- * secret means writing `NULL`, not writing nothing.
- */
-export const ACL_AUTH_NULL = 'NULL'
 
 /**
  * The configfs path of one ACL auth value.
@@ -421,7 +409,7 @@ export async function applyAclCredentials(
     if (value === undefined)
       continue
     const path = aclAuthPath(configfsRoot, targetIqn, tag, acl.initiatorIqn, file)
-    await writeAclAuth(path, value === null ? ACL_AUTH_NULL : value)
+    await writeAclAuth(path, value === null ? LIO_AUTH_NULL : value)
     written.push(file)
   }
   return written
@@ -778,11 +766,6 @@ export function tpgAttributeTokens(auth: IscsiAuthMode): string[] {
 // Target edit
 // ---------------------------------------------------------------------------
 
-/** Compare two portals the way LIO does: address case-insensitively, port exactly. */
-function portalKey(address: string, port: number): string {
-  return `${address.toLowerCase()}:${port}`
-}
-
 /**
  * Edit a target: portals, ACLs, auth, secret rotation.
  *
@@ -816,8 +799,8 @@ export async function updateIscsiTarget(
   let portalsAdded = 0
   let portalsRemoved = 0
   if (req.portals !== undefined) {
-    const wanted = new Map(req.portals.map(p => [portalKey(p.address, p.port), p]))
-    const have = new Map(target.portals.map(p => [portalKey(p.address, p.port), p]))
+    const wanted = new Map(req.portals.map(p => [portalKey(p), p]))
+    const have = new Map(target.portals.map(p => [portalKey(p), p]))
     // cr3 (ISCSI-L13): the new portals are created FIRST. Removing first
     // meant a create that failed (an address LIO refuses, GT-25) left the
     // target listening on nothing at all; now it fails with the old portals
@@ -831,7 +814,7 @@ export async function updateIscsiTarget(
     const toAdd = [...wanted].filter(([key]) => !have.has(key)).map(([, p]) => p)
     const toRemove = [...have].filter(([key]) => !wanted.has(key)).map(([, p]) => p)
     const addedPorts = new Set(toAdd.map(p => p.port))
-    const wildcardFirst = toRemove.filter(p => WILDCARD_PORTAL_ADDRESSES.has(p.address) && addedPorts.has(p.port))
+    const wildcardFirst = toRemove.filter(p => WILDCARD_ADDRESSES.has(p.address) && addedPorts.has(p.port))
     const removeAfter = toRemove.filter(p => !wildcardFirst.includes(p))
     const remove = async (p: { address: string, port: number }) => {
       report(opts, `Removing portal ${p.address}:${p.port}`)
@@ -1090,13 +1073,18 @@ export interface BackingRefusal {
  * rather than being handed the nonsense path `/dev/zvol//dev/sdb`, which would
  * pattern-match as a zvol and sail through the ownership check.
  */
-export function zvolDevicePath(backing: string): string {
+export function backingRequestPath(backing: string): string {
   return backing.startsWith('/') ? backing : `/dev/zvol/${backing}`
 }
 
 /** The dataset name behind a zvol device path. */
 export function zvolDataset(devPath: string): string {
   return devPath.startsWith('/dev/zvol/') ? devPath.slice('/dev/zvol/'.length) : devPath
+}
+
+/** The ZFS volume behind a zvol LUN: its own dataset name, else the one in the device path. */
+export function volumeOf(x: { dataset?: string | null, backingPath: string }): string {
+  return x.dataset ?? zvolDataset(x.backingPath)
 }
 
 /**
@@ -1115,7 +1103,7 @@ export function resolveZvolBacking(
   backing: string,
   ctx: IscsiReadContext,
 ): { ok: ResolvedBacking } | { refusal: BackingRefusal } {
-  const path = zvolDevicePath(backing)
+  const path = backingRequestPath(backing)
   const c = classifyBacking(path, ctx.inputs)
   if (c.kind !== 'zvol') {
     return {
@@ -1604,8 +1592,6 @@ export async function mapLunIntoTarget(
   return index
 }
 
-/** zfs's stderr for a named dataset that is not there (captured `fixtures/iscsi/zfs-list-t-volume-absent.stderr.txt`). */
-const ZFS_DATASET_ABSENT_RE = /dataset does not exist/
 /** zfs's stderr for a named dataset of another type under `-t volume` (captured `…-filesystem.stderr.txt`). */
 const ZFS_WRONG_TYPE_RE = /operation not applicable to datasets of this type/
 
@@ -1889,7 +1875,7 @@ export async function lunBackingClaims(
   mode: LockMode,
 ): Promise<LockClaim[]> {
   if (backing.kind === 'zvol') {
-    const dataset = backing.dataset ?? zvolDataset(backing.backingPath)
+    const dataset = volumeOf(backing)
     const guid = await readPoolGuid(executor, dataset.split('/')[0]).catch(() => null)
     return zfsDatasetClaims(guid?.guid, dataset, mode)
   }
@@ -1957,7 +1943,7 @@ export async function deleteIscsiLun(
   if (destroyBacking) {
     try {
       if (lun.kind === 'zvol') {
-        const dataset = lun.dataset ?? zvolDataset(lun.backingPath)
+        const dataset = volumeOf(lun)
         report(opts, `Destroying volume ${dataset}`)
         const r = await executor.exec(ZFS, ['destroy', '--', dataset])
         if (r.exitCode !== 0)

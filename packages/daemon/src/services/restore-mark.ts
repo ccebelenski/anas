@@ -42,6 +42,7 @@ import type { EndedRun } from '../jobs/queue.js'
 import { createHash } from 'node:crypto'
 import { ImageRestoreFailureCode, RESTORE_MARK_PROPERTY, RestoreMark, zvolDatasetFromPath } from '@anas/shared'
 import { DEFAULT_MAX_PINNED, DEFAULT_MAX_RETAINED } from '../jobs/queue.js'
+import { ZFS_DATASET_ABSENT_RE } from '../parsers/zfs-list.js'
 
 const ZFS = '/usr/sbin/zfs'
 
@@ -84,9 +85,6 @@ const DEV_PREFIX = '/dev/'
 
 /** The article `describeRestoreMark` leads with. */
 const LEADING_A_RE = /^a /
-
-/** zfs's stderr for a named dataset that is not there. */
-const ZFS_ABSENT_RE = /dataset does not exist/
 
 /**
  * What one read of an object's mark found — tri-state plus "this object
@@ -195,7 +193,7 @@ async function readOne(executor: CommandExecutor, dataset: string): Promise<Rest
   }
   if (r.exitCode !== 0) {
     const line = r.stderr.trim().split('\n')[0] ?? ''
-    if (ZFS_ABSENT_RE.test(line))
+    if (ZFS_DATASET_ABSENT_RE.test(line))
       return { state: 'absent', dataset }
     return { state: 'unknown', dataset, reason: line || `zfs get exited with code ${r.exitCode}` }
   }

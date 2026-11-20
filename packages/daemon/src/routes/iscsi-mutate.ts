@@ -19,6 +19,7 @@ import {
   IscsiIqn,
   IscsiTargetStateRequest,
   lunGrowGuidance,
+  portalKey,
   UpdateIscsiLunRequest,
   UpdateIscsiTargetRequest,
 } from '@anas/shared'
@@ -36,7 +37,6 @@ import {
   lunNameFreeGate,
   lunUpdateSpec,
   notAlreadyGate,
-  portalKey,
   repairClaims,
   saveableGate,
   targetLunsGate,
@@ -73,8 +73,8 @@ import {
   setIscsiTargetState,
   setLunWriteBack,
   updateIscsiTarget,
+  volumeOf,
   withIscsiLock,
-  zvolDataset,
 } from '../services/iscsi-mutate.js'
 import { readIscsiHealth, readIscsiHealthWithQuarantine } from '../services/iscsi-quarantine.js'
 import { assertRepairable, planIscsiRepair, repairIscsiHoles } from '../services/iscsi-repair.js'
@@ -1136,7 +1136,7 @@ export async function iscsiMutationRoutes(server: FastifyInstance, opts: IscsiMu
         if (size !== undefined && l.size !== null && size > l.size) {
           if (l.kind === 'zvol') {
             // A zvol grow is live end to end — no LIO action at all (GT-28).
-            appliedSize = await growZvolLun(mutateOptions(updateProgress), l.dataset ?? zvolDataset(l.backingPath), size)
+            appliedSize = await growZvolLun(mutateOptions(updateProgress), volumeOf(l), size)
             // M1: a combined {size, writeBack} must do BOTH. The fileio branch
             // carries writeBack inside the replay (the create's `write_back=`
             // plus its attribute token), but growZvolLun is a bare
@@ -1240,7 +1240,7 @@ export async function iscsiMutationRoutes(server: FastifyInstance, opts: IscsiMu
     // the other value is 409 CONFIRM_SCOPE_CHANGED naming `destroyBacking`.
     // The flag arrives normalised (absent ≡ false, DeleteIscsiLunQuery's
     // default), so an omitted flag and an explicit `false` sign the same.
-    const dataset = lun.dataset ?? zvolDataset(lun.backingPath)
+    const dataset = volumeOf(lun)
     if (!guardConfirm(confirmStore, request, reply, spec, pre, {
       validated: { target: iqn, lun: index, destroyBacking },
       address: ['target', 'lun'],

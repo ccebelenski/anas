@@ -56,13 +56,7 @@
  * unmapping it would take real data offline.
  */
 
-/** Trailing slashes, stripped before any path comparison. */
-const TRAILING_SLASH_RE = /\/+$/
-
-/** `/tank/` and `/tank` are the same mountpoint; `/` stays `/`. */
-export function canonicalMount(path: string): string {
-  return path.replace(TRAILING_SLASH_RE, '') || '/'
-}
+import { sameConfigPath } from '@anas/shared'
 
 /** Everything the verdict needs, all of it already read by the caller. */
 export interface StubProbe {
@@ -125,7 +119,7 @@ export function fileStubVerdict(probe: StubProbe): StubVerdict {
 
   const wrongMount = probe.containingMount !== null
     && probe.expectedMount !== null
-    && canonicalMount(probe.containingMount) !== canonicalMount(probe.expectedMount)
+    && !sameConfigPath(probe.containingMount, probe.expectedMount)
 
   return {
     stub: zeroSized || wrongMount,

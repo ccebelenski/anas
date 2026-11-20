@@ -14,7 +14,7 @@ import { CloneSnapshotRequest, CreateDatasetRequest as CreateDatasetRequestSchem
 import { parseExports } from '../parsers/exports.js'
 import { parseSmbConf } from '../parsers/smb-conf.js'
 import { parseZfsJson } from '../parsers/utils.js'
-import { parseDatasetGet, parseSnapshotList, parseSnapshotNames, parseVolblocksizeDefault, parseZfsList, zfsListArgs, zfsSnapshotDetailArgs, zfsSnapshotListArgs, zfsSweepSnapshotListArgs } from '../parsers/zfs-list.js'
+import { parseDatasetGet, parseSnapshotList, parseSnapshotNames, parseVolblocksizeDefault, parseZfsList, ZFS_DATASET_ABSENT_RE, zfsListArgs, zfsSnapshotDetailArgs, zfsSnapshotListArgs, zfsSweepSnapshotListArgs } from '../parsers/zfs-list.js'
 import { readZpoolNames, zfsUnavailableRefusal } from '../parsers/zpool-list.js'
 import { guardCheck, guardConfirm, guarded, GuardReads, LockClaimsUnreadableError, sendRefusal, zfsDatasetClaims } from '../safety/guard.js'
 import { readDatasetGuid, readPoolGuid, readRollbackIds } from '../safety/stable-id.js'
@@ -37,9 +37,6 @@ const ZFS = '/usr/sbin/zfs'
 
 /** Terminal sub-action of the dataset wildcard for the access editor. */
 const ACCESS_SUFFIX = '/access'
-
-/** `zfs list` stderr when the named dataset (or its pool) is not there. */
-const DATASET_ABSENT_RE = /dataset does not exist/i
 
 /** Where a dataset name's pool part ends: the first `/`, `@` (snapshot) or `#` (bookmark). */
 const POOL_PART_END = /[/@#]/
@@ -520,7 +517,7 @@ export async function datasetRoutes(
     // not there) is an ANSWER, not a failed read (second review): no rows, so
     // the callers answer 404.
     if (r.exitCode !== 0) {
-      if (DATASET_ABSENT_RE.test(r.stderr))
+      if (ZFS_DATASET_ABSENT_RE.test(r.stderr))
         return { datasets: [], defaults: { volblocksize: null } }
       throw new DatasetListUnreadableError(poolName, r.exitCode, r.stderr)
     }
@@ -558,7 +555,7 @@ export async function datasetRoutes(
     }
     const r = await executor.exec(ZFS, zfsSnapshotListArgs(fullName))
     if (r.exitCode !== 0)
-      return DATASET_ABSENT_RE.test(r.stderr) ? [] : null
+      return ZFS_DATASET_ABSENT_RE.test(r.stderr) ? [] : null
     if (!r.stdout.trim())
       return []
     return parseSnapshotNames(r.stdout)
@@ -584,7 +581,7 @@ export async function datasetRoutes(
     const r = await executor.exec(ZFS, ['list', '-H', '-o', 'name', '-t', 'filesystem,volume', '--', full])
     if (r.exitCode === 0)
       return r.stdout.trim() === full
-    if (DATASET_ABSENT_RE.test(r.stderr))
+    if (ZFS_DATASET_ABSENT_RE.test(r.stderr))
       return false
     throw new PathUnresolvedError(full, r.stderr.trim() || `exit ${r.exitCode}`)
   }
@@ -1509,7 +1506,7 @@ export async function datasetRoutes(
     // ZFS's "dataset does not exist" is an answer: a dataset that is not
     // there has no snapshots (its verbs then answer not-found).
     if (r.exitCode !== 0)
-      return DATASET_ABSENT_RE.test(r.stderr) ? [] : null
+      return ZFS_DATASET_ABSENT_RE.test(r.stderr) ? [] : null
     return r.stdout.trim() ? parseSnapshotList(r.stdout) : []
   }
 
@@ -1525,7 +1522,7 @@ export async function datasetRoutes(
   async function listSnapshotsDetail(fullName: string): Promise<Snapshot[]> {
     const r = await executor.exec(ZFS, zfsSnapshotDetailArgs(fullName))
     if (r.exitCode !== 0) {
-      if (DATASET_ABSENT_RE.test(r.stderr))
+      if (ZFS_DATASET_ABSENT_RE.test(r.stderr))
         return []
       throw new SnapshotListUnreadableError(fullName, r.exitCode, r.stderr)
     }

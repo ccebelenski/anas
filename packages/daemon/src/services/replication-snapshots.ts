@@ -1,6 +1,6 @@
 import type { Snapshot } from '@anas/shared'
 import type { CommandExecutor, ExecResult } from '../executor/types.js'
-import { parseSnapshotList, zfsSnapshotDetailArgs } from '../parsers/zfs-list.js'
+import { parseSnapshotList, ZFS_DATASET_ABSENT_RE, zfsSnapshotDetailArgs } from '../parsers/zfs-list.js'
 import { isTransientRunSnapshot } from './snapshot-naming.js'
 
 /**
@@ -14,7 +14,7 @@ import { isTransientRunSnapshot } from './snapshot-naming.js'
  *
  * "Does not exist" is ZFS's own sentence — `cannot open '<ds>': dataset does
  * not exist` — the one fact a non-zero `zfs list` exit can carry that is not a
- * failure (the datasets routes read it the same way, `DATASET_ABSENT_RE`). Any
+ * failure (the datasets routes read it the same way, `ZFS_DATASET_ABSENT_RE`). Any
  * other non-zero exit, a thrown spawn, an ssh failure (exit 255) or output the
  * parser refuses is "could not read".
  *
@@ -27,9 +27,6 @@ import { isTransientRunSnapshot } from './snapshot-naming.js'
  * ordered by creation time), and the local read here re-orders by it again
  * whenever every row carries one.
  */
-
-/** ZFS's own "the dataset is not there" (stderr of a non-zero `zfs list`). */
-const DATASET_ABSENT_RE = /dataset does not exist/i
 
 /** ssh's exit status for its own failures (never the remote command's answer). */
 const SSH_OWN_EXIT = 255
@@ -90,7 +87,7 @@ export async function readLocalSnapshots(executor: CommandExecutor, dataset: str
     return { ok: false, error: err instanceof Error ? err.message : String(err) }
   }
   if (r.exitCode !== 0) {
-    if (DATASET_ABSENT_RE.test(r.stderr))
+    if (ZFS_DATASET_ABSENT_RE.test(r.stderr))
       return { ok: true, exists: false }
     return { ok: false, error: failureLine(r, false) }
   }
@@ -129,7 +126,7 @@ export async function readRemoteSnapshotNames(sshExec: RemoteExec, dataset: stri
       return { ok: false, error: err instanceof Error ? err.message : String(err) }
     }
     if (exists.exitCode !== 0) {
-      if (exists.exitCode !== SSH_OWN_EXIT && DATASET_ABSENT_RE.test(exists.stderr))
+      if (exists.exitCode !== SSH_OWN_EXIT && ZFS_DATASET_ABSENT_RE.test(exists.stderr))
         return { ok: true, exists: false }
       return { ok: false, error: failureLine(exists, exists.exitCode === SSH_OWN_EXIT) }
     }

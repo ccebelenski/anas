@@ -40,11 +40,12 @@ import type { Gate, GuardedBody, GuardPass, GuardReads, GuardSpec, ObjectView, R
 import type { IscsiRefusal } from './iscsi-mutate.js'
 import type { IscsiPaths, IscsiReadContext } from './iscsi.js'
 import { createHash } from 'node:crypto'
-import { parseSnapshotNames, zfsSnapshotListArgs } from '../parsers/zfs-list.js'
+import { portalKey } from '@anas/shared'
+import { parseSnapshotNames, ZFS_DATASET_ABSENT_RE, zfsSnapshotListArgs } from '../parsers/zfs-list.js'
 import { guardCheck, guarded, GuardRefusalError, iscsiLunClaim, iscsiTargetClaim } from '../safety/guard.js'
 import { lunsMappingBackstore } from './iscsi-configfs.js'
-import { assertInstalled, assertSaveable, readIscsiState, withIscsiLock, ZFS, zvolDataset } from './iscsi-mutate.js'
-import { aclNamesRefusal, backingPathRefusal, handsOffRefusal, ownershipUnknownRefusal, zvolGrow } from './iscsi-rules.js'
+import { assertInstalled, assertSaveable, readIscsiState, volumeOf, withIscsiLock, ZFS } from './iscsi-mutate.js'
+import { aclNamesRefusal, backingPathRefusal, handsOffRefusal, zvolGrow } from './iscsi-rules.js'
 import { checkServedDevice, statDeviceFrom } from './iscsi-served.js'
 import { targetTpgs } from './iscsi.js'
 
@@ -109,11 +110,6 @@ function sorted<T>(items: T[], key: (item: T) => string): T[] {
   const out = [...items]
   out.sort((a, b) => key(a).localeCompare(key(b)))
   return out
-}
-
-/** `address:port` the way LIO compares portals: address case-insensitive, port exact. */
-export function portalKey(p: { address: string, port: number }): string {
-  return `${p.address.toLowerCase()}:${p.port}`
 }
 
 /**
@@ -438,9 +434,6 @@ export function lunWhat(iqn: string, index: number): string {
   return `LUN ${index} of '${iqn}'`
 }
 
-/** `zfs list` on a dataset that is not there (captured: zfs-list-t-volume-absent.stderr.txt). */
-const ZFS_DATASET_ABSENT_RE = /dataset does not exist/
-
 /**
  * A zvol's OWN snapshots, by name (story `iscsi.4`, M5) — the same argument
  * builder and parser the Datasets door uses, direct children only.
@@ -481,15 +474,6 @@ function lunExistsGate(index: number): Gate<LunObject> {
 }
 
 /**
- * cr3: an image whose dataset could not be judged (the ZFS mountpoint table
- * was unreadable) may be inside PVE's footprint — no LUN verb acts on its
- * backing while its owner is unknown.
- */
-const lunOwnerKnownGate: Gate<LunObject> = async ({ lun }) => lun?.backingOwnershipUnknown === true
-  ? conflict(ownershipUnknownRefusal(lun.backingPath))
-  : null
-
-/**
  * ident.2 (audit #8): a verb that acts on the backing object runs a ZFS verb on
  * the volume the PATH names (or unlinks the file at it), so that object must be
  * the one LIO serves.
@@ -516,10 +500,11 @@ function lunServedScope(deps: IscsiGuardDeps): NonNullable<ObjectView<LunObject>
 }
 
 /**
- * The LUN delete's guard spec. `destroyBacking` adds the two gates that are
- * about the backing object (the path must name the device LIO serves, ident.2;
- * a zvol with snapshots is refused before anything is unmapped, M5) and binds
- * the served device as the scope — the object the operator agreed to destroy.
+ * The LUN delete's guard spec. `destroyBacking` adds the gates about the
+ * backing object (a backstore another LUN still maps is refused, cr3; the path
+ * must name the device LIO serves, ident.2; a zvol with snapshots is refused
+ * before anything is unmapped, M5) and binds the served device as the scope —
+ * the object the operator agreed to destroy.
  */
 export function lunDeleteSpec(
   deps: IscsiGuardDeps,
@@ -549,7 +534,7 @@ export function lunDeleteSpec(
   const snapshots: Gate<LunObject> = async ({ lun }) => {
     if (!lun || lun.kind !== 'zvol')
       return null
-    const dataset = lun.dataset ?? zvolDataset(lun.backingPath)
+    const dataset = volumeOf(lun)
     const names = await zvolSnapshotNames(deps.executor, dataset)
     if (names === null) {
       return conflict({
@@ -611,7 +596,7 @@ export function lunDeleteSpec(
       foreignGate,
       lunExistsGate(index),
       sessions,
-      ...(destroyBacking ? [lunOwnerKnownGate, shared, lunServedGate(deps), snapshots] : []),
+      ...(destroyBacking ? [shared, lunServedGate(deps), snapshots] : []),
     ],
     ...(opts.locks ? { locks: opts.locks } : {}),
   }
@@ -741,7 +726,7 @@ export function lunUpdateSpec(
       saveableGate,
       foreignGate,
       lunExistsGate(index),
-      ...(size !== undefined ? [sizeKnown, notShrink, lunOwnerKnownGate, safeNames, managedBacking, lunServedGate(deps)] : []),
+      ...(size !== undefined ? [sizeKnown, notShrink, safeNames, managedBacking, lunServedGate(deps)] : []),
       sessions,
     ],
     ...(opts.locks ? { locks: opts.locks } : {}),

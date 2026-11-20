@@ -54,9 +54,6 @@ import { matchMountpoint } from '../parsers/pve-storage.js'
 import { ahrPoolHolding } from './ahr-topology.js'
 import { ownershipWithFallback } from './pve-footprint.js'
 
-/** The trailing slashes that are spelling, not path ({@link stripTrailingSlash}). */
-const TRAILING_SLASH_RE = /\/+$/
-
 /** What ANAS knows about the storage a LUN's backing object sits on. */
 export interface BackingClassification {
   /**
@@ -155,10 +152,6 @@ export interface OwnershipInputs {
   systemFacts?: SystemPoolFacts[] | null
 }
 
-function stripTrailingSlash(path: string): string {
-  return path.replace(TRAILING_SLASH_RE, '') || '/'
-}
-
 /** An absolute path that is not a device node — an image file. */
 function isFilePath(path: string): boolean {
   return path.startsWith('/') && !path.startsWith('/dev/')
@@ -250,7 +243,7 @@ export function classifyBacking(
   // keeps the pre-existing behaviour for the degenerate `/dev/zvol/<pool>` form
   // the helper (rightly) does not call a volume.
   const dataset = zvolDatasetFromPath(devPath)
-    ?? (devPath.startsWith(ZVOL_PATH_PREFIX) ? stripTrailingSlash(devPath.slice(ZVOL_PATH_PREFIX.length)) : '')
+    ?? (devPath.startsWith(ZVOL_PATH_PREFIX) ? configPathKey(devPath.slice(ZVOL_PATH_PREFIX.length)) : '')
   if (dataset) {
     const pool = poolRoot(dataset)
     const owned = ownershipOf(inputs, dataset)

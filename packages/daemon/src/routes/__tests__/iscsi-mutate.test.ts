@@ -1825,7 +1825,6 @@ describe('the iSCSI mutation routes — every gate before the job', () => {
         'exists',
         'sizeKnown',
         'notShrink',
-        'lunOwnerKnownGate',
         'safeNames',
         'managedBacking',
         'served',
@@ -1912,11 +1911,11 @@ describe('the iSCSI mutation routes — every gate before the job', () => {
      *  - exists / sizeKnown — no LUN at the index leaves no size to read;
      *  - sizeKnown / notShrink — a null size has nothing to compare;
      *  - safeNames / managedBacking — one is a FILE LUN's question, the other a
-     *    FOREIGN one's (mutually exclusive kinds);
-     *  - notShrink / ownerKnown and ownerKnown / safeNames — `ownerKnown`'s
-     *    fact (`backingOwnershipUnknown`) is the target-wide arm `foreignGate`
-     *    already refuses on (in this spec and the delete door's), so the
-     *    ownership-unknown sentence always comes from the earlier gate.
+     *    FOREIGN one's (mutually exclusive kinds).
+     *
+     * `backingOwnershipUnknown` is no gate of its own: the target-wide arm of
+     * `foreignGate` (`handsOffRefusal`) refuses it, in this spec and the delete
+     * door's, so the ownership-unknown sentence always comes from there.
      */
     it('the pairs no single LUN can trip are named — and the shadowing fact still refuses', async () => {
       await serveAnas({ fileLun: SERVED_IMAGE })

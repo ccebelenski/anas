@@ -17,10 +17,11 @@ import { constants } from 'node:fs'
 import { stat, unlink } from 'node:fs/promises'
 import { RESTORE_MARK_PROPERTY } from '@anas/shared'
 import { StreamFlushError, StreamNotStartedError } from '../executor/stream-errors.js'
+import { ZFS_DATASET_ABSENT_RE } from '../parsers/zfs-list.js'
 import { buildCreateArgs } from '../routes/datasets.js'
 import { ensureAhrTargetOrdering } from './ahr-create.js'
 import { classifyPermissionFailure, PBC, pbcPositional, withStateLeftBehind } from './backup-runner.js'
-import { createLunBackstore, createSparseImage, mapLunIntoTarget, newSerial, runTargetcli, saveIscsiConfig, setIscsiTargetState, withIscsiLock, ZFS, zvolDataset } from './iscsi-mutate.js'
+import { createLunBackstore, createSparseImage, mapLunIntoTarget, newSerial, runTargetcli, saveIscsiConfig, setIscsiTargetState, volumeOf, withIscsiLock, ZFS } from './iscsi-mutate.js'
 import { aclNamesRefusal, tpgPath } from './iscsi-rules.js'
 import { normalizePlugin } from './iscsi.js'
 import { capitalize, clearMarkCommand, clearRestoreMark, describeRestoreMark, fileRestoreAgain, isFileMark, jobRecordLifetime, markDataset, markName, markOn as markOnOf, NOT_A_VOLUME, putBackRestoreMark, readRestoreMark, RestoreMarkUnsupportedError, setRestoreMark, unreadableMarkWay, unverifiedMark, writingMark } from './restore-mark.js'
@@ -630,7 +631,7 @@ export async function readTargetSize(
   lun: { kind: string, backingPath: string, dataset?: string },
 ): Promise<{ size: number } | { error: string }> {
   if (lun.kind === 'zvol') {
-    const dataset = lun.dataset ?? zvolDataset(lun.backingPath)
+    const dataset = volumeOf(lun)
     const r = await executor.exec(ZFS, volsizeArgs(dataset))
     if (r.exitCode !== 0) {
       return {
@@ -1524,7 +1525,7 @@ export async function runNewLunImageRestore(
 
     // ---- 1. The backing at exactly the manifest's size, then the mark -------
     if (kind === 'zvol') {
-      const dataset = backing.dataset ?? zvolDataset(backing.path)
+      const dataset = volumeOf({ dataset: backing.dataset, backingPath: backing.path })
       updateProgress(`creating volume ${dataset} at exactly the image's size (${deps.imageSize} bytes)`)
       const r = await executor.exec(ZFS, newLunZvolCreateArgs(dataset, deps.imageSize))
       if (r.exitCode !== 0) {
@@ -1827,8 +1828,6 @@ export async function runNewLunImageRestore(
 }
 
 const TRAILING_STOPS_RE = /[\s.]+$/
-/** zfs's stderr for a named dataset that is not there (N8). */
-const ZFS_DATASET_ABSENT_RE = /dataset does not exist/
 const NO_BYPASS_RE = /\s*This refusal has no confirm bypass\.?/g
 
 /** A refusal's message as the middle of a job sentence: no route-only phrase, no trailing stop (N2). */
@@ -1980,7 +1979,7 @@ async function removeNewLun(
     else {
       try {
         if (backing.plugin === 'block') {
-          const dataset = backing.dataset ?? zvolDataset(backing.path)
+          const dataset = volumeOf({ dataset: backing.dataset, backingPath: backing.path })
           const r = await executor.exec(ZFS, ['destroy', '--', dataset])
           if (r.exitCode !== 0) {
             const line = r.stderr.trim() || `zfs destroy ${dataset} exited with code ${r.exitCode}`
@@ -2044,6 +2043,6 @@ async function removeNewLun(
 /** "volume <dataset>" or "image <path>" — the backing, as the cleanup names it. */
 function backingWhat(backing: ResolvedBacking): string {
   return backing.plugin === 'block'
-    ? `volume ${backing.dataset ?? zvolDataset(backing.path)}`
+    ? `volume ${volumeOf({ dataset: backing.dataset, backingPath: backing.path })}`
     : `image ${backing.path}`
 }
