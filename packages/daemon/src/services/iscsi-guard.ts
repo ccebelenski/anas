@@ -32,7 +32,7 @@
  * STATE_CHANGED before anything runs.
  */
 
-import type { IscsiLun, IscsiTargetDetail, UpdateIscsiTargetRequest } from '@anas/shared'
+import type { IscsiLun, IscsiTargetDetail, UpdateIscsiLunRequest, UpdateIscsiTargetRequest } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import type { LockClaim } from '../jobs/locks.js'
 import type { JobHandler } from '../jobs/queue.js'
@@ -44,7 +44,7 @@ import { parseSnapshotNames, zfsSnapshotListArgs } from '../parsers/zfs-list.js'
 import { guardCheck, guarded, GuardRefusalError, iscsiLunClaim, iscsiTargetClaim } from '../safety/guard.js'
 import { lunsMappingBackstore } from './iscsi-configfs.js'
 import { assertInstalled, assertSaveable, readIscsiState, withIscsiLock, ZFS, zvolDataset } from './iscsi-mutate.js'
-import { handsOffRefusal, ownershipUnknownRefusal } from './iscsi-rules.js'
+import { aclNamesRefusal, backingPathRefusal, handsOffRefusal, ownershipUnknownRefusal, zvolGrow } from './iscsi-rules.js'
 import { checkServedDevice, statDeviceFrom } from './iscsi-served.js'
 import { targetTpgs } from './iscsi.js'
 
@@ -430,7 +430,7 @@ export async function refreshTarget(deps: IscsiGuardDeps, iqn: string, gates: Ga
 }
 
 // ---------------------------------------------------------------------------
-// The LUN view (delete)
+// The LUN view (delete, update)
 // ---------------------------------------------------------------------------
 
 /** `LUN <n> of '<iqn>'` — how a LUN's messages name it. */
@@ -470,6 +470,51 @@ function servedVerdict(deps: IscsiGuardDeps, reads: GuardReads, lun: IscsiLun, l
   return reads.once(`iscsi:served:${lun.index}`, () => checkServedDevice(live, lun, statDeviceFrom(deps.paths)))
 }
 
+// --- the gates both LUN specs share, each written ONCE ----------------------
+
+/** The LUN at the index, or the route's 404. */
+function lunExistsGate(index: number): Gate<LunObject> {
+  const exists: Gate<LunObject> = async ({ target, lun }) => lun
+    ? null
+    : { status: 404, code: 'NOT_FOUND', message: `Target '${target.iqn}' has no LUN ${index}` }
+  return exists
+}
+
+/**
+ * cr3: an image whose dataset could not be judged (the ZFS mountpoint table
+ * was unreadable) may be inside PVE's footprint — no LUN verb acts on its
+ * backing while its owner is unknown.
+ */
+const lunOwnerKnownGate: Gate<LunObject> = async ({ lun }) => lun?.backingOwnershipUnknown === true
+  ? conflict(ownershipUnknownRefusal(lun.backingPath))
+  : null
+
+/**
+ * ident.2 (audit #8): a verb that acts on the backing object runs a ZFS verb on
+ * the volume the PATH names (or unlinks the file at it), so that object must be
+ * the one LIO serves.
+ */
+function lunServedGate(deps: IscsiGuardDeps): Gate<LunObject> {
+  const served: Gate<LunObject> = async ({ state, lun }, reads) => {
+    if (!lun)
+      return null
+    const verdict = await servedVerdict(deps, reads, lun, state.ctx.live)
+    return verdict.refusal ? conflict(verdict.refusal) : null
+  }
+  return served
+}
+
+/** The served device as the bound scope — the object the verb acts on. */
+function lunServedScope(deps: IscsiGuardDeps): NonNullable<ObjectView<LunObject>['scope']> {
+  const scope: NonNullable<ObjectView<LunObject>['scope']> = async ({ state, lun }, reads) => {
+    if (!lun)
+      return null
+    const verdict = await servedVerdict(deps, reads, lun, state.ctx.live)
+    return verdict.device ? { backing: verdict.device } : null
+  }
+  return scope
+}
+
 /**
  * The LUN delete's guard spec. `destroyBacking` adds the two gates that are
  * about the backing object (the path must name the device LIO serves, ident.2;
@@ -486,10 +531,6 @@ export function lunDeleteSpec(
   const readState = iscsiStateReader(deps, opts.seed)
   const what = lunWhat(iqn, index)
 
-  const exists: Gate<LunObject> = async ({ target, lun }) => lun
-    ? null
-    : { status: 404, code: 'NOT_FOUND', message: `Target '${target.iqn}' has no LUN ${index}` }
-
   const sessions: Gate<LunObject> = async ({ target, lun }) => {
     if (lun?.connectedInitiatorsUnknown === true)
       return conflict(sessionsUnreadableRefusal(lunWhat(target.iqn, index), 'Deleting it'))
@@ -499,16 +540,6 @@ export function lunDeleteSpec(
       reason: 'session-open',
       message: lunSessionsMessage(target.iqn, index, lun.connectedInitiators, LUN_DELETE_SESSIONS_WHY),
     })
-  }
-
-  // ident.2 (audit #8): destroyBacking runs `zfs destroy` on the volume the
-  // PATH names (or unlinks the file at it), so that object must be the one
-  // LIO serves.
-  const served: Gate<LunObject> = async ({ state, lun }, reads) => {
-    if (!lun)
-      return null
-    const verdict = await servedVerdict(deps, reads, lun, state.ctx.live)
-    return verdict.refusal ? conflict(verdict.refusal) : null
   }
 
   // M5: the job destroys a zvol with a PLAIN `zfs destroy` — never `-r` — and
@@ -556,12 +587,6 @@ export function lunDeleteSpec(
     })
   }
 
-  // cr3: an image whose dataset could not be judged (the mountpoint table was
-  // unreadable) is never destroyed — it may be inside PVE's footprint.
-  const ownerKnown: Gate<LunObject> = async ({ lun }) => lun?.backingOwnershipUnknown === true
-    ? conflict(ownershipUnknownRefusal(lun.backingPath))
-    : null
-
   return {
     operation: 'iscsi.lun.delete',
     object: {
@@ -575,16 +600,7 @@ export function lunDeleteSpec(
       // ident.2 (audit #9): the serial and the backstore, never the index —
       // a LUN re-created at the index is a different LUN.
       id: async ({ lun }) => lun ? { serial: lun.serial ?? '(unknown)', backstore: lun.name, path: lun.backingPath } : null,
-      ...(destroyBacking
-        ? {
-            scope: async ({ state, lun }: LunObject, reads: GuardReads) => {
-              if (!lun)
-                return null
-              const verdict = await servedVerdict(deps, reads, lun, state.ctx.live)
-              return verdict.device ? { backing: verdict.device } : null
-            },
-          }
-        : {}),
+      ...(destroyBacking ? { scope: lunServedScope(deps) } : {}),
       scopeLabels: { backing: 'the backing device to destroy' },
       unbound: part => part === 'scope'
         ? `Could not verify which device ${what} serves — refusing to destroy a backing that cannot be bound to it`
@@ -593,9 +609,140 @@ export function lunDeleteSpec(
     gates: [
       saveableGate,
       foreignGate,
-      exists,
+      lunExistsGate(index),
       sessions,
-      ...(destroyBacking ? [ownerKnown, shared, served, snapshots] : []),
+      ...(destroyBacking ? [lunOwnerKnownGate, shared, lunServedGate(deps), snapshots] : []),
+    ],
+    ...(opts.locks ? { locks: opts.locks } : {}),
+  }
+}
+
+/**
+ * The LUN update's guard spec (story own.4 (f)): grow, or change the write
+ * cache — the door's refusals are ONE gate list, in the route's own order, so
+ * the request and the job that runs later ask exactly the same questions and
+ * answer with the same reason code and sentence. The size gates are built only
+ * when the request asks for a size; the rest decide for themselves from the
+ * LUN as the run reads it.
+ *
+ * A size change binds the served device as the scope (ident.2: the verb acts on
+ * the backing object), exactly when the request asks for a size — the object
+ * the operator's change lands on.
+ */
+export function lunUpdateSpec(
+  deps: IscsiGuardDeps,
+  iqn: string,
+  index: number,
+  req: Pick<UpdateIscsiLunRequest, 'size' | 'writeBack'>,
+  opts: { seed?: IscsiState, locks: GuardSpec<LunObject>['locks'] },
+): GuardSpec<LunObject> {
+  const readState = iscsiStateReader(deps, opts.seed)
+  const what = lunWhat(iqn, index)
+  const size = req.size
+
+  // M2 (#53): an unreadable current size used to fall through every gate below
+  // as "this is a grow" — and both resize helpers are direction-blind (`zfs set
+  // volsize=`, a bare truncate), so a smaller request was a silent truncation
+  // even under a live session. If the current size cannot be read, no direction
+  // can be proven, so no size change is accepted.
+  const sizeKnown: Gate<LunObject> = async ({ lun }) => lun && lun.size === null
+    ? conflict({
+        reason: 'size-unknown',
+        message: `LUN ${index}'s current size could not be read, so ANAS cannot prove a change to ${size} bytes `
+          + `is a GROW rather than a SHRINK — and the resize is applied unchecked. Re-read the target's size `
+          + `(refresh the iSCSI screen) and retry once it reads back. This refusal has no confirm bypass.`,
+      })
+    : null
+
+  // The size checks come BEFORE the session ones so a shrink is refused as a
+  // SHRINK even when a session is also open: "this would destroy data past the
+  // new end" is the fact the operator needs, and "log the initiator out" would
+  // be misleading advice — logging out would not make the shrink safe.
+  const notShrink: Gate<LunObject> = async ({ lun }) => {
+    if (!lun || lun.size === null || size === undefined || size >= lun.size)
+      return null
+    return conflict({
+      reason: 'shrink',
+      message: `LUN ${index} is ${lun.size} bytes; ${size} bytes would SHRINK it. `
+        + `Anything written past the new end — a partition table, a filesystem, a database — would be gone, `
+        + `and neither ZFS nor LIO would refuse or warn. This refusal has no confirm bypass.`,
+    })
+  }
+
+  // cr3 (ISCSI-L10): a FILE resize recreates the backstore on its path; one
+  // targetcli would re-split is refused here, before any act.
+  const safeNames: Gate<LunObject> = async ({ target, lun }) => {
+    if (!lun || lun.kind !== 'file')
+      return null
+    const refused = backingPathRefusal(lun.backingPath) ?? aclNamesRefusal(target.iqn, target.acls)
+    return refused ? conflict(refused) : null
+  }
+
+  const managedBacking: Gate<LunObject> = async ({ lun }) => lun?.kind === 'foreign'
+    ? conflict({
+        reason: 'foreign-backing',
+        message: `LUN ${index} is backed by ${lun.backingPath}, which is not storage ANAS manages — it cannot be resized from here`,
+      })
+    : null
+
+  // GT-42: LIO offers NO protection here, so the session gate is ANAS's own.
+  // ONE exception, and it is not a softening: growing a zvol is live (GT-28) —
+  // nothing is unmapped, no backstore is recreated, the LUN keeps its identity
+  // and the initiator picks the new size up on its next rescan. A FILE resize
+  // is a different operation wearing the same name (GT-29: the size is fixed at
+  // creation, so ANAS recreates the backstore), and a write-cache change is a
+  // live attribute write on a backstore an initiator has open.
+  const sessions: Gate<LunObject> = async ({ target, lun }) => {
+    if (!lun || zvolGrow(lun, req))
+      return null
+    // cr3 (sessionCount): a mapped ACL whose session could not be read is not
+    // "nobody logged in" — anything not allowed under a session refuses.
+    if (lun.connectedInitiatorsUnknown === true)
+      return conflict(sessionsUnreadableRefusal(lunWhat(target.iqn, index), 'This change'))
+    if (lun.connectedInitiators.length === 0)
+      return null
+    // The zvol clause is part of the sentence rather than appended to it: a
+    // refusal that ends in "…and by the way this is allowed" reads as an
+    // afterthought, and it is the half the operator most needs.
+    const zvolNote = lun.kind === 'zvol'
+      ? ' (GROWING a zvol-backed LUN is allowed under a live session: it is live end to end and the initiator rescans.)'
+      : ''
+    const why = req.writeBack !== undefined
+      ? `Changing the write cache under a live session is refused`
+      : lun.kind === 'zvol'
+        ? `Resizing a LUN under a live session is refused`
+        : `A file-backed LUN is resized by recreating its backstore (its size is fixed at creation), so it is refused under a live session`
+    const n = lun.connectedInitiators.length
+    return conflict({
+      reason: 'session-open',
+      message: `${lunWhat(target.iqn, index)} has ${n} live session${n === 1 ? '' : 's'} `
+        + `(${lun.connectedInitiators.join(', ')}). ${why} — LIO would do it anyway and leave a stale device on the `
+        + `other host with no kernel message. Log the initiator out first. This refusal has no confirm bypass.${zvolNote}`,
+    })
+  }
+
+  return {
+    operation: 'iscsi.lun.update',
+    object: {
+      what,
+      read: async (reads) => {
+        const state = await readState(reads)
+        const target = state.targets.find(t => t.iqn === iqn)
+        return target ? { state, target, lun: target.luns.find(l => l.index === index) } : null
+      },
+      notFound: () => ({ status: 404, code: 'NOT_FOUND', message: `iSCSI target '${iqn}' not found` }),
+      // ident.2 (audit #9): the serial, the backstore and the path, never the
+      // index — a LUN re-created at the index is a different LUN.
+      id: async ({ lun }) => lun ? { serial: lun.serial ?? '(unknown)', backstore: lun.name, path: lun.backingPath } : null,
+      ...(size !== undefined ? { scope: lunServedScope(deps) } : {}),
+      unbound: () => `Could not read the configuration of ${targetWhat(iqn)} — refusing a change that cannot be bound to it`,
+    },
+    gates: [
+      saveableGate,
+      foreignGate,
+      lunExistsGate(index),
+      ...(size !== undefined ? [sizeKnown, notShrink, lunOwnerKnownGate, safeNames, managedBacking, lunServedGate(deps)] : []),
+      sessions,
     ],
     ...(opts.locks ? { locks: opts.locks } : {}),
   }

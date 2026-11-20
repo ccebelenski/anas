@@ -1,8 +1,9 @@
 import type { IscsiClaimList, Job } from '@anas/shared'
 import type { MockExecutor } from '../../executor/mock.js'
+import type { IscsiPaths } from '../../services/iscsi.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, stat, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
@@ -14,9 +15,12 @@ import { LVS_ARGS, PVS_ARGS, VGS_ARGS } from '../../parsers/lvm-report.js'
 import { mdadmDetailExportArgs } from '../../parsers/mdadm-detail.js'
 import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
 import { zfsSnapshotListArgs } from '../../parsers/zfs-list.js'
+import { guardCheck } from '../../safety/guard.js'
 import { createServer } from '../../server.js'
 import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS } from '../../services/ahr-topology.js'
-import { TARGETCLI, withIscsiLock, ZFS } from '../../services/iscsi-mutate.js'
+import { lunUpdateSpec } from '../../services/iscsi-guard.js'
+import { readIscsiState, TARGETCLI, withIscsiLock, ZFS } from '../../services/iscsi-mutate.js'
+import { deviceStatSeamFromEnv } from '../../services/iscsi-served.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const fixturesDir = join(__dirname, '../../fixtures/iscsi')
@@ -1503,6 +1507,455 @@ describe('the iSCSI mutation routes — every gate before the job', () => {
     })
   })
 
+  /** The mount table that resolves the image LUN onto a dataset (kind `file`). */
+  const TANK_TABLE = 'tank\t/tank\ntank/images\t/tank/images\n'
+
+  /**
+   * The seeded mount tree plus `/tank` as a live ZFS mount — the
+   * serving-filesystem proof (#85) `matchMountpoint` demands before it will
+   * claim a dataset for a file path at all.
+   */
+  function findmntWithTank(): string {
+    const tree = JSON.parse(readFileSync(join(__dirname, '../../fixtures/mounts/findmnt-full.json'), 'utf8')) as
+      { filesystems: Record<string, unknown>[] }
+    tree.filesystems.push({ target: '/tank', source: 'tank', fstype: 'zfs' })
+    return JSON.stringify(tree)
+  }
+
+  /** Answer the two reads that resolve the image LUN onto tank (kind `file`). */
+  function resolveImageOnTank(mock: MockExecutor): void {
+    mock.prependFixture({ command: '/usr/bin/findmnt', args: ['--json'], result: { stdout: findmntWithTank(), stderr: '', exitCode: 0 } })
+    // prepend: the dev seed answers the mountpoint read too, and the
+    // exact-args lane answers with the FIRST match.
+    mock.prependFixture({ command: ZFS, args: ['list', '-H', '-o', 'name,mountpoint'], result: { stdout: TANK_TABLE, stderr: '', exitCode: 0 } })
+  }
+
+  // --- own.4f: the update door's refusals are ONE gate list, asked twice ----
+
+  describe('PUT luns/:n — every gate the request asked is asked again inside the job', () => {
+    const aclDir = () => join(dir, 'target', 'iscsi', ANAS_IQN, 'tpgt_1', 'acls', INITIATOR)
+
+    /** A logged-in session block, as the kernel's ACL `info` reports one (GT-38). */
+    const SESSION_ON = `InitiatorName: ${INITIATOR}\nInitiatorAlias: anas-pve\nLIO Session ID: 1   ISID: 0x00 02 3d 00 00 02  TSIH: 1  SessionType: Normal\nSession State: TARG_SESS_STATE_LOGGED_IN\n----------------------[iSCSI Session Values]-----------------------\n----------------------[iSCSI Connections]-------------------------\nCID: 0  Connection State: TARG_CONN_STATE_LOGGED_IN\n   Address 192.168.200.60 TCP  StatSN: 0x6916c3e9\n`
+
+    /** The mount table that resolves the image LUN onto a dataset (kind `file`). */
+    const TANKLESS_TABLE = 'testpool\t/testpool\ntestpool/media\t/testpool/media\n'
+
+    /**
+     * Answer the ZFS mountpoint read and the mdstat read from values the test
+     * flips AFTER the 202 — the way to move a file LUN's owner or kind between
+     * the request and the job without touching the served device or the unit
+     * serial (which would fail the identity check instead of the gates).
+     * `table: null` / `mdstatFails: false` keep the fixtures answering.
+     */
+    function mountReadsFollow(mock: MockExecutor): {
+      table: { stdout: string, exitCode: number } | null
+      mdstatFails: boolean
+    } {
+      const state = { table: null as { stdout: string, exitCode: number } | null, mdstatFails: false }
+      const exec = mock.exec.bind(mock)
+      mock.exec = async (command, args, o) => {
+        if (state.table !== null && command === ZFS && args.join(' ') === 'list -H -o name,mountpoint') {
+          mock.calls.push({ command, args })
+          return { stdout: state.table.stdout, stderr: '', exitCode: state.table.exitCode }
+        }
+        if (state.mdstatFails && command === '/usr/bin/cat' && args.join(' ') === MDSTAT_CAT_ARGS.join(' ')) {
+          mock.calls.push({ command, args })
+          return { stdout: '', stderr: 'mock: mdstat unreadable', exitCode: 1 }
+        }
+        return exec(command, args, o)
+      }
+      return state
+    }
+
+    /** Anything that would change the node — the read-side `zfs list` excluded. */
+    const mutations = () => mockOf().calls.filter(c => c.command === TARGETCLI || (c.command === ZFS && c.args[0] !== 'list'))
+
+    /** Let today's job run its sequence if no gate stops it, so a red is a MISSING refusal. */
+    function letItRun() {
+      const mock = mockOf()
+      mock.addFixture({ command: ZFS, result: { stdout: '', stderr: '', exitCode: 0 } })
+      mock.addFixture({ command: TARGETCLI, result: { stdout: '', stderr: '', exitCode: 0 } })
+    }
+
+    // A red test that throws before its release must not leave the iSCSI mutex
+    // held forever — that would stall every later job in this file.
+    const parked: { release: () => void }[] = []
+    afterEach(() => {
+      for (const lock of parked.splice(0))
+        lock.release()
+    })
+
+    /** Send the update with the mutex parked: the job waits exactly where it re-reads. */
+    async function queuedUpdate(index: number, payload: Record<string, unknown>) {
+      const lock = await parkRepairLock()
+      parked.push(lock)
+      const res = await call('PUT', `${targetUrl()}/luns/${index}`, payload)
+      const reads = mockOf().calls.filter(c => c.command === ZFS || c.command === '/usr/bin/findmnt').map(c => `${c.command} ${c.args.join(' ')}`)
+      assert.equal(res.statusCode, 202, `${JSON.stringify(res.body)} ${JSON.stringify(reads)}`)
+      return { lock, id: res.body.job!.id }
+    }
+
+    async function refusedJob(id: string, sentence: RegExp) {
+      const job = await waitForJob(id)
+      assert.equal(job.status, 'failed')
+      // A gate refusal rides the job as CONFLICT — the request's reason, not a
+      // bare internal error (the whole point of one gate list asked twice).
+      assert.equal(job.error!.code, 'CONFLICT', JSON.stringify(job.error))
+      assert.match(job.error!.message, sentence)
+      assert.equal(mutations().length, 0, JSON.stringify(mutations().map(c => [c.command, c.args])))
+    }
+
+    it('the size becomes unreadable while the job waits — the request\'s size-unknown sentence, no zfs set', async () => {
+      await serveAnas()
+      letItRun()
+      const { lock, id } = await queuedUpdate(0, { size: 4294967296 })
+      await rm(join(dir, 'block', 'zd16', 'size'))
+      lock.release()
+      await lock.held
+      // The route's sentence (moved, not retyped): it names the refresh and the
+      // no-bypass, where the job-time check used to say "re-read inside the job".
+      await refusedJob(id, /cannot prove/)
+      await refusedJob(id, /no confirm bypass/)
+    })
+
+    it('the volume grows past the request while the job waits — the grow is now a shrink: the request\'s shrink sentence', async () => {
+      await serveAnas()
+      mockOf().addFixture({ command: ZFS, result: { stdout: '', stderr: '', exitCode: 0 } })
+      const { lock, id } = await queuedUpdate(0, { size: 4294967296 })
+      // The volume grew to 8 GiB while the job waited; 4 GiB is a shrink now.
+      await writeFile(join(dir, 'block', 'zd16', 'size'), '16777216\n')
+      lock.release()
+      await lock.held
+      // The route's shrink sentence, with the data-loss explanation — not the
+      // job's own shorter one (both say "would SHRINK it"; only one says why).
+      await refusedJob(id, /Anything written past the new end/)
+    })
+
+    it('the backing owner becomes unknown while the job waits — the request\'s backing-ownership-unknown sentence', async () => {
+      await serveAnas({ fileLun: SERVED_IMAGE })
+      letItRun()
+      const mounts = mountReadsFollow(mockOf())
+      const { lock, id } = await queuedUpdate(1, { size: 4294967296 })
+      // `zfs list` starts failing: the file backing's dataset — and whether PVE
+      // owns it — is unknown, which the door would refuse and the job must too.
+      mounts.table = { stdout: '', exitCode: 1 }
+      lock.release()
+      await lock.held
+      await refusedJob(id, /could not read the ZFS mountpoint table/)
+    })
+
+    it('an unsafe initiator ACL name appears while the job waits — the request\'s acl-name-unsafe sentence, no targetcli', async () => {
+      await serveAnas({ fileLun: SERVED_IMAGE })
+      resolveImageOnTank(mockOf())
+      letItRun()
+      const { lock, id } = await queuedUpdate(1, { size: 4294967296 })
+      // A hand-made ACL whose name targetcli would re-read as a keyword argument.
+      await mkdir(join(dir, 'target', 'iscsi', ANAS_IQN, 'tpgt_1', 'acls', 'iqn.2003-01.org.evil=name'), { recursive: true })
+      lock.release()
+      await lock.held
+      await refusedJob(id, /not an iSCSI name ANAS can/)
+    })
+
+    it('the backing resolves onto foreign storage while the job waits — the request\'s foreign-backing sentence', async () => {
+      const savedPresent = process.env.ANAS_ISCSI_BACKING_PRESENT
+      process.env.ANAS_ISCSI_BACKING_PRESENT = SERVED_IMAGE
+      try {
+        await serveAnas({ fileLun: SERVED_IMAGE })
+        const mock = mockOf()
+        resolveImageOnTank(mock)
+        letItRun()
+        const mounts = mountReadsFollow(mock)
+        const { lock, id } = await queuedUpdate(1, { size: 4294967296 })
+        // The dataset's mount goes (a readable table without tank) AND the AHR
+        // topology read starts failing: the image resolves onto no storage ANAS
+        // can name — the door's `foreign-backing` case, arriving mid-job.
+        mounts.table = { stdout: TANKLESS_TABLE, exitCode: 0 }
+        mounts.mdstatFails = true
+        lock.release()
+        await lock.held
+        await refusedJob(id, /which is not storage ANAS manages/)
+      }
+      finally {
+        if (savedPresent === undefined)
+          delete process.env.ANAS_ISCSI_BACKING_PRESENT
+        else
+          process.env.ANAS_ISCSI_BACKING_PRESENT = savedPresent
+      }
+    })
+
+    it('an initiator logs in while a FILE resize waits — the request\'s session sentence, not a second one', async () => {
+      await serveAnas({ fileLun: SERVED_IMAGE })
+      letItRun()
+      const { lock, id } = await queuedUpdate(1, { size: 4294967296 })
+      await writeFile(join(aclDir(), 'info'), SESSION_ON)
+      lock.release()
+      await lock.held
+      // The door's sentence (the recreate reason); the job used to answer its own
+      // "an initiator logged in after the request was accepted" wording instead.
+      await refusedJob(id, /recreating its backstore/)
+    })
+
+    it('an initiator logs in while a write-cache change waits — the request\'s session sentence', async () => {
+      await serveAnas()
+      letItRun()
+      const { lock, id } = await queuedUpdate(0, { writeBack: false })
+      await writeFile(join(aclDir(), 'info'), SESSION_ON)
+      lock.release()
+      await lock.held
+      await refusedJob(id, /Changing the write cache under a live session is refused/)
+    })
+
+    it('the session state becomes unreadable while the job waits — refused fail closed with the request\'s sentence', async () => {
+      await serveAnas()
+      letItRun()
+      const { lock, id } = await queuedUpdate(0, { writeBack: false })
+      // Neither a session nor "no session": an `info` read the parser cannot
+      // vouch for is unknown, and a change to the live backstore is refused.
+      await writeFile(join(aclDir(), 'info'), 'Session state unavailable\n')
+      lock.release()
+      await lock.held
+      await refusedJob(id, /configfs 'info' was unreadable/)
+    })
+
+    it('a FILE resize replays the attributes of the LUN the job re-read — one set while it waited is carried', async () => {
+      // A REAL image file under a directory the mount table serves as a
+      // dataset: the fileio resize truncates the file, so it cannot be the
+      // workstation's idea of /tank.
+      const mount = join(dir, 'images')
+      await mkdir(mount, { recursive: true })
+      const image = join(mount, 'imgdisk.raw')
+      // The size the saved record has (1 GiB, sparse): a 0-byte file is the
+      // restore service's placeholder, which every mutation refuses (iscsi.8).
+      await writeFile(image, '')
+      await truncate(image, 1073741824)
+      await serveAnas({ fileLun: image })
+      const mock = mockOf()
+      const tree = JSON.parse(readFileSync(join(__dirname, '../../fixtures/mounts/findmnt-full.json'), 'utf8')) as
+        { filesystems: Record<string, unknown>[] }
+      tree.filesystems.push({ target: '/tank', source: 'tank', fstype: 'zfs' })
+      tree.filesystems.push({ target: mount, source: 'tank/images', fstype: 'zfs' })
+      mock.prependFixture({ command: '/usr/bin/findmnt', args: ['--json'], result: { stdout: JSON.stringify(tree), stderr: '', exitCode: 0 } })
+      mock.prependFixture({ command: ZFS, args: ['list', '-H', '-o', 'name,mountpoint'], result: { stdout: `tank\t/tank\ntank/images\t${mount}\n`, stderr: '', exitCode: 0 } })
+      letItRun()
+      const { lock, id } = await queuedUpdate(1, { size: 4294967296 })
+      // emulate_tpu goes OFF while the job waits: the recreate replays the
+      // attributes the job READS, never the request-time ones (GT-18 — what is
+      // not replayed is silently lost).
+      await writeFile(join(dir, 'target', 'core', 'fileio_1', 'imgdisk', 'attrib', 'emulate_tpu'), '0\n')
+      lock.release()
+      await lock.held
+      const job = await waitForJob(id)
+      assert.equal(job.status, 'completed', JSON.stringify(job.error))
+      const replays = mockOf().calls.filter(c => c.command === TARGETCLI && c.args.includes('emulate_tpu=0'))
+      assert.ok(replays.length > 0, JSON.stringify(mockOf().calls.map(c => [c.command, c.args])))
+    })
+
+    it('an initiator logs in while a PURE ZVOL GROW waits — the job runs it (GT-28, allowed end to end)', async () => {
+      await serveAnas()
+      letItRun()
+      const { lock, id } = await queuedUpdate(0, { size: 4294967296 })
+      await writeFile(join(aclDir(), 'info'), SESSION_ON)
+      lock.release()
+      await lock.held
+      const job = await waitForJob(id)
+      assert.equal(job.status, 'completed', JSON.stringify(job.error))
+      assert.ok(
+        mockOf().calls.some(c => c.command === ZFS && c.args.join(' ').includes('volsize=4294967296')),
+        JSON.stringify(mockOf().calls.map(c => [c.command, c.args])),
+      )
+    })
+  })
+
+  // --- own.4f: the update door's gate list, and the order it asks ----------
+
+  describe('lunUpdateSpec — one list, and the order the door asks it in', () => {
+    /** The same paths the server builds from this test's env (see server.ts). */
+    function iscsiPaths(): IscsiPaths {
+      const deviceStat = deviceStatSeamFromEnv(process.env.ANAS_ISCSI_DEVICE_STAT)
+      return {
+        configfsRoot: process.env.ANAS_ISCSI_CONFIGFS,
+        blockRoot: process.env.ANAS_ISCSI_SYS_BLOCK,
+        saveconfigPath: process.env.ANAS_ISCSI_SAVECONFIG,
+        pveStorageCfg: process.env.ANAS_STORAGE_CFG,
+        initiatorNamePath: process.env.ANAS_ISCSI_INITIATOR_NAME,
+        ...(deviceStat ? { deviceStat } : {}),
+      }
+    }
+
+    /** The state the door itself would read — a seed a test can bend before the run. */
+    async function seeded(index: number) {
+      const paths = iscsiPaths()
+      const state = await readIscsiState(mockOf(), paths)
+      const target = state.targets.find(t => t.iqn === ANAS_IQN)!
+      return { paths, state, target, lun: target.luns.find(l => l.index === index)! }
+    }
+
+    type Seeded = Awaited<ReturnType<typeof seeded>>
+
+    /** 8 GiB — a grow on the 2 GiB fixture volume. */
+    const GROW = { size: 8 * 1024 ** 3 }
+
+    /**
+     * Run the spec's OWN list over a state a test has bent — the route door's
+     * run, gates in order, the FIRST refusal the answer. A bend changes the LUN
+     * (or the target, or the live tree) the way a hand edit would between the
+     * request and the queued job.
+     */
+    async function refusalFor(bend: (s: Seeded) => void, req: { size?: number, writeBack?: boolean } = GROW, index = 0) {
+      const s = await seeded(index)
+      bend(s)
+      const spec = lunUpdateSpec({ executor: mockOf(), paths: s.paths }, ANAS_IQN, index, req, { seed: s.state, locks: async () => [] })
+      const pre = await guardCheck(spec)
+      return 'refusal' in pre ? pre.refusal : null
+    }
+
+    /** The reason code a test keys on; a 404 has none. */
+    const code = (r: { code?: string, reason?: string } | null) => r?.reason ?? r?.code
+
+    it('the list is the door\'s order, every gate once — and the size gates only when a size is asked', async () => {
+      await serveAnas()
+      const s = await seeded(0)
+      const spec = lunUpdateSpec({ executor: mockOf(), paths: s.paths }, ANAS_IQN, 0, GROW, { seed: s.state, locks: async () => [] })
+      // The array order IS the order the guard runs at both doors; the gate's
+      // own name is what the spec declares it as.
+      assert.deepEqual(spec.gates.map(g => g.name), [
+        'saveableGate',
+        'foreignGate',
+        'exists',
+        'sizeKnown',
+        'notShrink',
+        'lunOwnerKnownGate',
+        'safeNames',
+        'managedBacking',
+        'served',
+        'sessions',
+      ])
+      // A write-cache change asks no size question at all.
+      const cache = lunUpdateSpec({ executor: mockOf(), paths: s.paths }, ANAS_IQN, 0, { writeBack: false }, { seed: s.state, locks: async () => [] })
+      assert.deepEqual(cache.gates.map(g => g.name), ['saveableGate', 'foreignGate', 'exists', 'sessions'])
+    })
+
+    /** One fact a test can plant, and the gate that owns it (its reason). */
+    const trips: Record<string, { want: string, bend: (s: Seeded) => void }> = {
+      saveable: {
+        want: 'lio-not-installed',
+        bend: (s) => {
+          s.state.ctx.live.present = false
+          s.state.ctx.persisted = null
+        },
+      },
+      foreign: {
+        want: 'foreign-target',
+        bend: (s) => {
+          s.target.ownership = 'foreign'
+          s.target.ownershipDetail = 'a hand-built target'
+        },
+      },
+      exists: {
+        want: 'NOT_FOUND',
+        bend: (s) => {
+          s.target.luns.length = 0
+        },
+      },
+      managed: {
+        want: 'foreign-backing',
+        bend: (s) => {
+          s.lun.kind = 'foreign'
+        },
+      },
+      served: {
+        want: 'served-device-mismatch',
+        bend: (s) => {
+          s.state.ctx.live.backstores[0]!.devMinor = 32
+        },
+      },
+      sessions: {
+        want: 'session-open',
+        bend: (s) => {
+          s.lun.connectedInitiators.push(INITIATOR)
+        },
+      },
+    }
+
+    // The adjacent pairs where BOTH facts can hold at once. Each case proves
+    // the later gate refuses on its own, and that with both planted the earlier
+    // gate is the one that answers. The (served, sessions) pair needs a request
+    // that is not a pure zvol grow — a live session is the one thing a pure
+    // grow may ride over (GT-28) — so it carries a writeBack beside the size.
+    const pairs: { earlier: string, later: string, req?: { size?: number, writeBack?: boolean } }[] = [
+      { earlier: 'saveable', later: 'foreign' },
+      { earlier: 'foreign', later: 'exists' },
+      { earlier: 'managed', later: 'served' },
+      { earlier: 'served', later: 'sessions', req: { size: GROW.size, writeBack: false } },
+    ]
+    for (const { earlier, later, req } of pairs) {
+      it(`a LUN tripping ${earlier} and ${later} is refused by ${earlier} — the earlier gate answers`, async () => {
+        await serveAnas()
+        const a = trips[earlier]
+        const b = trips[later]
+        assert.equal(code(await refusalFor(a.bend, req)), a.want, `${earlier} alone`)
+        assert.equal(code(await refusalFor(b.bend, req)), b.want, `${later} alone`)
+        const both = (s: Seeded) => {
+          a.bend(s)
+          b.bend(s)
+        }
+        assert.equal(code(await refusalFor(both, req)), a.want, `${earlier} first`)
+      })
+    }
+
+    /**
+     * The adjacent pairs that CANNOT both be true of one LUN, and why — the
+     * list keeps them so both doors ask the same questions, but no LUN can
+     * exercise the pair as a pair:
+     *
+     *  - exists / sizeKnown — no LUN at the index leaves no size to read;
+     *  - sizeKnown / notShrink — a null size has nothing to compare;
+     *  - safeNames / managedBacking — one is a FILE LUN's question, the other a
+     *    FOREIGN one's (mutually exclusive kinds);
+     *  - notShrink / ownerKnown and ownerKnown / safeNames — `ownerKnown`'s
+     *    fact (`backingOwnershipUnknown`) is the target-wide arm `foreignGate`
+     *    already refuses on (in this spec and the delete door's), so the
+     *    ownership-unknown sentence always comes from the earlier gate.
+     */
+    it('the pairs no single LUN can trip are named — and the shadowing fact still refuses', async () => {
+      await serveAnas({ fileLun: SERVED_IMAGE })
+      // Resolve the image LUN onto tank FIRST: only a `file` kind is a
+      // recreate, and only a recreate asks the path/ACL-name question.
+      resolveImageOnTank(mockOf())
+      const noSize = (s: Seeded) => {
+        s.lun.size = null
+      }
+      const bigger = (s: Seeded) => {
+        s.lun.size = 16 * 1024 ** 3
+      }
+      assert.equal(code(await refusalFor(noSize)), 'size-unknown')
+      assert.equal(code(await refusalFor(bigger)), 'shrink')
+      assert.equal(
+        code(await refusalFor((s) => {
+          s.target.acls.push({ ...s.target.acls[0]!, initiatorIqn: 'iqn.2003-01.org.evil=name' })
+        }, GROW, 1)),
+        'acl-name-unsafe',
+        'a file LUN\'s unsafe ACL name refuses',
+      )
+      assert.equal(
+        code(await refusalFor((s) => {
+          s.lun.kind = 'foreign'
+        }, GROW, 1)),
+        'foreign-backing',
+      )
+      // The owner-unknown fact, with a shrink asked beside it: the sentence is
+      // the ownership one — asked at foreignGate, which is why ownerKnown can
+      // never be the first refusal.
+      const owned = await refusalFor((s) => {
+        s.lun.backingOwnershipUnknown = true
+        s.lun.size = 16 * 1024 ** 3
+      })
+      assert.equal(code(owned), 'backing-ownership-unknown')
+      assert.doesNotMatch(owned!.message, /SHRINK/)
+    })
+  })
+
   // --- LUN delete ----------------------------------------------------------
 
   describe('DELETE /v1/iscsi/targets/:iqn/luns/:n', () => {
@@ -1771,7 +2224,7 @@ describe('the iSCSI mutation routes — every gate before the job', () => {
       assert.equal(argv().some(a => a.startsWith(TARGETCLI)), false)
     })
 
-    it('a queued grow re-reads the served size: one that would now SHRINK fails — no zfs set', async () => {
+    it('a queued grow re-reads the served size: one that would now SHRINK fails with the route\'s shrink refusal — no zfs set', async () => {
       await serveAnas()
       mockOf().addFixture({ command: ZFS, result: { stdout: '', stderr: '', exitCode: 0 } })
       const lock = await parkLock()
@@ -1783,7 +2236,10 @@ describe('the iSCSI mutation routes — every gate before the job', () => {
       await lock.held
       const job = await waitForJob(res.body.job!.id)
       assert.equal(job.status, 'failed')
-      assert.match(job.error!.message, /would SHRINK it/)
+      // own.4 (f): the job's reason and sentence are the route's — the data-loss
+      // explanation the job-time check used to leave out.
+      assert.equal(job.error!.code, 'CONFLICT')
+      assert.match(job.error!.message, /^LUN 0 is 8589934592 bytes; 4294967296 bytes would SHRINK it\. Anything written past the new end/)
       assert.equal(argv().some(a => a.includes('volsize=')), false)
     })
 

@@ -5,7 +5,7 @@
  * refusals asked before the first act. Constants and pure functions — nothing
  * here reads or writes the node.
  */
-import type { IscsiLun, IscsiTargetDetail } from '@anas/shared'
+import type { IscsiLun, IscsiTargetDetail, UpdateIscsiLunRequest } from '@anas/shared'
 import type { ConfigfsBackstore, LioLiveState } from './iscsi-configfs.js'
 import type { IscsiRefusal } from './iscsi-mutate.js'
 import type { DeviceStat } from './iscsi-served.js'
@@ -338,4 +338,24 @@ export function replayAttributes(
   if (a.blockSize !== undefined)
     attrs.blockSize = a.blockSize
   return attrs
+}
+
+/**
+ * Does this request GROW a zvol? A size asked on a live volume, not smaller
+ * than the one it has. A null size answers true: the size cannot be proven
+ * smaller, and the size gates refuse a change on a volume whose size could not
+ * be read before any of this matters (own.4 (f) keeps that check in the list).
+ */
+export function zvolSizeGrow(lun: Pick<IscsiLun, 'kind' | 'size'>, req: Pick<UpdateIscsiLunRequest, 'size'>): boolean {
+  return lun.kind === 'zvol' && req.size !== undefined && (lun.size === null || req.size > lun.size)
+}
+
+/**
+ * The ONE LUN change LIO does live end to end (GT-28): growing a zvol and
+ * changing nothing else. Allowed under a live session, the one exception to the
+ * update door's session rule — and derived here once, because the session gate,
+ * the backing's lock mode and the guest-guidance warning all ask it.
+ */
+export function zvolGrow(lun: Pick<IscsiLun, 'kind' | 'size'>, req: Pick<UpdateIscsiLunRequest, 'size' | 'writeBack'>): boolean {
+  return zvolSizeGrow(lun, req) && req.writeBack === undefined
 }

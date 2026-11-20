@@ -534,11 +534,13 @@ describe('cr.40 — the iSCSI verbs re-gate in the job (ruling (j))', () => {
     assert.ok(calls.some(c => c.command === TARGETCLI && c.args.join(' ').includes('emulate_write_cache=0')))
   })
 
-  it('LUN update: an initiator that logs in while the job waits refuses a write-cache change (reverifyServedLun compares sessions) — no targetcli', async () => {
+  it('LUN update: an initiator that logs in while the job waits refuses a write-cache change (the spec re-asks the session gate) — no targetcli', async () => {
     const job = await race(WRITE_CACHE_OFF, LIVE, loggedIn(LIVE))
     assert.equal(job.status, 'failed')
     assert.equal(job.error?.code, 'CONFLICT')
-    assert.match(job.error!.message, /LUN 0 of '.+' has 1 live session \(iqn\.1993-08\.org\.debian:01:ae3d2ec18ad\) now/)
+    // own.4 (f): the job fails with the ROUTE's sentence and reason, not a
+    // second one written for the job.
+    assert.match(job.error!.message, /^LUN 0 of '.+' has 1 live session \(iqn\.1993-08\.org\.debian:01:ae3d2ec18ad\)\. Changing the write cache under a live session is refused/)
     assert.deepEqual(calls.filter(isMutation), [])
   })
 

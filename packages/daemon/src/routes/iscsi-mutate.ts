@@ -6,7 +6,6 @@ import type { ConfirmStore } from '../safety/confirm.js'
 import type { Gate, GuardReads } from '../safety/guard.js'
 import type { IscsiState, TargetObject } from '../services/iscsi-guard.js'
 import type { IscsiMutateOptions, IscsiRefusal, ResolvedAhrPool } from '../services/iscsi-mutate.js'
-import type { IscsiBackstoreAttributes } from '../services/iscsi-rules.js'
 import type { IscsiPaths } from '../services/iscsi.js'
 import {
   aclAuthRequirement,
@@ -31,16 +30,15 @@ import { CONFIGFS_TARGET_ROOT, lunsMappingBackstore } from '../services/iscsi-co
 import {
   conflict,
   foreignGate,
-  handsOffRefusal,
   iscsiGuarded,
   lunClaims,
   lunDeleteSpec,
   lunNameFreeGate,
+  lunUpdateSpec,
   notAlreadyGate,
   portalKey,
   repairClaims,
   saveableGate,
-  sessionsUnreadableRefusal,
   targetLunsGate,
   targetSessionsGate,
   targetView,
@@ -80,8 +78,7 @@ import {
 } from '../services/iscsi-mutate.js'
 import { readIscsiHealth, readIscsiHealthWithQuarantine } from '../services/iscsi-quarantine.js'
 import { assertRepairable, planIscsiRepair, repairIscsiHoles } from '../services/iscsi-repair.js'
-import { aclNamesRefusal, backingPathRefusal, ownershipUnknownRefusal, replayAttributes } from '../services/iscsi-rules.js'
-import { checkServedDevice, reverifyServedLun, servedLunIdentity, statDeviceFrom } from '../services/iscsi-served.js'
+import { backingPathRefusal, replayAttributes, zvolSizeGrow } from '../services/iscsi-rules.js'
 import { iscsiAvailability, targetTpgs } from '../services/iscsi.js'
 import { clearMarkCommand, clearRestoreMark, describeMarkSet, enableMarkVerdict, markDataset, markSignature, readLunMarks, readRestoreMark, restoreJobsOf, restoreMarkRefusal } from '../services/restore-mark.js'
 import { requireIdentity } from './identity.js'
@@ -330,28 +327,6 @@ export async function iscsiMutationRoutes(server: FastifyInstance, opts: IscsiMu
       return null
     }
     return parsed.data
-  }
-
-  /** Find a target, 404 with a sentence when it is not there. */
-  function findTarget(targets: IscsiTargetDetail[], iqn: string, reply: FastifyReply): IscsiTargetDetail | null {
-    const target = targets.find(t => t.iqn === iqn)
-    if (!target) {
-      reply.code(404)
-      reply.send({ error: { code: 'NOT_FOUND', message: `iSCSI target '${iqn}' not found` } })
-      return null
-    }
-    return target
-  }
-
-  /** The LUN at index `n`, or a 404. */
-  function findLun(target: IscsiTargetDetail, index: number, reply: FastifyReply): IscsiLun | null {
-    const lun = target.luns.find(l => l.index === index)
-    if (!lun) {
-      reply.code(404)
-      reply.send({ error: { code: 'NOT_FOUND', message: `Target '${target.iqn}' has no LUN ${index}` } })
-      return null
-    }
-    return lun
   }
 
   // --- POST /iscsi/targets -------------------------------------------------
@@ -1093,139 +1068,28 @@ export async function iscsiMutationRoutes(server: FastifyInstance, opts: IscsiMu
     const pre0 = await preflight()
     if ('refusal' in pre0)
       return sendRefusal(reply, pre0.refusal)
-    const state = pre0.state
-    const target = findTarget(state.targets, iqn, reply)
-    if (!target)
-      return reply
-    // The guard's one answer (foreign, or more than one TPG — cr3 ISCSI-H2).
-    const handsOff = handsOffRefusal(target)
-    if (handsOff)
-      return sendRefusal(reply, handsOff)
-    const lun = findLun(target, index, reply)
-    if (!lun)
-      return reply
 
-    // The size checks come FIRST so a shrink is refused as a SHRINK even when a
-    // session is also open: "this would destroy data past the new end" is the
-    // fact the operator needs, and "log the initiator out" would be misleading
-    // advice — logging out would not make the shrink safe.
-    if (req.size !== undefined) {
-      // M2 (#53): an unreadable current size used to fall through every gate
-      // below as "this is a grow" — and both resize helpers are direction-blind
-      // (`zfs set volsize=`, a bare truncate), so a smaller request was a silent
-      // truncation even under a live session. If the current size cannot be
-      // read, no direction can be proven, so no size change is accepted.
-      if (lun.size === null) {
-        reply.code(409)
-        return {
-          error: {
-            code: 'CONFLICT',
-            reason: 'size-unknown',
-            message: `LUN ${index}'s current size could not be read, so ANAS cannot prove a change to ${req.size} bytes `
-              + `is a GROW rather than a SHRINK — and the resize is applied unchecked. Re-read the target's size `
-              + `(refresh the iSCSI screen) and retry once it reads back. This refusal has no confirm bypass.`,
-          },
-        }
-      }
-      if (req.size < lun.size) {
-        reply.code(409)
-        return {
-          error: {
-            code: 'CONFLICT',
-            reason: 'shrink',
-            message: `LUN ${index} is ${lun.size} bytes; ${req.size} bytes would SHRINK it. `
-              + `Anything written past the new end — a partition table, a filesystem, a database — would be gone, `
-              + `and neither ZFS nor LIO would refuse or warn. This refusal has no confirm bypass.`,
-          },
-        }
-      }
-      // cr3: a resize acts on the backing — never one whose owner is unknown
-      // (the mountpoint table was unreadable; it may be PVE's).
-      if (lun.backingOwnershipUnknown === true)
-        return sendRefusal(reply, ownershipUnknownRefusal(lun.backingPath))
-      // cr3 (ISCSI-L10): a FILE resize recreates the backstore on its path;
-      // one targetcli would re-split is refused here, before any act.
-      const unsafePath = lun.kind === 'file' ? backingPathRefusal(lun.backingPath) ?? aclNamesRefusal(iqn, target.acls) : null
-      if (unsafePath)
-        return sendRefusal(reply, unsafePath)
-      if (lun.kind === 'foreign') {
-        reply.code(409)
-        return {
-          error: {
-            code: 'CONFLICT',
-            reason: 'foreign-backing',
-            message: `LUN ${index} is backed by ${lun.backingPath}, which is not storage ANAS manages — it cannot be resized from here`,
-          },
-        }
-      }
-    }
+    // Story own.4 (f): this door's refusals are ONE gate list, asked here and
+    // again inside the job — `lunUpdateSpec` (services/iscsi-guard.ts). The
+    // pre-flight's read seeds the spec's first run; nothing the request reads
+    // is used inside the job.
+    const spec = lunUpdateSpec(guardDeps, iqn, index, req, {
+      seed: pre0.state,
+      // cr.40 (§4.2) + cr.63 (review L17): the target's key, the LUN's by
+      // serial, and the backing's — a zvol grow EXCLUSIVE (a `zfs set volsize`,
+      // as the Datasets door's grow of the same volume), anything else SHARED.
+      // Read from the object, so the job's recompute sees the LUN as it is when
+      // the job runs.
+      locks: async ({ lun }) => [
+        ...lunClaims(iqn, lun?.serial ?? null),
+        ...(lun ? await lunBackingClaims(executor, lun, zvolSizeGrow(lun, req) ? 'exclusive' : 'shared') : []),
+      ],
+    })
+    const pre = await guardCheck(spec)
+    if ('refusal' in pre)
+      return sendGuardRefusal(reply, pre.refusal)
+    const lun = pre.object.lun as IscsiLun
 
-    // ident.2 (audit #8): a size change acts on the backing object — a `zfs set
-    // volsize=` on the volume the PATH names, or a grow of the file at it — so
-    // the object at the path must be the one LIO is serving. After a rename +
-    // re-create under the live LUN the size read above is the SERVED device's,
-    // and a "grow" computed from it would shrink the new volume.
-    const served = await checkServedDevice(state.ctx.live, lun, statDeviceFrom(paths))
-    if (req.size !== undefined && served.refusal)
-      return sendRefusal(reply, served.refusal)
-    const bound = servedLunIdentity(iqn, lun, served.device)
-
-    // GT-42: LIO offers NO protection here, so every session gate is ANAS's own.
-    //
-    // ONE exception, and it is not a softening: **growing a zvol is live**
-    // (GT-28). Nothing is unmapped, no backstore is recreated, the LUN keeps its
-    // identity and the initiator picks the new size up on its next rescan. That
-    // is exactly what `iscsi.3` already allows through the Datasets door on the
-    // same held zvol — and live-proof F13 caught the two doors disagreeing about
-    // the same safe operation, which is worse than either rule alone: a user who
-    // meets this refusal first concludes it cannot be done.
-    //
-    // A FILE resize stays refused, because it is a different operation wearing
-    // the same name: the size of a fileio backing is fixed at creation (GT-29),
-    // so ANAS unmaps the LUN, deletes the backstore, grows the file and recreates
-    // it — under a mounted filesystem, with no kernel message either side.
-    // A write-cache change also stays refused: it is a live attribute write on a
-    // backstore an initiator has open.
-    // A zvol size change that is provably a grow. The `lun.size === null` arm is
-    // unreachable since M2 (#53) — a null size is 409'd above for any size
-    // change — but the type cannot narrow that far, so the arm stays.
-    const zvolSizeGrow = lun.kind === 'zvol'
-      && req.size !== undefined
-      && (lun.size === null || req.size > lun.size)
-    const zvolGrow = zvolSizeGrow && req.writeBack === undefined
-    // cr3 (sessionCount): a mapped ACL whose session could not be read is
-    // not "nobody logged in" — anything not allowed under a session refuses.
-    if (lun.connectedInitiatorsUnknown === true && !zvolGrow)
-      return sendRefusal(reply, sessionsUnreadableRefusal(`LUN ${index} of '${iqn}'`, 'This change'))
-    if (lun.connectedInitiators.length > 0 && !zvolGrow) {
-      // The zvol clause is part of the sentence rather than appended to it: a
-      // refusal that ends in "…and by the way this is allowed" reads as an
-      // afterthought, and it is the half the operator most needs.
-      const zvolNote = lun.kind === 'zvol'
-        ? ' (GROWING a zvol-backed LUN is allowed under a live session: it is live end to end and the initiator rescans.)'
-        : ''
-      const why = req.writeBack !== undefined
-        ? `Changing the write cache under a live session is refused`
-        : lun.kind === 'zvol'
-          ? `Resizing a LUN under a live session is refused`
-          : `A file-backed LUN is resized by recreating its backstore (its size is fixed at creation), so it is refused under a live session`
-      reply.code(409)
-      return {
-        error: {
-          code: 'CONFLICT',
-          reason: 'session-open',
-          message: `LUN ${index} of '${iqn}' has ${lun.connectedInitiators.length} live session${lun.connectedInitiators.length === 1 ? '' : 's'} `
-            + `(${lun.connectedInitiators.join(', ')}). ${why} — LIO would do it anyway and leave a stale device on the `
-            + `other host with no kernel message. Log the initiator out first. This refusal has no confirm bypass.${zvolNote}`,
-        },
-      }
-    }
-
-    const attributes: IscsiBackstoreAttributes = replayAttributes(
-      lun,
-      lun.plugin,
-      req.writeBack !== undefined ? { writeBack: req.writeBack } : {},
-    )
     const warnings: string[] = []
     // A zvol grow — with or without a session — is INVISIBLE to a running
     // guest: the LUN and the initiators see the new size, but a RUNNING VM
@@ -1237,8 +1101,9 @@ export async function iscsiMutationRoutes(server: FastifyInstance, opts: IscsiMu
     // the same guidance the grow-only request does — the session gate above
     // still refuses it under a session (the cache half is a live attribute
     // write), but session-free it must not lose the sentence.
-    if (zvolSizeGrow && req.size !== undefined)
-      warnings.push(lunGrowGuidance(req.size))
+    const size = req.size
+    if (size !== undefined && zvolSizeGrow(lun, req))
+      warnings.push(lunGrowGuidance(size))
     if (req.writeBack === true) {
       warnings.push(
         'Write-back caching is ON for this LUN: the target acknowledges a write before it reaches stable storage, '
@@ -1247,96 +1112,52 @@ export async function iscsiMutationRoutes(server: FastifyInstance, opts: IscsiMu
       )
     }
 
-    // cr.64b2-iii (N, cr.64b1 report): the backing's keys move onto a guard
-    // spec's `locks` derivation — the LUN delete/add doors' idiom — instead of
-    // being computed here and passed outside any spec. Before, the guard's
-    // job-time recompute never covered them, and a mount-table (findmnt)
-    // failure at the route locked NOTHING for the backing: the job read the
-    // table fine and its recompute then refused "changed while this run
-    // waited" — a sentence that was false. Now the route door answers 503
-    // UNAVAILABLE naming the read (cr.64b1 (B)), and the job re-derives the
-    // claims at its own turn through the same spec.
-    const spec = {
-      operation: 'iscsi.lun.update',
-      object: targetView(guardDeps, iqn, { seed: state, revision: false }),
-      // The door's own gates (size direction, foreign backing, served device,
-      // sessions) stay where they are — the route asks them in its order, and
-      // the job asks them again under the mutex in its body (`reverifyServed-
-      // Lun`, the session rule re-asked); this spec exists for the identity
-      // re-read and the claim derivation. cr3: the two gates every other
-      // verb's job re-runs under the mutex ride here too — the job ends in a
-      // `saveconfig`, which a tree that went degraded while it waited must
-      // never get (GT-22), and a target that became foreign or gained a TPG
-      // is not ANAS's to change.
-      gates: [saveableGate, foreignGate],
-      // cr.40 (§4.2) + cr.63 (review L17): the target's key, the LUN's by
-      // serial, and the backing's — a zvol grow EXCLUSIVE (a `zfs set
-      // volsize`, as the Datasets door's grow of the same volume), anything
-      // else SHARED. Read from the object, so the job's recompute sees the
-      // LUN as it is when the job runs.
-      locks: async (o: TargetObject) => {
-        const now = o.target.luns.find(l => l.index === index)
-        return [
-          ...lunClaims(iqn, now?.serial ?? null),
-          ...(now ? await lunBackingClaims(executor, now, zvolSizeGrow ? 'exclusive' : 'shared') : []),
-        ]
-      },
-    }
-    const pre = await guardCheck(spec)
-    if ('refusal' in pre)
-      return sendGuardRefusal(reply, pre.refusal)
-
     const job = jobQueue.submit(
       'iscsi.lun.update',
-      { ...identity, params: { target: iqn, lun: index, serial: lun.serial, backstore: lun.name, ...(req.size !== undefined ? { size: req.size } : {}), ...(req.writeBack !== undefined ? { writeBack: req.writeBack } : {}) } },
-      iscsiGuarded(spec, pre, async (_now, ctx) => {
+      { ...identity, params: { target: iqn, lun: index, serial: lun.serial, backstore: lun.name, ...(size !== undefined ? { size } : {}), ...(req.writeBack !== undefined ? { writeBack: req.writeBack } : {}) } },
+      // Ruling (j), own.4 (f): the body acts on the guard's own re-read — the
+      // LUN as it IS when the job runs, never the request-time one. The size
+      // direction, the owner, the path and ACL names, the backing's kind, the
+      // served device and the session rule were all re-asked by the spec's
+      // gates; what is left here is the act.
+      iscsiGuarded(spec, pre, async ({ target: now, lun: fresh }, ctx) => {
         const { updateProgress } = ctx
-        // ident.2 (audit #8/#9): the job may run long after the request. Under
-        // the lock, the LUN at this index must still be the same serial, the
-        // same backstore, the same path and — for a size change — the same
-        // served device; and the size is re-read from what is served NOW, so a
-        // grow can never become a shrink in the queue.
-        //
-        // cr.40 (§2.4 "LUN update"): the same session rule as the route, asked
-        // again — only a pure zvol grow is allowed under a live session.
-        const fresh = await reverifyServedLun(executor, paths, bound, { requireDevice: req.size !== undefined, refuseSessions: !zvolGrow })
-        const now = fresh.lun
-        if (req.size !== undefined) {
-          if (now.size === null)
-            throw new Error(`LUN ${index}'s current size could not be re-read inside the job, so the change to ${req.size} bytes cannot be proven a grow. Nothing was changed.`)
-          if (req.size < now.size)
-            throw new Error(`LUN ${index} is now ${now.size} bytes; ${req.size} bytes would SHRINK it. Nothing was changed.`)
-        }
+        const l = fresh as IscsiLun
+        const attributes = replayAttributes(
+          l,
+          l.plugin,
+          req.writeBack !== undefined ? { writeBack: req.writeBack } : {},
+        )
         // O1: a zvol grow rounds the requested size up to a volblocksize
         // multiple (the create door does the same silently). The applied size
-        // may therefore exceed `req.size`, so the result reports what actually
+        // may therefore exceed `size`, so the result reports what actually
         // landed on the volume rather than what was asked for.
-        let appliedSize = req.size
-        if (req.size !== undefined && now.size !== null && req.size > now.size) {
-          if (lun.kind === 'zvol') {
+        let appliedSize = size
+        if (size !== undefined && l.size !== null && size > l.size) {
+          if (l.kind === 'zvol') {
             // A zvol grow is live end to end — no LIO action at all (GT-28).
-            appliedSize = await growZvolLun(mutateOptions(updateProgress), now.dataset ?? zvolDataset(now.backingPath), req.size)
+            appliedSize = await growZvolLun(mutateOptions(updateProgress), l.dataset ?? zvolDataset(l.backingPath), size)
             // M1: a combined {size, writeBack} must do BOTH. The fileio branch
             // carries writeBack inside the replay (the create's `write_back=`
             // plus its attribute token), but growZvolLun is a bare
             // `zfs set volsize=` — without this the audit params and the ON
             // warning claim a change the job never made.
             if (req.writeBack !== undefined)
-              await setLunWriteBack(mutateOptions(updateProgress), lun.plugin, lun.name, req.writeBack)
+              await setLunWriteBack(mutateOptions(updateProgress), l.plugin, l.name, req.writeBack)
           }
           else {
             // fileio: the size is fixed at creation, so this is the replay path
             // — same serial, same attributes, same LUN index (GT-18/GT-29).
             await resizeFileLun(
               mutateOptions(updateProgress),
-              fresh.target,
-              { index: now.index, name: now.name, backingPath: now.backingPath, serial: now.serial, attributes },
-              req.size,
+              now,
+              { index: l.index, name: l.name, backingPath: l.backingPath, serial: l.serial, attributes },
+              size,
             )
           }
         }
         else if (req.writeBack !== undefined) {
-          await setLunWriteBack(mutateOptions(updateProgress), lun.plugin, lun.name, req.writeBack)
+          await setLunWriteBack(mutateOptions(updateProgress), l.plugin, l.name, req.writeBack)
         }
         // The resize helpers deliberately stop before the save so that the whole
         // update — resize AND a write-cache change — is persisted exactly once.
@@ -1345,9 +1166,9 @@ export async function iscsiMutationRoutes(server: FastifyInstance, opts: IscsiMu
         return {
           target: iqn,
           lun: index,
-          ...(req.size !== undefined ? { size: appliedSize } : {}),
-          serial: lun.serial,
-          recreated: lun.kind === 'file' && req.size !== undefined,
+          ...(size !== undefined ? { size: appliedSize } : {}),
+          serial: l.serial,
+          recreated: l.kind === 'file' && size !== undefined,
           warnings,
         }
       }),
