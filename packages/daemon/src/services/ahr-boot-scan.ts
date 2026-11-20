@@ -693,7 +693,9 @@ export async function ahrBootScan(executor: CommandExecutor, opts: BootScanOptio
     try {
       const p = (await loadPools()).get(pool)
       outcome = p
-        ? await resumeExpansion({ pool: p, intent: halted, executor, jobQueue: opts.jobQueue!, diskCache: opts.diskCache!, intentDir, identity: BOOT_IDENTITY })
+        // `confirmed`: the expansion this re-attaches was confirmed when the
+        // operator started it, so its job keeps the sentences it had.
+        ? await resumeExpansion({ pool: p, intent: halted, executor, jobQueue: opts.jobQueue!, diskCache: opts.diskCache!, intentDir, identity: BOOT_IDENTITY, confirmed: true })
         : { ok: false, reason: 'missing-disk', message: `pool '${pool}' topology could not be read` }
     }
     catch (err) {

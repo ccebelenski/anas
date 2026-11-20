@@ -1,12 +1,13 @@
 import type { Job } from '@anas/shared'
+import type { FastifyReply, FastifyRequest } from 'fastify'
 import type { BoundId } from '../confirm.js'
-import type { Advisory, Gate, GuardPass, GuardSpec, Refusal } from '../guard.js'
+import type { Advisory, Gate, GuardBound, GuardPass, GuardSpec, Refusal } from '../guard.js'
 import assert from 'node:assert/strict'
 import { afterEach, describe, it } from 'node:test'
 import Fastify from 'fastify'
 import { JobQueue } from '../../jobs/queue.js'
 import { ConfirmStore } from '../confirm.js'
-import { guardCheck, guardConfirm, guarded, sendRefusal, signedRequest } from '../guard.js'
+import { boundSignature, guardCheck, guardConfirm, guarded, sendRefusal, signedRequest } from '../guard.js'
 
 /**
  * Story cr.32 — the guard mechanism (docs/WAVE3-DESIGN.md §3.2, §5.2, §8.2).
@@ -164,7 +165,7 @@ describe('guard (cr.32): the job door', () => {
     const swapped = await runJob(guarded(spec, pre, async () => 'acted'))
     assert.equal(swapped.status, 'failed')
     assert.equal(swapped.error?.code, 'IDENTITY_MISMATCH')
-    assert.match(swapped.error!.message, /guid 111 at the confirmation, guid 222 now/)
+    assert.match(swapped.error!.message, /guid 111 at the request, guid 222 now/)
 
     world.thing = null
     const gone = await runJob(guarded(spec, pre, async () => 'acted'))
@@ -223,6 +224,107 @@ describe('guard (cr.32): the job door', () => {
     assert.deepEqual(calls, ['first', 'second', 'third'])
     assert.equal(job.status, 'failed')
     assert.equal(job.error?.code, 'CONFLICT')
+  })
+})
+
+/**
+ * Operator ruling 2026-11-20: a door WITHOUT a confirm step must not tell the
+ * operator to "confirm again" — the job door's sentences say the REQUEST was
+ * accepted and to SEND THE CHANGE AGAIN. A door WITH a confirm keeps today's
+ * sentences byte for byte. The fact rides the bound: `guardConfirm` stamps
+ * `confirmed: true` when the code verifies, and never signs it.
+ */
+describe('guard: the job door sentence follows the confirm (ruling 2026-11-20)', () => {
+  /**
+   * Pass the bound through `guardConfirm` the way a confirmed door does: mint
+   * the code exactly as the challenge would, resend it, and let the door
+   * verify — the mark the real route leaves on `pre.bound` before `guarded`.
+   */
+  function confirmPass(store: ConfirmStore, spec: GuardSpec<Thing>, pre: GuardPass<Thing>): void {
+    const params = { name: 'x' }
+    const { code } = store.generateCode(spec.operation, params, boundSignature(pre.bound))
+    const request = { headers: { 'x-anas-confirm': code } } as unknown as FastifyRequest
+    // The verified path answers true without touching the reply.
+    assert.equal(guardConfirm(store, request, {} as FastifyReply, spec, pre, {
+      validated: params,
+      address: ['name'],
+      message: 'Destroying x',
+      warnings: [],
+    }), true, 'a code minted for exactly this request confirms it')
+  }
+
+  it('a door with no confirm: a changed scope says the request was accepted, not a confirm', async () => {
+    const world = freshWorld()
+    const spec = makeSpec(world, [], { scope: true })
+    const pre = await pass(spec)
+    world.thing = { ...world.thing!, members: ['disk-a', 'disk-b', 'disk-c'] }
+    const job = await runJob(guarded(spec, pre, async () => 'acted'))
+    assert.equal(job.status, 'failed')
+    assert.equal(job.error?.code, 'STATE_CHANGED')
+    assert.equal(job.error?.message, `Thing 'x' changed since the request was accepted (was: disk-a, disk-b; now: disk-a, disk-b, disk-c) — nothing was done; send the change again`)
+  })
+
+  it('a confirmed door keeps today\'s scope sentence byte for byte', async () => {
+    const world = freshWorld()
+    const spec = makeSpec(world, [], { scope: true })
+    const pre = await pass(spec)
+    confirmPass(new ConfirmStore(), spec, pre)
+    world.thing = { ...world.thing!, members: ['disk-a', 'disk-b', 'disk-c'] }
+    const job = await runJob(guarded(spec, pre, async () => 'acted'))
+    assert.equal(job.status, 'failed')
+    assert.equal(job.error?.code, 'STATE_CHANGED')
+    assert.equal(job.error?.message, `Thing 'x' changed since you confirmed (was: disk-a, disk-b; now: disk-a, disk-b, disk-c) — nothing was done; confirm again`)
+  })
+
+  it('a door with no confirm: a changed revision says send the change again', async () => {
+    const world = freshWorld()
+    const spec = makeSpec(world, [], { revision: true })
+    const pre = await pass(spec)
+    world.thing = { ...world.thing!, rev: 'r2' }
+    const job = await runJob(guarded(spec, pre, async () => 'acted'))
+    assert.equal(job.status, 'failed')
+    assert.equal(job.error?.code, 'STATE_CHANGED')
+    assert.equal(job.error?.message, `Thing 'x' changed since the request was accepted — nothing was done; reload and send the change again`)
+  })
+
+  it('a confirmed door keeps today\'s revision sentence byte for byte', async () => {
+    const world = freshWorld()
+    const spec = makeSpec(world, [], { revision: true })
+    const pre = await pass(spec)
+    confirmPass(new ConfirmStore(), spec, pre)
+    world.thing = { ...world.thing!, rev: 'r2' }
+    const job = await runJob(guarded(spec, pre, async () => 'acted'))
+    assert.equal(job.status, 'failed')
+    assert.equal(job.error?.code, 'STATE_CHANGED')
+    assert.equal(job.error?.message, `Thing 'x' changed since you confirmed — nothing was done; reload and confirm again`)
+  })
+
+  it('a door with no confirm: a swapped object says the request was accepted too', async () => {
+    const world = freshWorld()
+    const spec = makeSpec(world, [])
+    const pre = await pass(spec)
+    world.thing = { ...world.thing!, guid: '222' }
+    const job = await runJob(guarded(spec, pre, async () => 'acted'))
+    assert.equal(job.status, 'failed')
+    assert.equal(job.error?.code, 'IDENTITY_MISMATCH')
+    assert.equal(job.error?.message, `Thing 'x' is not the one the request was accepted for (guid 111 at the request, guid 222 now) — nothing was done; send the change again`)
+  })
+
+  it('a confirmed door keeps today\'s identity sentence byte for byte', async () => {
+    const world = freshWorld()
+    const spec = makeSpec(world, [])
+    const pre = await pass(spec)
+    confirmPass(new ConfirmStore(), spec, pre)
+    world.thing = { ...world.thing!, guid: '222' }
+    const job = await runJob(guarded(spec, pre, async () => 'acted'))
+    assert.equal(job.status, 'failed')
+    assert.equal(job.error?.code, 'IDENTITY_MISMATCH')
+    assert.equal(job.error?.message, `Thing 'x' is not the one that was confirmed (guid 111 at the confirmation, guid 222 now) — nothing was done; confirm again`)
+  })
+
+  it('the confirmed mark never enters boundSignature', () => {
+    const bound: GuardBound = { id: { guid: '111' }, revision: 'r1', scope: { members: 'disk-a, disk-b' } }
+    assert.deepEqual(boundSignature(bound), boundSignature({ ...bound, confirmed: true }))
   })
 })
 

@@ -259,7 +259,7 @@ describe('cr.43 — SMB share verbs re-gate in the job (ruling (j))', () => {
     const job = await finished(id)
     assert.equal(job.status, 'failed')
     assert.equal(job.error?.code, 'STATE_CHANGED', JSON.stringify(job.error))
-    assert.equal(job.error?.message, `SMB share '${SMB}' changed since you confirmed — nothing was done; reload and confirm again`)
+    assert.equal(job.error?.message, `SMB share '${SMB}' changed since the request was accepted — nothing was done; reload and send the change again`)
     assert.deepEqual(calls.filter(isMutation), [], 'smbd never reloaded')
     assert.equal(await readFile(paths.smb, 'utf8'), SMB_CONF_HAND_EDITED, 'the operator\'s edit is not overwritten by a merge of the old stanza')
   })
@@ -400,7 +400,7 @@ describe('cr.43 — SMB share verbs re-gate in the job (ruling (j))', () => {
     const job = await finished(id)
     assert.equal(job.status, 'failed')
     assert.equal(job.error?.code, 'STATE_CHANGED', JSON.stringify(job.error))
-    assert.equal(job.error?.message, `Share path '${PHOTOS_DIR}' changed since you confirmed — nothing was done; reload and confirm again`)
+    assert.equal(job.error?.message, `Share path '${PHOTOS_DIR}' changed since the request was accepted — nothing was done; reload and send the change again`)
     // The grant's plan restated an ACL that no longer matches — no setfacl,
     // chmod, chown or find argv ran, and the job door stopped the share too.
     assert.deepEqual(calls.filter(isWrite), [], 'no setfacl, chmod, chown or find ran')
@@ -418,7 +418,7 @@ describe('cr.43 — SMB share verbs re-gate in the job (ruling (j))', () => {
     const job = await finished(id)
     assert.equal(job.status, 'failed')
     assert.equal(job.error?.code, 'STATE_CHANGED', JSON.stringify(job.error))
-    assert.equal(job.error?.message, `Share path '${BACKUPS_DIR}' changed since you confirmed — nothing was done; reload and confirm again`)
+    assert.equal(job.error?.message, `Share path '${BACKUPS_DIR}' changed since the request was accepted — nothing was done; reload and send the change again`)
     assert.deepEqual(calls.filter(isWrite), [], 'no setfacl, chmod, chown or find ran')
     assert.deepEqual(calls.filter(isMutation), [], 'smbd never reloaded')
     assert.equal(await readFile(paths.smb, 'utf8'), SMB_CONF, 'the [backups] stanza keeps its bytes — no guest line either')

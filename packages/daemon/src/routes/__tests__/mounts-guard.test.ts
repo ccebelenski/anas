@@ -475,7 +475,7 @@ describe('cr.39 — mount verbs re-gate in the job (ruling (j))', () => {
     const job = await finished(id)
     assert.equal(job.status, 'failed')
     assert.equal(job.error?.code, 'STATE_CHANGED')
-    assert.equal(job.error?.message, `Mount '${NFS_MP()}' changed since you confirmed — nothing was done; reload and confirm again`)
+    assert.equal(job.error?.message, `Mount '${NFS_MP()}' changed since the request was accepted — nothing was done; reload and send the change again`)
     assert.deepEqual(calls.filter(isMutation), [])
     assert.equal(await readFile(paths.fstab, 'utf8'), FSTAB_NFS_HAND_EDITED(), 'the operator\'s edit is not overwritten by a merge of the old line')
   })
@@ -488,7 +488,7 @@ describe('cr.39 — mount verbs re-gate in the job (ruling (j))', () => {
     const job = await finished(id)
     assert.equal(job.status, 'failed')
     assert.equal(job.error?.code, 'IDENTITY_MISMATCH')
-    assert.match(job.error!.message, /spec 127\.0\.0\.1:\/srv\/nfs\/export1, fstype nfs4 at the confirmation, spec 127\.0\.0\.1:\/srv\/nfs\/backups, fstype nfs4 now/)
+    assert.match(job.error!.message, /spec 127\.0\.0\.1:\/srv\/nfs\/export1, fstype nfs4 at the request, spec 127\.0\.0\.1:\/srv\/nfs\/backups, fstype nfs4 now/)
     assert.deepEqual(calls.filter(isMutation), [])
   })
 

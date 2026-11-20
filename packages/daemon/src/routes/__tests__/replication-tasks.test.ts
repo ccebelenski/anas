@@ -392,7 +392,7 @@ describe('replication task routes (Epic 5.5.3)', () => {
     // the route and not at the job is an identity mismatch, refused with
     // "nothing was done" — the code every other gone-while-queued door gives.
     assert.equal(done.error?.code, 'IDENTITY_MISMATCH', JSON.stringify(done.error))
-    assert.match(done.error?.message ?? '', /Replication task 'nightly-media' is not the one that was confirmed/)
+    assert.match(done.error?.message ?? '', /Replication task 'nightly-media' is not the one the request was accepted for/)
     assert.match(done.error?.message ?? '', /unreadable now/)
     assert.match(done.error?.message ?? '', /nothing was done/)
     assert.ok(!mock.calls.some(c => c.command === SYSTEMCTL && c.args.join(' ') === RUN_ARGV), 'systemctl start never ran')

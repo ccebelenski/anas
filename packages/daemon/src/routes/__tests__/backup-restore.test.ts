@@ -2779,4 +2779,31 @@ describe('POST /v1/backup/restore — the whole-image LUN restore (backup2.7)', 
       })
     })
   })
+
+  // The in-place image restore verifies its confirm on a confirm-only pass and
+  // runs its job on the spec's own pass. The operator DID confirm, so a job
+  // that finds the target gone speaks the confirmed sentence (ruling
+  // 2026-11-20; review of the sentence change, probe 4).
+  it('an in-place image restore whose target vanishes while it waits says what was CONFIRMED, not what was "accepted"', async () => {
+    await serveAnas()
+    interface Q { submit: (op: string, s: { user: string, uid: number }, h: () => Promise<void>) => { id: string } }
+    const q = (server as unknown as { jobQueue: Q }).jobQueue
+    let release!: () => void
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    for (let i = 0; i < 4; i++)
+      q.submit('test.hold', { user: 'test', uid: 0 }, () => held)
+    const first = await restore()
+    const code = first.headers['x-anas-confirm-code'] as string
+    const accepted = await restore(body(), { 'x-anas-confirm': code })
+    const id = (accepted.body as { job: { id: string } }).job.id
+    await rm(join(dir, 'target'), { recursive: true, force: true })
+    await rm(join(dir, 'saveconfig.json'), { force: true })
+    release()
+    const job = await waitForJob(id)
+    assert.equal(job.status, 'failed')
+    assert.equal(job.error?.code, 'IDENTITY_MISMATCH')
+    assert.match(job.error!.message, /is not the one that was confirmed \(.* at the confirmation, .* now\) — nothing was done; confirm again$/)
+  })
 })

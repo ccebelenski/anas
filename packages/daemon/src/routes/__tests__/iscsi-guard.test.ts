@@ -305,7 +305,7 @@ describe('cr.40 — the iSCSI verbs re-gate in the job (ruling (j))', () => {
     const job = await race(UPDATE_KEEP_DEBIAN, withoutAcl(LIVE, ALLOWED2), LIVE)
     assert.equal(job.status, 'failed')
     assert.equal(job.error?.code, 'STATE_CHANGED')
-    assert.match(job.error!.message, new RegExp(`^iSCSI target '${IQN.replace(/[.:]/g, '\\$&')}' changed since you confirmed`))
+    assert.match(job.error!.message, new RegExp(`^iSCSI target '${IQN.replace(/[.:]/g, '\\$&')}' changed since the request was accepted`))
     assert.deepEqual(calls.filter(isMutation), [], 'no targetcli at all — allowed2 is still there')
   })
 

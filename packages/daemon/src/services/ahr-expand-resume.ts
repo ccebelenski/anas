@@ -294,7 +294,7 @@ export type ExpansionObject = AhrPool & { intent: AhrExpansionIntent | null }
  */
 export function expansionGuard(
   deps: ExpansionDeps,
-  args: { pool: AhrPool, intent: AhrExpansionIntent, operation: string, replace?: AhrReplacePair },
+  args: { pool: AhrPool, intent: AhrExpansionIntent, operation: string, replace?: AhrReplacePair, confirmed?: boolean },
 ): { spec: GuardSpec<ExpansionObject>, pass: GuardPass<ExpansionObject> } {
   const { executor, intentDir, diskCache } = deps
   const { pool, intent, operation, replace } = args
@@ -333,7 +333,12 @@ export function expansionGuard(
     gates: operation === 'ahr.expand' ? [stateGate, composableGate] : [composableGate],
     locks: async (o, bound) => guard.claims(o, bound, 'exclusive', { disks }),
   }
-  const bound = { id: idOf(pool), revision: `${intent.id}:${intent.state}` }
+  // The confirm happened on the ROUTE's bound; this job door rebuilds its
+  // own, so the mark the operator's confirm left rides across (ruling
+  // 2026-11-20): the job's sentences say "confirm again" only on a door
+  // that asked. The boot re-attach resumes an expansion the operator
+  // confirmed when it started, and says so.
+  const bound = { id: idOf(pool), revision: `${intent.id}:${intent.state}`, ...(args.confirmed === true ? { confirmed: true as const } : {}) }
   return {
     spec,
     pass: {
@@ -377,11 +382,13 @@ export function submitExpansion(
     operation: string
     params: Record<string, unknown>
     replace?: AhrReplacePair
+    /** True when the route's `guardConfirm` verified this request's code. */
+    confirmed?: boolean
   },
 ): JobRef {
   const { executor, jobQueue, intentDir } = deps
-  const { pool, bundle, intent, identity, operation, params, replace } = args
-  const { spec, pass } = expansionGuard(deps, { pool, intent, operation, replace })
+  const { pool, bundle, intent, identity, operation, params, replace, confirmed } = args
+  const { spec, pass } = expansionGuard(deps, { pool, intent, operation, replace, confirmed })
   let started = false
   const run = guarded(spec, pass, async (live, ctx) => {
     started = true
@@ -431,6 +438,8 @@ export interface ResumeExpansionInput extends ExpansionDeps {
   intent: AhrExpansionIntent
   diskCache: DiskIdentityCache
   identity: { user: string, uid: number, requestId?: string }
+  /** True when the resume route's `guardConfirm` verified, and for the boot re-attach of a confirmed expansion. */
+  confirmed?: boolean
 }
 
 /**
@@ -444,7 +453,7 @@ export interface ResumeExpansionInput extends ExpansionDeps {
  * write is expectation-guarded, so a concurrent mutation can never double-drive.
  */
 export async function resumeExpansion(input: ResumeExpansionInput): Promise<ResumeResult> {
-  const { pool, intent, executor, jobQueue, diskCache, intentDir, identity } = input
+  const { pool, intent, executor, jobQueue, diskCache, intentDir, identity, confirmed } = input
 
   if (intent.state !== 'halted')
     return { ok: false, reason: 'not-halted', message: `expansion intent for pool '${pool.name}' is in state '${intent.state}', not halted` }
@@ -503,6 +512,7 @@ export async function resumeExpansion(input: ResumeExpansionInput): Promise<Resu
     operation: 'ahr.expand.resume',
     params: { pool: pool.name, intent: intent.id },
     replace,
+    confirmed,
   })
   return { ok: true, job, bundle }
 }

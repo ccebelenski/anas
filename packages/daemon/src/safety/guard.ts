@@ -235,6 +235,13 @@ export interface GuardBound {
   revision?: string
   scope?: BoundId
   /**
+   * The operator confirmed this bound: set by `guardConfirm` when the code
+   * verified. Never signed into the confirm. The job door's sentences read it
+   * (operator ruling 2026-11-20): a door that has no confirm step must not
+   * tell the operator to confirm again.
+   */
+  confirmed?: true
+  /**
    * The lock claims the route door computed with this bound (cr.64b1 (D)) —
    * what the job is submitted with. Never signed into the confirm; the job
    * door's lock recompute compares against it, so a {@link reverify} of a
@@ -335,11 +342,16 @@ function describeScope(scope: BoundId | undefined, labels: Record<string, string
 /**
  * The job-time sentence when the bound scope moved — the two sets SEPARATED
  * as `was: …; now: …`, so a grown child set reads as two lists, not one
- * run-together string (D7).
+ * run-together string (D7). A door the operator confirmed keeps today's
+ * sentence; a door without a confirm step never speaks of one (operator
+ * ruling 2026-11-20).
  */
-function scopeChangedMessage<O>(view: ObjectView<O>, confirmed: BoundId | undefined, now: BoundId | null): string {
-  return `${view.what} changed since you confirmed (was: ${describeScope(confirmed, view.scopeLabels)}; `
-    + `now: ${now ? describeScope(now, view.scopeLabels) : 'unreadable'}) — nothing was done; confirm again`
+function scopeChangedMessage<O>(view: ObjectView<O>, confirmed: BoundId | undefined, now: BoundId | null, confirmedDoor: boolean): string {
+  const bracket = `(was: ${describeScope(confirmed, view.scopeLabels)}; `
+    + `now: ${now ? describeScope(now, view.scopeLabels) : 'unreadable'})`
+  return confirmedDoor
+    ? `${view.what} changed since you confirmed ${bracket} — nothing was done; confirm again`
+    : `${view.what} changed since the request was accepted ${bracket} — nothing was done; send the change again`
 }
 
 /**
@@ -393,14 +405,18 @@ async function recheck<O>(
 ): Promise<{ object: O, reads: GuardReads }> {
   const view = spec.object
   const reads = new GuardReads()
+  // Whether THIS door asked for a confirm (ruling 2026-11-20): the mark
+  // `guardConfirm` left when the code verified, absent on a plain
+  // `guardCheck`-then-`guarded` door.
+  const confirmedDoor = confirmed.confirmed === true
   const object = await view.read(reads)
   if (object === null)
-    throw new IdentityMismatchError(view.what, confirmed.id, null)
+    throw new IdentityMismatchError(view.what, confirmed.id, null, confirmedDoor)
   found?.(object)
 
   const id = await view.id(object, reads)
   if (!id || !sameBound(confirmed.id, id))
-    throw new IdentityMismatchError(view.what, confirmed.id, id)
+    throw new IdentityMismatchError(view.what, confirmed.id, id, confirmedDoor)
 
   if (view.revision) {
     const revision = await view.revision(object, reads)
@@ -408,7 +424,9 @@ async function recheck<O>(
       throw new GuardRefusalError({
         status: 409,
         code: 'STATE_CHANGED',
-        message: `${view.what} changed since you confirmed — nothing was done; reload and confirm again`,
+        message: confirmedDoor
+          ? `${view.what} changed since you confirmed — nothing was done; reload and confirm again`
+          : `${view.what} changed since the request was accepted — nothing was done; reload and send the change again`,
       })
     }
   }
@@ -416,7 +434,7 @@ async function recheck<O>(
   if (view.scope) {
     const scope = await view.scope(object, reads)
     if (!scope || !confirmed.scope || !sameBound(confirmed.scope, scope)) {
-      throw new GuardRefusalError({ status: 409, code: 'STATE_CHANGED', message: scopeChangedMessage(view, confirmed.scope, scope) })
+      throw new GuardRefusalError({ status: 409, code: 'STATE_CHANGED', message: scopeChangedMessage(view, confirmed.scope, scope, confirmedDoor) })
     }
   }
 
@@ -680,8 +698,12 @@ export function sourcePathsMoved(field: { name: string, plural: boolean }, was: 
 const REVISION_KEY = '@revision'
 const SCOPE_PREFIX = '@scope:'
 
-/** The id, revision and scope as the one flat record the confirm store signs. */
-function boundSignature(bound: GuardBound): BoundId {
+/**
+ * The id, revision and scope as the one flat record the confirm store signs.
+ * `confirmed` is not a signed fact — it drops out here (a test pins that).
+ * Exported for that pin.
+ */
+export function boundSignature(bound: GuardBound): BoundId {
   const out: BoundId = { ...bound.id }
   if (bound.revision !== undefined)
     out[REVISION_KEY] = bound.revision
@@ -828,7 +850,9 @@ function mismatchError<O>(
  *  - anything else (no code, unknown, expired, another object) → 409
  *    CONFIRMATION_REQUIRED with a fresh code.
  *
- * Returns false when it answered; the caller must `return reply`.
+ * Returns false when it answered; the caller must `return reply`. A verified
+ * code stamps {@link GuardBound.confirmed} on `pass.bound` — the fact the job
+ * door's sentences read to tell the two kinds of door apart.
  */
 export function guardConfirm<O>(
   store: ConfirmStore,
@@ -845,8 +869,12 @@ export function guardConfirm<O>(
   const bound = boundSignature(signed.bound)
   const provided = request.headers['x-anas-confirm']
   if (typeof provided === 'string') {
-    if (store.verifyCode(provided, spec.operation, params, bound))
+    if (store.verifyCode(provided, spec.operation, params, bound)) {
+      // The mark the job door's sentences read (ruling 2026-11-20); it is
+      // never signed, so it cannot reach the confirm store.
+      pass.bound.confirmed = true
       return true
+    }
     const mismatch = store.explainMismatch(provided, spec.operation, params, bound, { sameKeys: opts.address })
     if (mismatch)
       return challenge(store, reply, spec.operation, params, bound, mismatchError(spec, signed, params, mismatch, opts))

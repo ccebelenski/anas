@@ -333,7 +333,7 @@ describe('cr.42 — identity verbs re-gate in the job (ruling (j))', () => {
       const job = await finished(id)
       assert.equal(job.status, 'failed', `${req.method} ${req.url}`)
       assert.equal(job.error?.code, 'IDENTITY_MISMATCH', `${req.method} ${req.url}`)
-      assert.match(job.error!.message, new RegExp(`\\(${idWas} at the confirmation, ${idNow} now\\)`))
+      assert.match(job.error!.message, new RegExp(`\\(${idWas} at the request, ${idNow} now\\)`))
       assert.deepEqual(calls.filter(isMutation), [], `${req.method} ${req.url}: no mutating argv`)
       await app!.close()
       app = undefined
@@ -657,7 +657,7 @@ describe('cr.42 — identity verbs take their lock keys', () => {
     const disabled = await finished(disableId)
     assert.equal(disabled.status, 'failed')
     assert.equal(disabled.error?.code, 'IDENTITY_MISMATCH')
-    assert.match(disabled.error!.message, /\(uid 1004 at the confirmation, unreadable now\)/)
+    assert.match(disabled.error!.message, /\(uid 1004 at the request, unreadable now\)/)
     assert.ok(!calls.some(c => c.command === USERMOD), 'usermod never ran')
     assert.deepEqual(queue.heldLocks(), [])
   })

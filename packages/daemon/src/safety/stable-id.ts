@@ -52,21 +52,32 @@ export function sameBound(a: BoundId, b: BoundId): boolean {
   return ka.length === kb.length && ka.every((k, i) => k === kb[i] && a[k] === b[k])
 }
 
-/** The sentence both the 409 and the failed job carry. */
-export function identityMismatchMessage(what: string, confirmed: BoundId, now: BoundId | null): string {
-  return `${what} is not the one that was confirmed (${describeBound(confirmed)} at the confirmation, `
+/**
+ * The sentence both the 409 and the failed job carry. `confirmedDoor` is the
+ * operator ruling of 2026-11-20 speaking: true (the default — every caller
+ * but the guard's job door is a door with a confirm, or answers a confirm)
+ * keeps today's sentence; false is a door that has no confirm step, and the
+ * sentence must not tell the operator to confirm what was never asked.
+ */
+export function identityMismatchMessage(what: string, confirmed: BoundId, now: BoundId | null, confirmedDoor = true): string {
+  return confirmedDoor
+    ? `${what} is not the one that was confirmed (${describeBound(confirmed)} at the confirmation, `
     + `${describeBound(now)} now) — nothing was done; confirm again`
+    : `${what} is not the one the request was accepted for (${describeBound(confirmed)} at the request, `
+      + `${describeBound(now)} now) — nothing was done; send the change again`
 }
 
 /**
  * A destructive job found a different object under the confirmed name. The
  * job queue reports it with {@link IDENTITY_MISMATCH} as the error code
  * (`jobErrorCode`), so the failure reads like the 409 a resend would get.
+ * `confirmedDoor` rides to {@link identityMismatchMessage}: the guard's job
+ * door passes whether the operator confirmed this bound.
  */
 export class IdentityMismatchError extends Error {
   readonly jobErrorCode = IDENTITY_MISMATCH
-  constructor(readonly what: string, readonly confirmed: BoundId, readonly now: BoundId | null) {
-    super(identityMismatchMessage(what, confirmed, now))
+  constructor(readonly what: string, readonly confirmed: BoundId, readonly now: BoundId | null, readonly confirmedDoor = true) {
+    super(identityMismatchMessage(what, confirmed, now, confirmedDoor))
     this.name = 'IdentityMismatchError'
   }
 }

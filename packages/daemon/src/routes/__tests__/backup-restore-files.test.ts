@@ -1327,7 +1327,7 @@ describe('POST /v1/backup/restore — kind: files (story backup2.6)', () => {
       const job = await waitForJob(server, id)
       assert.equal(job.status, 'failed')
       assert.equal(job.error?.code, 'STATE_CHANGED')
-      assert.match(job.error!.message, /Restore destination '\/gtbackup\/elsewhere' changed since you confirmed — nothing was done/)
+      assert.match(job.error!.message, /Restore destination '\/gtbackup\/elsewhere' changed since the request was accepted — nothing was done/)
       assert.equal(restoreRan(), false, 'no restore argv')
     })
 

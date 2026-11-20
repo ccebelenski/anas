@@ -409,6 +409,10 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
       operation: 'ahr.expand',
       params: { pool: pool.name, addDisks: body.addDisks ?? [], replace: replace ?? null },
       replace,
+      // The job door rebuilds its own bound (expansionGuard); the fact the
+      // operator confirmed rides across so its sentences keep "confirm
+      // again" (ruling 2026-11-20).
+      confirmed: bound.pre.bound.confirmed === true,
     })
     reply.code(202)
     return { job }
@@ -478,6 +482,7 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
       diskCache: diskIdentityCache,
       intentDir,
       identity,
+      confirmed: bound.pre.bound.confirmed === true,
     })
     if (!result.ok) {
       // A planner refusal (incl. the §2.5 size pre-check) is a 400; a missing
@@ -649,6 +654,7 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
       operation: 'ahr.replace',
       params: { pool: pool.name, oldDiskId: replace.oldDiskId, newDiskId: replace.newDiskId },
       replace,
+      confirmed: bound.pre.bound.confirmed === true,
     })
     reply.code(202)
     return { job }

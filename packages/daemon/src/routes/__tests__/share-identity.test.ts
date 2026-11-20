@@ -1664,7 +1664,7 @@ describe('share-identity routes', () => {
       const job = await waitForQueueJob((res.json() as JobAccepted).job.id)
       assert.equal(job.status, 'failed')
       assert.equal(job.error?.code, 'IDENTITY_MISMATCH')
-      assert.match(job.error?.message ?? '', /User 'shareuser' is not the one that was confirmed \(uid 1001 at the confirmation, uid 999 now\)/)
+      assert.match(job.error?.message ?? '', /User 'shareuser' is not the one the request was accepted for \(uid 1001 at the request, uid 999 now\)/)
       assert.deepEqual(mutatorCalls(), [])
     })
 

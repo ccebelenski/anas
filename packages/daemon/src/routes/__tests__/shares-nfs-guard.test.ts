@@ -223,7 +223,7 @@ describe('cr.43 — NFS export verbs re-gate in the job (ruling (j))', () => {
     const job = await finished(id)
     assert.equal(job.status, 'failed')
     assert.equal(job.error?.code, 'STATE_CHANGED', JSON.stringify(job.error))
-    assert.equal(job.error?.message, `NFS export ${EXPORT} changed since you confirmed — nothing was done; reload and confirm again`)
+    assert.equal(job.error?.message, `NFS export ${EXPORT} changed since the request was accepted — nothing was done; reload and send the change again`)
     assert.deepEqual(calls.filter(isMutation), [], 'exportfs never ran')
     assert.equal(await readFile(exportsPath, 'utf8'), EXPORTS_HAND_EDITED, 'the operator\'s edit is not overwritten by a merge of the old line')
   })

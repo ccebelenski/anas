@@ -219,7 +219,7 @@ describe('cr.37 — fs.setAccess binds its plan and the ACL revision (ruling (j)
       })
       assert.equal(job.status, 'failed', door.name)
       assert.equal(job.error?.code, 'STATE_CHANGED', door.name)
-      assert.match(job.error!.message, /changed since you confirmed — nothing was done; reload and confirm again$/, door.name)
+      assert.match(job.error!.message, /changed since the request was accepted — nothing was done; reload and send the change again$/, door.name)
       assert.deepEqual(calls.filter(isWrite), [], `${door.name}: nothing written`)
       await server!.close()
       server = undefined

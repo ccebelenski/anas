@@ -284,8 +284,13 @@ function imageRestoreConfirmSpec(what: string): GuardSpec<null> {
   }
 }
 
-/** The pass a confirm-only spec signs with: no id, revision or scope — the signed request fields carry the binding. */
-const CONFIRM_ONLY_PASS: GuardPass<null> = { object: null, bound: { id: {} }, advisories: [], locks: [] }
+/**
+ * The pass a confirm-only spec signs with: no id, revision or scope — the signed request fields carry the binding.
+ * A fresh object per request: `guardConfirm` marks the bound it verified.
+ */
+function confirmOnlyPass(): GuardPass<null> {
+  return { object: null, bound: { id: {} }, advisories: [], locks: [] }
+}
 
 /** cr3 (merge, iSCSI): a target whose initiator sessions could not be read is not a target with none. */
 function sessionsUnknownSentence(iqn: string): string {
@@ -2589,7 +2594,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
     // another namespace, snapshot, archive or repository is 409
     // CONFIRM_SCOPE_CHANGED naming the field, while another LUN (target or
     // serial — the address) is a fresh challenge, as before.
-    if (!guardConfirm(confirmStore, request, reply, imageRestoreConfirmSpec(`LUN ${lun.index} of ${target.iqn}`), CONFIRM_ONLY_PASS, {
+    if (!guardConfirm(confirmStore, request, reply, imageRestoreConfirmSpec(`LUN ${lun.index} of ${target.iqn}`), confirmOnlyPass(), {
       // `rate` is written to pbc (the restore's bandwidth cap) and is signed
       // like its new-LUN twin's — a replay that changes it re-challenges
       // (parity table 2026-10-17, §2 Safety altitudes: every written field by name).
@@ -2621,6 +2626,10 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
     })) {
       return reply
     }
+    // The code was verified on the confirm-only pass; the job runs on `pre`.
+    // The operator confirmed THIS request, so the job's bound says so and its
+    // sentences keep "confirm again" (ruling 2026-11-20).
+    pre.bound.confirmed = true
 
     // Disk space is NOT a consideration here, for either backing kind: the
     // image is streamed in place over an object that is already exactly its
