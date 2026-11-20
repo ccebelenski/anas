@@ -12,26 +12,11 @@ import { ahrArrayLinePool } from './ahr-mdadm-conf.js'
 
 /**
  * The ONE owner of the md read (ahr.r1): the `/proc/mdstat` read, the
- * `mdadm --detail --export` enumeration over every array it lists, and the
- * pure rule that decides which pool an UNREAD array could belong to.
- *
- * Before this module the enumeration existed twice — `readAhrPools`
- * (ahr-topology.ts) and `readNamedMdArrays` (ahr-identity.ts) repeated the
- * mdstat ENOENT rule and the detail loop line for line, each with its own
- * copy of the regex and the read options — and two more mdstat reads carried
- * the ENOENT rule elsewhere. A second derivation is a defect even while it
- * agrees, so every door now composes THIS read. The md UUID, pin and PV-name
- * facts the rule reads live here too, so this module imports neither
- * ahr-identity nor ahr-topology: the ahr-identity ⇄ ahr-topology runtime
- * import cycle is gone, not moved.
- *
- * The fail-closed rule (D12, cr.63/L15, cr.33e): a read that could not SEE
- * never answers "no arrays" — only an ABSENT `/proc/mdstat` (coreutils cat's
- * ENOENT line) is honestly "no md stack". Whether a failed `--detail` makes
- * the WHOLE read unreadable or just that ONE array unread is the caller's
- * choice of query function — `readMdArrays` reports both lists, the strict
- * doors throw on the first unread entry and the per-pool door attributes.
- * There is no mode flag anywhere.
+ * `--detail --export` enumeration, and the rule that decides which pool an
+ * UNREAD array could belong to. Fail closed: a read that could not SEE never
+ * answers "no arrays" — only an ABSENT `/proc/mdstat` is honestly "no md
+ * stack". A failed `--detail` is per-array: `readMdArrays` reports both lists
+ * and each caller picks its query function, never a mode flag.
  */
 
 const CAT = '/usr/bin/cat'
@@ -39,36 +24,18 @@ const MDADM = '/usr/sbin/mdadm'
 
 /** coreutils `cat`'s stderr line for an ABSENT file — the md-stack-less /proc/mdstat shape (F1). */
 const CAT_MISSING_RE = /No such file or directory/
-/**
- * The mdstat read runs in the C locale (cr3.followup): {@link CAT_MISSING_RE}
- * reads `cat`'s English strerror text, and a daemon started under a localized
- * LANG (systemd hands the unit the system locale) would otherwise turn "no md
- * stack" into an unreadable topology on every node without md.
- */
+/** The C locale: {@link CAT_MISSING_RE} reads `cat`'s English strerror text. */
 const MDSTAT_READ_OPTS = { env: { LC_ALL: 'C' } }
 
-/**
- * The first line of a failed read's stderr, or the `no stderr` placeholder
- * when it carries none. The ONE owner: the base error's message and the
- * per-pool refusal sentence (ahr-topology.ts) both quote stderr this way,
- * and one operator must never see two different quotings of the same line.
- */
+/** The first line of a failed read's stderr (or `no stderr`) — the ONE quoting. */
 export function firstStderrLine(stderr: string): string {
   return stderr.trim().split('\n')[0] || 'no stderr'
 }
 
 /**
- * The AHR topology read FAILED: `cat /proc/mdstat` or one `mdadm --detail
- * --export` answered with a non-zero exit, so the node's md arrays could not
- * be enumerated and "there are no ANAS pools" cannot be asserted (D12). This
- * is the shape the throw already had for a spawn failure (mode B) — a failed
- * READ (mode A) is the same fact and now rides the same typed error, so every
- * existing fail-open caller keeps working and the readers answer a sentence.
- * It is deliberately NOT thrown for a topology that IS readable but names no
- * AHR array (a foreign md): that is honestly "no pools", an empty list. An
- * ABSENT `/proc/mdstat` (coreutils cat's ENOENT line, exit 1) is also NOT this
- * error — no md stack is honestly "no arrays"; only a read that could not SEE
- * throws.
+ * The AHR topology read FAILED — a read that could not SEE cannot assert "no
+ * ANAS pools" (D12). A readable foreign md and an ABSENT `/proc/mdstat` are
+ * honestly "no pools" and never throw this.
  */
 export class AhrTopologyUnreadableError extends Error {
   constructor(
@@ -83,26 +50,15 @@ export class AhrTopologyUnreadableError extends Error {
 }
 
 /**
- * The ONE `/proc/mdstat` read: text when the file read, `null` when the file
- * is ABSENT (coreutils cat's ENOENT line, exit 1 — honestly "no md stack",
- * cr.33e), and {@link AhrTopologyUnreadableError} for EVERY other failed read
- * (Permission denied, an I/O error): a read that could not see cannot assert
- * "no arrays" (D12). The read runs in the C locale
- * ({@link MDSTAT_READ_OPTS}) because the ENOENT test reads cat's English
- * strerror text.
+ * The ONE `/proc/mdstat` read: text, or `null` for an ABSENT file (honestly
+ * "no md stack"). Every other failed read throws — a read that could not see
+ * cannot assert "no arrays" (D12).
  */
 export async function readMdstat(executor: CommandExecutor): Promise<string | null> {
   const res = await executor.exec(CAT, MDSTAT_CAT_ARGS, MDSTAT_READ_OPTS)
   if (res.exitCode !== 0) {
-    // An ABSENT /proc/mdstat — coreutils cat exits 1 printing
-    // `cat: /proc/mdstat: No such file or directory`, nothing else — is
-    // honestly "no md arrays": the node has no md stack, and a guest with no
-    // arrays reports none. PVE kernels build md IN, so on a real node the file
-    // exists and reads exit 0 with "unused devices: <none>" when there are no
-    // arrays (coordinator-proven on the stunt node and the dev box); this
-    // branch is belt-and-braces. EVERY other failed read — Permission denied,
-    // an I/O error — is a topology that could not be seen: it must not read
-    // as "no pools" either (D12).
+    // An ABSENT /proc/mdstat (cat's ENOENT line) is honestly "no arrays";
+    // every other failed read is a topology that could not be seen (D12).
     if (CAT_MISSING_RE.test(res.stderr))
       return null
     throw new AhrTopologyUnreadableError('cat /proc/mdstat', res.exitCode, res.stderr)
@@ -124,21 +80,10 @@ export interface UnreadMdArray {
 }
 
 /**
- * Enumerate every live md array: mdstat discovers, `--detail --export`
- * identifies (GT-2/GT-3). Arrays whose detail READ land in `read`; arrays
- * whose detail exited non-zero land in `unread`, each carrying the
- * {@link AhrTopologyUnreadableError} a strict door throws — the strict doors
- * (`readAhrPools`, `readNamedMdArrays`) throw `unread[0].error`, first in
- * mdstat order, exactly as their inline loops did before this function
- * existed; the per-pool door attributes instead. Both lists keep mdstat
- * order.
- *
- * This function itself throws only for the mdstat read itself
- * ({@link readMdstat} — rule 1 of the ahr.r1 table): a failed detail is a
- * per-array fact, not a topology-wide one. An ABSENT `/proc/mdstat` reads as
- * two empty lists — no md stack, no arrays (cr.33e). Pass `mdstatText` to
- * enumerate over an mdstat already read (ahr-identity's name check reads it
- * once and hands the text down).
+ * Enumerate every live md array, both lists in mdstat order: the details that
+ * read, and those that exited non-zero, each with the error a strict door
+ * throws. Throws only for the mdstat read itself; a failed detail is a
+ * per-array fact. `mdstatText` re-enumerates an mdstat already read.
  */
 export async function readMdArrays(
   executor: CommandExecutor,
@@ -210,61 +155,32 @@ export function poolPvNames(pvs: LvmPv[], pool: string): Set<string> {
 
 /**
  * Why one pool cannot rule the unread arrays out of itself — rows 6-9 of the
- * ahr.r1 attribution table, in priority order (a name meeting several holds
- * reports the earliest):
- *
- *  - `pv`: the pool's volume group lists an unread array as one of its PVs
- *    (LVM canonicalizes an md PV to the kernel name, GT-1 — `/dev/md127`);
- *  - `unknown-pv`: the pool's VG carries a PV no readable array accounts
- *    for — an `[unknown]` name (a dead cache slice reads that way,
- *    pvs-uuid-missing-pv-row.json) or an md-shaped PV outside the readable
- *    set. Over-attribution accepted: fail-closed says the pool may be the
- *    one missing an array, and only the pool's own door can show it;
- *  - `no-pv`: the pool has a VG and `pvs` lists no PV at all for it (the
- *    adoption fallback shape: a VG whose PV rows this read could not see);
- *  - `pin`: the pool has an mdadm.conf ARRAY pin whose UUID no readable
- *    array reports — ANAS's own record says it has bands the read could not
- *    see (a one-band pool's array LVM cannot open leaves NO VG at all:
- *    only the pin holds it).
+ * ahr.r1 table, in priority order: `pv` (its VG lists an unread array as a
+ * PV), `unknown-pv` (a PV no readable array accounts for), `no-pv` (a VG with
+ * no PV rows), `pin` (a conf pin whose UUID no readable array reports). Each
+ * is a suspicion the pool's own door settles; over-attribution is the safe
+ * side.
  */
 export type UnreadHoldCause = 'pv' | 'unknown-pv' | 'no-pv' | 'pin'
 
 /** One pool that holds the unread arrays — see {@link unreadArrayHolders}. */
 export interface UnreadHolder {
   cause: UnreadHoldCause
-  /**
-   * Whether AHR evidence names this pool at all: a readable `<pool>-r<N>`
-   * array or a pin for it. A VG with no AHR evidence (root-on-md `pve`)
-   * still holds (D12 says "could not rule it out" is not "not ours"), but
-   * the door must not call it an ANAS pool either — row 11.
-   */
+  /** Whether AHR evidence (a readable array name or a pin) names this pool; `false` is a VG the door may not call an ANAS pool (row 11). */
   known: boolean
-  /** For cause `pv`: the kernel name of the array the VG names as a PV — the one the refusal sentence names. Null for the other causes. */
+  /** For cause `pv`: the kernel name of the array the VG names as a PV — the one the sentence names. */
   pvKernelName: string | null
-  /**
-   * EVERY unread array, mdstat order — never just the ones matching this
-   * pool (row 13: a pool cannot rule out an array it could not read, and
-   * the strict doors read `unread[0].error` as their first-failure error,
-   * so the held records must agree with what the strict read threw).
-   */
+  /** EVERY unread array, mdstat order (row 13) — a pool cannot rule out what the read could not see. */
   unread: UnreadMdArray[]
 }
 
 /**
  * The pure per-pool rule (ahr.r1 rows 6-13): given one md read, the parsed
- * mdadm.conf and the LVM batch, decide which pool NAMES hold the unread
- * arrays and why. No executor, no reads — every caller (the per-pool door,
- * its tests, the r1 review) judges the same function.
- *
- * Candidate names are the AHR evidence (pools a readable array or a pin
- * names) plus every VG name that is a well-formed {@link PoolName} — a VG
- * named outside the pool grammar is not a pool and cannot hold; its unread
- * array then falls to the strays. Empty map when NOTHING is unread (row 10)
- * or when no candidate meets rows 6-9 (row 12: every unread array is then a
- * STRAY — no pool name explains it; the door reports strays as unattributed
- * until a later story attributes them). Each candidate is judged against
- * ALL unread arrays (row 13), and the empty-vs-held decision for one pool
- * never consults another pool.
+ * conf and the LVM batch, which pool NAMES hold the unread arrays and why.
+ * No executor, no reads. Candidates are the AHR evidence plus every VG that
+ * is a well-formed {@link PoolName}; an empty map means nothing is unread or
+ * no name explains an array (a stray). Each candidate is judged against ALL
+ * unread arrays.
  */
 export function unreadArrayHolders(
   md: { read: ReadMdArray[], unread: UnreadMdArray[] },

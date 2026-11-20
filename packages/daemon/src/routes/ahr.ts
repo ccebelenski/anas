@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyReply } from 'fastify'
 import type { CommandExecutor } from '../executor/types.js'
 import type { JobQueue } from '../jobs/queue.js'
 import type { AhrLayoutDisk } from '../services/ahr-layout.js'
+import type { AhrTopology } from '../services/ahr-topology.js'
 import type { DiskIdentityCache } from '../services/disk-identity-cache.js'
 import type { IscsiPaths } from '../services/iscsi.js'
 import { AhrLayoutPreviewRequest, isComposableDisk, PoolName } from '@anas/shared'
@@ -11,7 +12,7 @@ import { withAhrCreateStatus } from '../services/ahr-create-status.js'
 import { inventoryUnreadableRefusal, isDiskStatusUnknown } from '../services/ahr-disk-recheck.js'
 import { readPoolIntent } from '../services/ahr-intent.js'
 import { AhrPlanError, planFreshLayout } from '../services/ahr-layout.js'
-import { AhrTopologyUnreadableError, readAhrPools, withExpansionIntent } from '../services/ahr-topology.js'
+import { ahrPoolNamed, AhrTopologyUnreadableError, ahrUnreadableEntries, readAhrTopology, withExpansionIntent } from '../services/ahr-topology.js'
 import { createIscsiClaimCache, heldByLun } from '../services/iscsi-held.js'
 import { kernelInfo } from '../services/kernel-version.js'
 import { collectDisks } from './disks.js'
@@ -98,17 +99,22 @@ export async function ahrRoutes(
   }
 
   // --- GET /ahr — list pools ----------------------------------------------
+  // Fail closed per pool (ahr.r1): the pools the read could clear are listed,
+  // and every pool (or array) it could not is NAMED beside them — never a
+  // 404, never silently missing. Only a topology-wide throw is the 503.
   server.get('/ahr', async (_request, reply) => {
-    let pools: AhrPool[]
+    let topology: AhrTopology
     try {
-      pools = await readAhrPools(executor)
+      topology = await readAhrTopology(executor)
     }
     catch (err) {
       if (err instanceof AhrTopologyUnreadableError)
         return ahrUnreadable(reply, err)
       throw err
     }
-    return { data: await annotateHeldByLun(await Promise.all(pools.map(withIntent))) }
+    const unreadable = ahrUnreadableEntries(topology)
+    const data = await annotateHeldByLun(await Promise.all(topology.pools.map(withIntent)))
+    return unreadable.length > 0 ? { data, unreadable } : { data }
   })
 
   // --- GET /ahr/:name — full pool detail ----------------------------------
@@ -118,17 +124,18 @@ export async function ahrRoutes(
       reply.code(400)
       return { error: { code: 'VALIDATION_ERROR', message: `Invalid pool name: ${nameParsed.error.issues[0]?.message}` } }
     }
-    let pools: AhrPool[]
+    let pool: AhrPool | null
     try {
-      pools = await readAhrPools(executor)
+      // One door, asked by name (ahr.r1): a pool holding an unread array — or
+      // a stray that could be this one — throws its own 503, never a 404.
+      pool = ahrPoolNamed(await readAhrTopology(executor), nameParsed.data)
     }
     catch (err) {
       if (err instanceof AhrTopologyUnreadableError)
         return ahrUnreadable(reply, err)
       throw err
     }
-    const pool = pools.find(p => p.name === nameParsed.data)
-    if (!pool) {
+    if (pool === null) {
       reply.code(404)
       return { error: { code: 'NOT_FOUND', message: `AHR pool '${nameParsed.data}' not found` } }
     }

@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { afterEach, describe, it } from 'node:test'
+import { afterEach, beforeEach, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { MockExecutor } from '../../executor/mock.js'
 import { btrfsUsageArgs } from '../../parsers/btrfs-usage.js'
@@ -15,6 +15,7 @@ import { mdadmDetailExportArgs } from '../../parsers/mdadm-detail.js'
 import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
 import { writeIntent } from '../ahr-intent.js'
 import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS, AhrTopologyUnreadableError, buildAhrCapacityWarnings, buildAhrPoolBriefs, buildAhrWarnings, collectAhrPoolBriefs, collectAhrWarnings, readAhrPools } from '../ahr-topology.js'
+import { TWO_POOL_CONF, twoPoolExecutor } from './ahr-test-support.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const fixturesDir = join(__dirname, '../../fixtures/ahr')
@@ -549,5 +550,62 @@ describe('collectAhrPoolBriefs (fail-open source for GET /v1/status)', () => {
     assert.equal(briefs[0].name, 'ahr0')
     assert.equal(briefs[0].state, 'healthy')
     assert.equal(briefs[0].bands.length, 2)
+  })
+})
+
+// ---- ahr.r1 — one unreadable pool does not take the section down -----------
+// `bulk`'s band md125 exits 1 in the shared two-pool world: the readable ahr0
+// still renders, and the section is told (once per unread record) what it
+// could not read. The sentence is the topology's own, verbatim.
+describe('ahr.r1 — one unreadable pool beside a readable one', () => {
+  const BULK_SENTENCE = 'AHR pool \'bulk\' could not be read: mdadm --detail --export /dev/md125 exited 1 (mdadm: cannot open /dev/md125: injected by the w2b node pass), and /dev/md125 is in its volume group. Every AHR pool that is listed was read in full. Run mdadm --detail /dev/md125 on the node to see the array, then refresh.'
+  const STRAY_SENTENCE = 'The md array /dev/md40 could not be read: mdadm --detail --export /dev/md40 exited 1 (mdadm: cannot open /dev/md40: injected by the w2b node pass). No AHR pool\'s volume group or mdadm.conf pin points at it, so every AHR pool that is listed was read in full; if a pool is missing from the list, this array may belong to it. Run mdadm --detail /dev/md40 on the node to see the array, then refresh.'
+  let confDir: string
+  let confPath: string
+  beforeEach(() => {
+    confDir = mkdtempSync(join(tmpdir(), 'anas-ahrr1-dash-'))
+    confPath = join(confDir, 'mdadm.conf')
+    writeFileSync(confPath, TWO_POOL_CONF, 'utf-8')
+  })
+  afterEach(() => {
+    rmSync(confDir, { recursive: true, force: true })
+  })
+
+  it('collectAhrPoolBriefs: briefs for the readable pool, the unread one reported incomplete', async () => {
+    const reasons: string[] = []
+    const briefs = await collectAhrPoolBriefs(twoPoolExecutor('md125'), confPath, p => p, reason => reasons.push(reason))
+    assert.deepEqual(briefs.map(b => b.name), ['ahr0'])
+    assert.deepEqual(reasons, [BULK_SENTENCE])
+  })
+
+  it('collectAhrPoolBriefs: a stray is reported too, and every readable pool still briefs', async () => {
+    const reasons: string[] = []
+    const briefs = await collectAhrPoolBriefs(twoPoolExecutor('md40'), confPath, p => p, reason => reasons.push(reason))
+    assert.deepEqual(briefs.map(b => b.name), ['ahr0', 'bulk'])
+    assert.deepEqual(reasons, [STRAY_SENTENCE])
+  })
+
+  it('collectAhrPoolBriefs: nothing unread reports nothing', async () => {
+    const reasons: string[] = []
+    await collectAhrPoolBriefs(twoPoolExecutor(''), confPath, p => p, reason => reasons.push(reason))
+    assert.deepEqual(reasons, [])
+  })
+
+  it('collectAhrWarnings: cards come from the readable pools only — bulk unread is not a throw', async () => {
+    assert.deepEqual(await collectAhrWarnings(twoPoolExecutor('md125')), [])
+    assert.deepEqual(await collectAhrWarnings(twoPoolExecutor('md40')), [])
+  })
+
+  it('collectAhrWarnings: a readable pool\'s own card still builds beside an unread pool', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'anas-ahrr1-intent-'))
+    try {
+      await writeIntent('ahr0', intent('halted'), { dir })
+      const warnings = await collectAhrWarnings(twoPoolExecutor('md125'), dir)
+      assert.deepEqual(warnings.map(w => w.ref), ['ahr0'])
+      assert.ok(warnings[0].message.includes('Resume'))
+    }
+    finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

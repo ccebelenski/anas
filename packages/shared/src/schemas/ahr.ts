@@ -513,6 +513,19 @@ export const AhrCacheEventRequest = z.object({
 })
 export type AhrCacheEventRequest = z.infer<typeof AhrCacheEventRequest>
 
+/**
+ * One pool — or one md array no pool's volume group explains — the AHR read
+ * could not clear of an unread array (ahr.r1). `message` is the operator
+ * sentence, printed verbatim by every door and the panel.
+ */
+export const AhrUnreadable = z.object({
+  /** The pool (or volume group) name; null for an unread array that is no pool's. */
+  pool: z.string().nullable(),
+  /** What could not be read, and what to do about it. */
+  message: z.string(),
+})
+export type AhrUnreadable = z.infer<typeof AhrUnreadable>
+
 /** An AHR pool (GET /v1/ahr/:name — the full §3 structure). */
 export const AhrPool = z.object({
   /** Pool name — also the VG name and the md-name prefix. */

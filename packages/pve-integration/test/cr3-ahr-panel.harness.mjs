@@ -191,7 +191,7 @@ const Ext = {
 const sandbox = { window: { ANAS, document }, document, Ext, console, Promise, Date, setTimeout: (fn) => { fn(); return 1 }, clearTimeout() {} }
 vm.createContext(sandbox)
 vm.runInContext(splice('39-ahr-composer.js', '{ makeState: makeState, loadDisks: loadDisks, wireStatic: wireStatic, commit: commit, nameValid: nameValid, syncCreateButton: syncCreateButton }'), sandbox, { filename: '39-ahr-composer.js' })
-vm.runInContext(splice('39-ahr.js', '{ detailHtml: detailHtml, poolBands: poolBands, renderUsed: renderUsed, renderFree: renderFree, renderCapacityPct: renderCapacityPct, renderUsable: renderUsable, renderActivity: renderActivity, renderGridState: renderGridState, renderMount: renderMount, updateButtons: updateButtons, changeMountpoint: changeMountpoint, openExpand: openExpand, openReplace: openReplace, openAddSpare: openAddSpare, openAttachCache: openAttachCache, expandConfirmIntro: expandConfirmIntro, fmtSnapCreated: fmtSnapCreated, renderPoolState: renderPoolState, planLiveHtml: planLiveHtml }'), sandbox, { filename: '39-ahr.js' })
+vm.runInContext(splice('39-ahr.js', '{ detailHtml: detailHtml, poolBands: poolBands, renderUsed: renderUsed, renderFree: renderFree, renderCapacityPct: renderCapacityPct, renderUsable: renderUsable, renderActivity: renderActivity, renderGridState: renderGridState, renderMount: renderMount, updateButtons: updateButtons, changeMountpoint: changeMountpoint, openExpand: openExpand, openReplace: openReplace, openAddSpare: openAddSpare, openAttachCache: openAttachCache, expandConfirmIntro: expandConfirmIntro, fmtSnapCreated: fmtSnapCreated, renderPoolState: renderPoolState, planLiveHtml: planLiveHtml, loadPools: loadPools }'), sandbox, { filename: '39-ahr.js' })
 const C = ANAS['__harness_39-ahr-composer.js']
 const A = ANAS['__harness_39-ahr.js']
 
@@ -876,6 +876,64 @@ const OFFERABLE = ['ata-BLANK']
     const title = calls.windows[0] && calls.windows[0].cfg.title
     ok(`titles: the ${label} window title encodes the pool name`, /a&lt;b/.test(title || '') && !/a<b/.test(title || ''), title)
   }
+}
+
+// ---- ahr.r1 — the unreadable-pool notice above the grid ---------------------
+// One pool's band failed its read: the daemon lists the pool it could clear
+// and names the one it could not. The panel says so above the grid, verbatim,
+// and clears the note on the next successful load — the rows keep rendering.
+
+{
+  const notice = { hidden: true, html: '', update(h) { this.html = h }, setHidden(b) { this.hidden = b } }
+  const store = { rows: [], loadData(r) { this.rows = r }, findRecord() { return null } }
+  function noticeGrid() {
+    const btns = {}
+    const make = id => ({
+      id,
+      setDisabled(d) { this.disabled = d },
+      setHidden(h) { this.hidden = h },
+      setTooltip(t) { this.tip = t },
+    })
+    return {
+      notice,
+      store,
+      destroyed: false,
+      destroying: false,
+      setLoading() {},
+      getStore() { return store },
+      getSelection() { return [] },
+      getSelectionModel() { return { select() {} } },
+      down(sel) {
+        const id = sel.replace(/^#/, '')
+        if (id === 'ahrUnreadableNotice') { return notice }
+        if (!btns[id]) { btns[id] = make(id) }
+        return btns[id]
+      },
+    }
+  }
+  const BULK = 'AHR pool \'bulk\' could not be read: mdadm --detail --export /dev/md125 exited 1 (mdadm: cannot open /dev/md125: hush); run <b>mdadm --detail /dev/md125</b> on the node.'
+  const STRAY = 'the AHR topology could not be read (mdadm --detail --export /dev/md40 exited 1: hush)'
+
+  const g = noticeGrid()
+  routes = { 'GET /ahr': { data: [pool()], unreadable: [{ pool: 'bulk', message: BULK }, { pool: null, message: STRAY }] } }
+  A.loadPools(g, 'n1')
+  await settle()
+  ok('ahr.r1: the readable pool still loads into the grid', g.store.rows.length === 1 && g.store.rows[0].name === 'tank', JSON.stringify(g.store.rows.map(r => r.name)))
+  ok('ahr.r1: the notice is shown', g.notice.hidden === false)
+  ok('ahr.r1: it carries the heading', /Not every Hybrid RAID pool could be read:/.test(g.notice.html), g.notice.html)
+  ok('ahr.r1: one line per entry, the message verbatim', text(g.notice.html).includes(BULK) && text(g.notice.html).includes(STRAY), text(g.notice.html))
+  ok('ahr.r1: the sentences are encoded — no raw markup', !/<b>/.test(g.notice.html) && /&lt;b&gt;/.test(g.notice.html), g.notice.html)
+
+  routes = { 'GET /ahr': { data: [pool()] } }
+  A.loadPools(g, 'n1')
+  await settle()
+  ok('ahr.r1: a load with nothing unreadable hides the notice again', g.notice.hidden === true)
+  ok('ahr.r1: and clears its html', g.notice.html === '', g.notice.html)
+
+  routes = { 'GET /ahr': { data: [], unreadable: [{ pool: null, message: STRAY }] } }
+  A.loadPools(g, 'n1')
+  await settle()
+  ok('ahr.r1: a reply with no readable pools still shows the note', g.notice.hidden === false && g.store.rows.length === 0)
 }
 
 console.log(`cr3-ahr-panel: ${passed} passed, ${failed} failed`)

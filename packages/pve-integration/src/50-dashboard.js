@@ -1902,7 +1902,7 @@
                 ? t('Pool status is unavailable: a read did not answer in time. See the warning above.')
                 : zfsUnavailable
                     ? t('ZFS pool status is unavailable: a read did not answer in time. See the warning above.')
-                    : t('AHR pool status is unavailable: a read did not answer in time. See the warning above.'));
+                    : t('AHR pool status is incomplete. See the warning above.'));
         }
         // cr3 (POOLS-PANEL-L9): the last /v1/status failed. What renders below
         // is the last good read (or telemetry alone): say so, with its age.

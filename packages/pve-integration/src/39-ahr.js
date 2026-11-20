@@ -1944,6 +1944,32 @@
         }
     }
 
+    // ahr.r1: the pools the read could not clear, named above the grid — the
+    // daemon's sentence verbatim, one line each, so a pool that is missing from
+    // the grid is never silently missing. Hidden when there is nothing to say.
+    function showUnreadable(grid, unreadable) {
+        try {
+            var notice = grid.down('#ahrUnreadableNotice');
+            if (!notice) {
+                return;
+            }
+            var list = unreadable || [];
+            if (!list.length) {
+                notice.update('');
+                notice.setHidden(true);
+                return;
+            }
+            var html = '<div><strong>' + enc(t('Not every Hybrid RAID pool could be read:')) + '</strong></div>';
+            for (var i = 0; i < list.length; i++) {
+                html += '<div>' + enc('' + ((list[i] && list[i].message) || '')) + '</div>';
+            }
+            notice.update(html);
+            notice.setHidden(false);
+        } catch (e) {
+            // non-fatal — a notice must never break the list
+        }
+    }
+
     function loadPools(grid, node) {
         if (!grid || grid.destroyed || grid.destroying) {
             return;
@@ -1961,6 +1987,7 @@
             grid.setLoading(false);
             var rows = (res && res.data) || [];
             grid.getStore().loadData(rows);
+            showUnreadable(grid, res && res.unreadable);
             // Restore the previous selection so the detail panel survives reloads.
             if (keep) {
                 var rec = grid.getStore().findRecord('name', keep, 0, false, true, true);
@@ -3758,6 +3785,17 @@
                     store: store,
                     selModel: { mode: 'SINGLE' },
                     emptyText: t('No Hybrid RAID pools — Create composes one from mixed-size disks.'),
+                    // ahr.r1: filled by loadPools with the pools the read could
+                    // not clear (the daemon's sentences, verbatim).
+                    dockedItems: [{
+                        xtype: 'component',
+                        dock: 'top',
+                        itemId: 'ahrUnreadableNotice',
+                        cls: 'anas-ahr-unreadable-notice',
+                        hidden: true,
+                        padding: '6 10',
+                        style: 'color:var(--anas-warn,#b06a12);',
+                    }],
                     columns: [
                         {
                             text: t('Name'),

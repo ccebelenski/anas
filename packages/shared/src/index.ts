@@ -159,6 +159,7 @@ export {
   AhrStepStatus,
   AhrSyncAction,
   AhrType,
+  AhrUnreadable,
   ArrayLevel,
   ArrayState,
   AttachAhrCacheRequest,

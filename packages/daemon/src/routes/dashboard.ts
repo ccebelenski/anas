@@ -186,7 +186,7 @@ export async function dashboardRoutes(
       readSection('ahr', [] as DashboardWarning[], exec => collectAhrWarnings(exec, ahrIntentDir, ahrCreateStatus)),
       // AHR (11.13, §10 revision): per-pool briefs for the headline Pools
       // section — healthy pools render alongside ZFS pools.
-      readSection('ahrPools', [] as AhrPoolBrief[], exec => collectAhrPoolBriefs(exec, mdadmConfPath, ahrCreateStatus)),
+      readSection('ahrPools', [] as AhrPoolBrief[], (exec, incomplete) => collectAhrPoolBriefs(exec, mdadmConfPath, ahrCreateStatus, incomplete)),
       // Snapshot schedules (17.7): failed/overdue enabled schedules → 'schedule'
       // warnings; healthy/idle and disabled contribute nothing.
       readSection('schedules', [] as DashboardWarning[], (exec, incomplete) => collectScheduleWarnings(exec, systemdDir, incomplete)),
@@ -756,6 +756,9 @@ export interface UnavailableSection {
   reason: string
 }
 
+/** A reason that is a whole sentence joins the next one without its own full stop. */
+const TRAILING_PERIOD_RE = /\.$/
+
 /**
  * Read one /v1/status section (cr.35). `read` gets a {@link WatchedExecutor}
  * over `executor` and `budgetMs` of wall time; the section is UNAVAILABLE —
@@ -805,7 +808,7 @@ export async function readDashboardSection<T>(
   if (watch.timeouts.length > 0)
     return { value: outcome.value, unavailable: { section, reason: watch.timeouts[0].message } }
   if (reported.length > 0)
-    return { value: outcome.value, unavailable: { section, reason: reported.join('; ') } }
+    return { value: outcome.value, unavailable: { section, reason: reported.map(r => r.replace(TRAILING_PERIOD_RE, '')).join('; ') } }
   return { value: outcome.value }
 }
 
@@ -824,8 +827,6 @@ const SECTION_TITLE: Readonly<Record<DashboardSection, string>> = {
   schedules: 'Snapshot schedule status',
   iscsi: 'iSCSI status',
 }
-
-const TRAILING_PERIOD_RE = /\.$/
 
 /**
  * cr.35: one `unavailable` card per section that could not be read — what is

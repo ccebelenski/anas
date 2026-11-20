@@ -1,10 +1,8 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
-import { fileURLToPath } from 'node:url'
 import { MockExecutor } from '../../executor/mock.js'
 import { btrfsUsageArgs } from '../../parsers/btrfs-usage.js'
 import { LVS_ARGS, PVS_ARGS, VGS_ARGS } from '../../parsers/lvm-report.js'
@@ -12,36 +10,11 @@ import { mdadmDetailExportArgs } from '../../parsers/mdadm-detail.js'
 import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
 import { isPvUnderSized, PV_UNDERSIZE_MARGIN_BYTES } from '../ahr-layout.js'
 import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS, ahrPoolHolding, ahrPoolNamed, AhrPoolUnreadableError, ahrTopologyPoolMountedAt, AhrTopologyUnreadableError, allAhrPools, buildAhrPoolBriefs, buildAhrWarnings, readAhrPools, readAhrTopology, withExpansionIntent } from '../ahr-topology.js'
-
-const __dirname = dirname(fileURLToPath(import.meta.url))
-const fixturesDir = join(__dirname, '../../fixtures/ahr')
-function loadFixture(name: string): string {
-  return readFileSync(join(fixturesDir, name), 'utf-8')
-}
-function ok(stdout: string) {
-  return { stdout, stderr: '', exitCode: 0 }
-}
+import { detailFails, healthyExecutor, loadFixture, noAhrArrayExecutor, ok, rawRows, TWO_POOL_CONF, TWO_POOL_INJECTED, twoPoolExecutor } from './ahr-test-support.js'
 
 const HOT1 = 'scsi-0QEMU_QEMU_HARDDISK_ANAS_HOT1'
 const HOT2 = 'scsi-0QEMU_QEMU_HARDDISK_ANAS_HOT2'
 const HOT3 = 'scsi-0QEMU_QEMU_HARDDISK_ANAS_HOT3'
-
-/** The stage-0 phase-A pool `ahr0`, healthy and mounted. */
-function healthyExecutor(overrides?: { mdstat?: string, findmnt?: string, lsblk?: string, byId?: string }): MockExecutor {
-  const mock = new MockExecutor()
-  mock.addFixture({ command: '/usr/bin/cat', args: MDSTAT_CAT_ARGS, result: ok(overrides?.mdstat ?? loadFixture('mdstat-clean.txt')) })
-  mock.addFixture({ command: '/usr/sbin/mdadm', args: mdadmDetailExportArgs('/dev/md127'), result: ok(loadFixture('mdadm-export-r1.txt')) })
-  mock.addFixture({ command: '/usr/sbin/mdadm', args: mdadmDetailExportArgs('/dev/md126'), result: ok(loadFixture('mdadm-export-r2.txt')) })
-  mock.addFixture({ command: '/usr/bin/lsblk', args: AHR_LSBLK_ARGS, result: ok(overrides?.lsblk ?? loadFixture('lsblk-ahr0.json')) })
-  mock.addFixture({ command: '/usr/bin/ls', args: ['-la', '/dev/disk/by-id/'], result: ok(overrides?.byId ?? loadFixture('disk-by-id-ahr.txt')) })
-  mock.addFixture({ command: '/usr/sbin/vgs', args: VGS_ARGS, result: ok(loadFixture('lvm-vgs.json')) })
-  // cr3 AHR-CORE-M5: pvs answers (no rows, what an unanswered pvs used to read as) — an unanswered one now makes the AHR topology unreadable.
-  mock.addFixture({ command: '/usr/sbin/pvs', result: { stdout: JSON.stringify({ report: [{ pv: [] }] }), stderr: '', exitCode: 0 } })
-  mock.addFixture({ command: '/usr/sbin/lvs', args: LVS_ARGS, result: ok(loadFixture('lvm-lvs.json')) })
-  mock.addFixture({ command: '/usr/bin/findmnt', args: AHR_FINDMNT_ARGS, result: ok(overrides?.findmnt ?? loadFixture('findmnt-ahr0.json')) })
-  mock.addFixture({ command: '/usr/bin/btrfs', args: btrfsUsageArgs('/mnt/anas-ahr/ahr0'), result: ok(loadFixture('btrfs-usage.txt')) })
-  return mock
-}
 
 // ---- Hot-spare world (§11): ahr0 + a 2 GiB spare disk sde (HOT4) -----------
 
@@ -1250,108 +1223,6 @@ describe('ahrPoolHolding — the deepest mountpoint holds', () => {
 // adds. A conf pin names `bulk`, so its unread band is a KNOWN pool's.
 
 describe('readAhrTopology — the per-pool door (ahr.r1 step 5)', () => {
-  const BULK_UUID = '11111111:22222222:33333333:44444444'
-  const FOREIGN_UUID = '99999999:88888888:77777777:66666666'
-  const INJECTED = 'injected by the w2b node pass'
-
-  /** mdstat-clean + bulk's band md125 + the foreign md40. */
-  const TWO_POOL_MDSTAT = loadFixture('mdstat-clean.txt').replace('unused devices: <none>', [
-    'md125 : active raid1 sdf1[1] sde1[0]',
-    '      1048576 blocks super 1.2 [2/2] [UU]',
-    '',
-    'md40 : active raid1 sdy1[1] sdx1[0]',
-    '      1048576 blocks super 1.2 [2/2] [UU]',
-    '',
-    'unused devices: <none>',
-  ].join('\n'))
-
-  function exportOf(devName: string, uuid: string): string {
-    return `MD_LEVEL=raid1\nMD_DEVICES=2\nMD_METADATA=1.2\nMD_UUID=${uuid}\nMD_DEVNAME=${devName}\n`
-  }
-  function detailFails(dev: string) {
-    return { stdout: '', stderr: `mdadm: cannot open /dev/${dev}: ${INJECTED}`, exitCode: 1 }
-  }
-
-  /** One raw row of a captured report, spread into a fixture — never re-typed. */
-  function rawRows(fixture: string, key: 'vg' | 'lv' | 'pv'): Record<string, string>[] {
-    return JSON.parse(loadFixture(fixture)).report[0][key] as Record<string, string>[]
-  }
-  function twoPoolFindmnt(): string {
-    const table = JSON.parse(loadFixture('findmnt-ahr0.json')) as { filesystems: Record<string, string>[] }
-    const poolFs = table.filesystems.find(fs => fs.target.startsWith('/mnt/anas-ahr/'))
-    assert.ok(poolFs)
-    return JSON.stringify({
-      filesystems: [...table.filesystems, { ...poolFs, target: '/mnt/anas-ahr/bulk', source: '/dev/mapper/bulk-bulk--vol' }],
-    })
-  }
-
-  /** The two-pool world with `broken` (or neither) failing its --detail. */
-  function twoPoolExecutor(broken: 'md125' | 'md40' | ''): MockExecutor {
-    const mock = healthyExecutor({ mdstat: TWO_POOL_MDSTAT, findmnt: twoPoolFindmnt() })
-    mock.addFixture({
-      command: '/usr/sbin/mdadm',
-      args: mdadmDetailExportArgs('/dev/md125'),
-      result: broken === 'md125' ? detailFails('md125') : ok(exportOf('bulk-r1', BULK_UUID)),
-    })
-    mock.addFixture({
-      command: '/usr/sbin/mdadm',
-      args: mdadmDetailExportArgs('/dev/md40'),
-      result: broken === 'md40' ? detailFails('md40') : ok(exportOf('backup40', FOREIGN_UUID)),
-    })
-    mock.prependFixture({
-      command: '/usr/sbin/vgs',
-      args: VGS_ARGS,
-      result: ok(JSON.stringify({ report: [{ vg: [...rawRows('lvm-vgs.json', 'vg'), { ...rawRows('lvm-vgs.json', 'vg')[0], vg_name: 'bulk', pv_count: '1' }] }], log: [] })),
-    })
-    mock.prependFixture({
-      command: '/usr/sbin/lvs',
-      args: LVS_ARGS,
-      result: ok(JSON.stringify({ report: [{ lv: [...rawRows('lvm-lvs.json', 'lv'), { ...rawRows('lvm-lvs.json', 'lv')[0], lv_name: 'bulk-vol', vg_name: 'bulk' }] }], log: [] })),
-    })
-    // The parent answers pvs with NO rows (the cr3 M5 shape); the two-pool
-    // world answers with the captured ahr0 rows plus bulk's band PV — and
-    // passing PVS_ARGS makes the exact-args match win over the parent's
-    // command-only fixture.
-    mock.prependFixture({
-      command: '/usr/sbin/pvs',
-      args: [...PVS_ARGS],
-      result: ok(JSON.stringify({ report: [{ pv: [...rawRows('lvm-pvs.json', 'pv'), { ...rawRows('lvm-pvs.json', 'pv')[0], pv_name: '/dev/md125', vg_name: 'bulk' }] }], log: [] })),
-    })
-    return mock
-  }
-
-  /**
-   * No AHR array readable at all: a readable foreign md33 beside an unread
-   * md40, an empty LVM and no mounts — the world in which rows 6-9 still need
-   * the shared reads (a pinned pool could be the only name it can answer).
-   */
-  function noAhrArrayExecutor(): MockExecutor {
-    const mock = new MockExecutor()
-    mock.addFixture({
-      command: '/usr/bin/cat',
-      args: MDSTAT_CAT_ARGS,
-      result: ok([
-        'Personalities : [raid1] ',
-        'md33 : active raid1 sdy1[1] sdx1[0]',
-        '      1048576 blocks super 1.2 [2/2] [UU]',
-        '',
-        'md40 : active raid1 sdz1[1] sdw1[0]',
-        '      1048576 blocks super 1.2 [2/2] [UU]',
-        '',
-        'unused devices: <none>',
-      ].join('\n')),
-    })
-    mock.addFixture({ command: '/usr/sbin/mdadm', args: mdadmDetailExportArgs('/dev/md33'), result: ok(exportOf('backup33', FOREIGN_UUID)) })
-    mock.addFixture({ command: '/usr/sbin/mdadm', args: mdadmDetailExportArgs('/dev/md40'), result: detailFails('md40') })
-    mock.addFixture({ command: '/usr/bin/lsblk', args: AHR_LSBLK_ARGS, result: ok('{"blockdevices":[]}') })
-    mock.addFixture({ command: '/usr/bin/ls', args: ['-la', '/dev/disk/by-id/'], result: ok('') })
-    mock.addFixture({ command: '/usr/sbin/vgs', args: VGS_ARGS, result: ok('{"report":[{"vg":[]}],"log":[]}') })
-    mock.addFixture({ command: '/usr/sbin/lvs', args: LVS_ARGS, result: ok('{"report":[{"lv":[]}],"log":[]}') })
-    mock.addFixture({ command: '/usr/sbin/pvs', args: PVS_ARGS, result: ok('{"report":[{"pv":[]}],"log":[]}') })
-    mock.addFixture({ command: '/usr/bin/findmnt', args: AHR_FINDMNT_ARGS, result: ok('{"filesystems":[]}') })
-    return mock
-  }
-
   let confDir: string
   let confPath: string
   beforeEach(async () => {
@@ -1359,7 +1230,7 @@ describe('readAhrTopology — the per-pool door (ahr.r1 step 5)', () => {
     confPath = join(confDir, 'mdadm.conf')
     // ANAS's own record says `bulk` has a band. The pin alone would be
     // row 9's `pin` hold; case A's PV row makes it the stronger `pv` hold.
-    await writeFile(confPath, `ARRAY /dev/md/bulk-r1 metadata=1.2 UUID=${BULK_UUID}\n`)
+    await writeFile(confPath, TWO_POOL_CONF)
   })
   afterEach(async () => {
     await rm(confDir, { recursive: true, force: true })
@@ -1610,7 +1481,7 @@ describe('readAhrTopology — the per-pool door (ahr.r1 step 5)', () => {
     assert.equal(err instanceof AhrPoolUnreadableError, false, 'the strict door never reports the per-pool subclass')
     assert.equal(err.command, 'mdadm --detail --export /dev/md125')
     assert.equal(err.exitCode, 1)
-    assert.equal(err.stderr, `mdadm: cannot open /dev/md125: ${INJECTED}`)
+    assert.equal(err.stderr, `mdadm: cannot open /dev/md125: ${TWO_POOL_INJECTED}`)
     return true
   }
   const md40Error = (err: unknown): true => {

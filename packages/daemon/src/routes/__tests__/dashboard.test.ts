@@ -17,6 +17,7 @@ import { LVS_ARGS, VGS_ARGS } from '../../parsers/lvm-report.js'
 import { mdadmDetailExportArgs } from '../../parsers/mdadm-detail.js'
 import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
 import { createServer } from '../../server.js'
+import { TWO_POOL_CONF, twoPoolExecutor } from '../../services/__tests__/ahr-test-support.js'
 import { writeIntent } from '../../services/ahr-intent.js'
 import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS } from '../../services/ahr-topology.js'
 import { DiskIdentityCache } from '../../services/disk-identity-cache.js'
@@ -448,6 +449,42 @@ describe('GET /v1/status — AHR warnings (story 11.10, AHR-DESIGN §10)', () =>
     const card = summary.warnings.find(w => w.category === 'unavailable')
     assert.ok(card && /AHR/.test(card.message), card?.message)
     assert.ok(card && /could not be read/.test(card.message), card?.message)
+  })
+
+  it('ahr.r1: one unreadable pool MARKS the ahrPools section with its sentence and keeps the readable pool', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'anas-ahr-dash-'))
+    const confPath = join(dir, 'mdadm.conf')
+    writeFileSync(confPath, TWO_POOL_CONF, 'utf-8')
+    const savedConf = process.env.ANAS_MDADM_CONF
+    process.env.ANAS_MDADM_CONF = confPath
+    try {
+      // bulk's band md125 exits 1; ahr0 reads in full. The non-AHR sources the
+      // aggregate reads are served so only the AHR fact is under test.
+      const mock = twoPoolExecutor('md125')
+      mock.addFixture({ command: '/usr/sbin/zpool', args: ['list', '-j'], result: mockFixtures.zpoolList() })
+      mock.addFixture({ command: '/usr/sbin/zpool', args: ['status', '-jv'], result: mockFixtures.zpoolStatus() })
+      mock.addFixture({ command: '/usr/bin/lsblk', args: LSBLK_ARGS, result: mockFixtures.lsblk() })
+      mock.addFixture({ command: '/usr/bin/ls', args: ['-la', '/dev/disk/by-id/'], result: mockFixtures.diskByIdListing() })
+      server = await bareDashboardServer(mock, dir)
+      const summary = await fetchStatus(server)
+      // The readable pool still renders in the Pools section,
+      assert.deepEqual(summary.ahrPools.map(p => p.name), ['ahr0'])
+      // and the section is MARKED, once, with the pool's own sentence.
+      const unavailable = summary.unavailable ?? []
+      assert.ok(unavailable.includes('ahrPools'), 'names the ahrPools section')
+      assert.ok(!unavailable.includes('ahr'), 'the ahr warnings section read every readable pool')
+      const card = summary.warnings.find(w => w.category === 'unavailable' && w.message.startsWith('AHR pool status is unavailable:'))
+      assert.ok(card, 'the ahrPools card is present')
+      assert.ok(card.message.includes('AHR pool \'bulk\' could not be read'), card.message)
+      assert.ok(card.message.endsWith('The rest of the dashboard is current.'), card.message)
+      assert.equal(summary.warnings.filter(w => w.category === 'ahr').length, 0)
+    }
+    finally {
+      if (savedConf === undefined)
+        delete process.env.ANAS_MDADM_CONF
+      else
+        process.env.ANAS_MDADM_CONF = savedConf
+    }
   })
 
   it('an ABSENT /proc/mdstat is readable-empty at /status — no unavailable card for an md-less node (F1/F3)', async () => {

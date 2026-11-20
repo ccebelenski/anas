@@ -8,6 +8,7 @@ import type {
   AhrExpansionIntent,
   AhrPoolCapacity,
   AhrPoolState,
+  AhrUnreadable,
   ArrayLevel,
   ArrayState,
   DashboardWarning,
@@ -542,15 +543,9 @@ export { AhrTopologyUnreadableError }
 
 /**
  * The refusal for ONE pool the read could not rule the unread arrays out of.
- * It is a {@link AhrTopologyUnreadableError} SUBCLASS, so every existing
- * `instanceof` on the base keeps its 503 (server, guard, routes, scrub) while
- * a door that asks for a pool BY NAME gets the pool back in its sentence.
- * The message is the ahr.r1 operator sentence: what could not be read, — for
- * cause `pv` only, the one cause that can point at an array — which array the
- * pool's own volume group names as its PV, and the promise about the other
- * pools. Every other cause (unknown-pv, no-pv, pin) uses the same sentence
- * with its own clause. The sentence itself is {@link unreadablePoolSentence}'s,
- * the ONLY reader of a hold's `cause` and `known`.
+ * A {@link AhrTopologyUnreadableError} SUBCLASS, so every existing
+ * `instanceof` keeps its 503 while a by-name door gets the pool named in its
+ * sentence. The sentence is {@link unreadablePoolSentence}'s.
  */
 export class AhrPoolUnreadableError extends AhrTopologyUnreadableError {
   constructor(
@@ -567,13 +562,9 @@ export class AhrPoolUnreadableError extends AhrTopologyUnreadableError {
 }
 
 /**
- * The operator sentence for one unreadable pool (ahr.r1 §2, the design's
- * draft sentences): `<subject> could not be read: <what>, and <clause>.
- * <tail>`. The ONLY reader of a hold's `cause` and `known` — every caller
- * carries the finished `message`, and nothing branches on the cause again.
- * Returns the array the sentence names: its own error is the record's
- * command/exit/stderr (for cause `pv`, the PV; else the first in mdstat
- * order).
+ * The operator sentence for one unreadable pool, and the array it names. The
+ * ONLY reader of a hold's `cause` and `known`: every caller carries the
+ * finished `message` and nothing branches on the cause again.
  */
 function unreadablePoolSentence(
   pool: string,
@@ -611,12 +602,9 @@ function unreadablePoolSentence(
 }
 
 /**
- * The refusal when mdadm.conf EXISTS but cannot be read while an md array is
- * unread (ahr.r1 row 5): the pins are the only record of which pool the
- * unread array may belong to, so falling open to "no pins" would let a held
- * pool vanish. No command ran here: `exitCode` holds 0 and no code reads it
- * (the boot scan logs `command` only), `stderr` carries the file read's own
- * failure, and the message says what actually failed — the file read.
+ * The refusal when mdadm.conf exists but cannot be read while an array is
+ * unread (ahr.r1 row 5): falling open to "no pins" would let a held pool
+ * vanish. No command ran here, so `exitCode` is 0 and unread.
  */
 export class AhrConfUnreadableError extends AhrTopologyUnreadableError {
   constructor(path: string, failure: unknown, unread: UnreadMdArray[]) {
@@ -629,27 +617,17 @@ export class AhrConfUnreadableError extends AhrTopologyUnreadableError {
 }
 
 /**
- * One AHR pool the read could NOT clear of the unread arrays (ahr.r1 §2) —
- * reported instead of built, because saying "this pool is fine" about a pool
- * that may be missing an array is the invented state D12 forbids.
+ * One AHR pool the read could NOT clear of the unread arrays — reported
+ * instead of built, because calling such a pool fine is invented state (D12).
  */
 export interface AhrUnreadablePool {
   name: string
-  /**
-   * Whether ANAS evidence (a readable `<pool>-r<N>` name or a conf pin) names
-   * the pool at all. `false` is a VG like root-on-md `pve`: it holds the
-   * unread array (fail closed) and the door STILL may not call it an ANAS
-   * pool (row 11).
-   */
+  /** Whether ANAS evidence names the pool; `false` is a VG the door may not call an ANAS pool (row 11). */
   known: boolean
   cause: UnreadHoldCause
-  /** EVERY unread array, mdstat order (row 13) — the pool cannot rule out what the read could not see. */
+  /** EVERY unread array, mdstat order (row 13). */
   unread: UnreadMdArray[]
-  /**
-   * Where the pool's volume is mounted, from the SAME rule the builder uses
-   * ({@link ahrPoolVolumeLocation}); null = not mounted in what the read saw,
-   * or UNKNOWN when {@link AhrTopology.mountsKnown} is false.
-   */
+  /** Its mount from {@link ahrPoolVolumeLocation}; null = not mounted, or UNKNOWN when {@link AhrTopology.mountsKnown} is false. */
   mountpoint: string | null
   /** This pool's own refusal — what {@link ahrPoolNamed} throws for it. */
   error: AhrPoolUnreadableError
@@ -661,26 +639,17 @@ export interface AhrTopology {
   pools: AhrPool[]
   /** The pools that hold an unread array — see {@link AhrUnreadablePool}. */
   unreadable: AhrUnreadablePool[]
-  /** Unread arrays NO pool name explains (row 12) — unattributed until a later story attributes them. */
+  /** Unread arrays NO pool name explains (row 12). */
   strays: UnreadMdArray[]
-  /**
-   * Whether the kernel mount table was read. False makes every unreadable
-   * record's null `mountpoint` UNKNOWN, never "not mounted": the mount could
-   * be there and the failed findmnt is what hid it.
-   */
+  /** False makes every null `mountpoint` UNKNOWN, never "not mounted". */
   mountsKnown: boolean
 }
 
 /**
- * The pools, or the throw `readAhrPools` has always had: with any pool
- * holding, the first unread array's own plain error — with any stray, its
- * error too. Because every held record carries ALL unread arrays in mdstat
- * order, and an empty holder map makes the strays exactly those arrays,
- * `allAhrPools` throws byte-identically to the old `throw md.unread[0].error`
- * in every unread world. Strays stay STRICT here until the mutation story: a
- * pool create or expand must know EVERY array on the node before it touches
- * a disk, so "nobody's array" is not yet a fact this reader hands out. That
- * rule lives in this one place.
+ * The pools, or the throw `readAhrPools` has always had: any held pool or
+ * stray makes the first unread array's own error the answer. Strays stay
+ * STRICT here until the mutation story — a create or expand must know every
+ * array on the node before it touches a disk.
  */
 export function allAhrPools(topology: AhrTopology): AhrPool[] {
   if (topology.unreadable.length > 0)
@@ -690,13 +659,25 @@ export function allAhrPools(topology: AhrTopology): AhrPool[] {
   return topology.pools
 }
 
+/** The sentence for an unread array no pool explains (a stray). Only reached when no pool is unreadable, so every listed pool was built. */
+function strayArraySentence(stray: UnreadMdArray): string {
+  const dev = `/dev/${stray.mdstat.kernelName}`
+  return `The md array ${dev} could not be read: ${stray.error.command} exited ${stray.error.exitCode} (${firstStderrLine(stray.error.stderr)}). `
+    + `No AHR pool's volume group or mdadm.conf pin points at it, so every AHR pool that is listed was read in full; `
+    + `if a pool is missing from the list, this array may belong to it. Run mdadm --detail ${dev} on the node to see the array, then refresh.`
+}
+
+/** A stray's refusal for a door asked by name or by mount: the stray's own sentence, never the topology-wide one (the topology WAS read). */
+function strayError(stray: UnreadMdArray): AhrTopologyUnreadableError {
+  const err = new AhrTopologyUnreadableError(stray.error.command, stray.error.exitCode, stray.error.stderr)
+  err.message = strayArraySentence(stray)
+  return err
+}
+
 /**
- * The pool named `name`, or null when the read PROVED it absent — no
- * readable array, no VG, no pin speaks of it, and no unread array is
- * unattributed. null means "it is not there", never "we could not tell": a
- * pool that holds an unread array THROWS its {@link AhrPoolUnreadableError},
- * and so does any name while a stray exists — an unread array no pool name
- * explains could be this one.
+ * The pool named `name`, or null only when the read PROVED it absent. A pool
+ * that holds an unread array THROWS its {@link AhrPoolUnreadableError}, and
+ * so does any name while a stray exists — it could be this one.
  */
 export function ahrPoolNamed(topology: AhrTopology, name: string): AhrPool | null {
   const pool = topology.pools.find(p => p.name === name)
@@ -707,21 +688,15 @@ export function ahrPoolNamed(topology: AhrTopology, name: string): AhrPool | nul
     throw held.error
   const stray = topology.strays[0]
   if (stray !== undefined)
-    throw stray.error
+    throw strayError(stray)
   return null
 }
 
 /**
- * The pool mounted at exactly `mount`, with {@link ahrPoolNamed}'s
- * fail-closed rule: an unreadable pool whose volume is mounted here THROWS —
- * a door about to write into this mount (a backing file, a backup target)
- * gets the refusal, not a null that reads "nothing here". While the mount
- * table could not be read, any unreadable record whose mount is therefore
- * unknown refuses EVERY mount. Mounts compare by the project's spelling rule
- * ({@link configPathKey}), so a trailing slash names the same directory.
- * Named `ahrTopologyPoolMountedAt` because {@link ahrPoolMountedAt} in
- * services/backup-consistency.ts is the backup-side question about the same
- * fact and stays exactly as it is; this is the topology-side answer.
+ * The pool mounted at exactly `mount`, with {@link ahrPoolNamed}'s fail-closed
+ * rule: an unreadable pool mounted here THROWS, and while the mount table is
+ * unknown so does every mount. Mounts compare by {@link configPathKey}. The
+ * backup-side twin {@link ahrPoolMountedAt} stays as it is.
  */
 export function ahrTopologyPoolMountedAt(topology: AhrTopology, mount: string): AhrPool | null {
   const key = configPathKey(mount)
@@ -738,23 +713,17 @@ export function ahrTopologyPoolMountedAt(topology: AhrTopology, mount: string): 
   // mount (a hand-built pool LVM says nothing about): unknown, never "none".
   const stray = topology.strays[0]
   if (stray !== undefined)
-    throw stray.error
+    throw strayError(stray)
   return null
 }
 
 /**
- * Read the system ONCE and report everything it lets you say (ahr.r1 §2):
- * the pools it built, the pools it could not clear of an unread array, and
- * the unread arrays no pool explains. It throws ONLY when the read itself
- * failed (rows 1, 3 and 5 of the attribution table): a non-zero `cat
- * /proc/mdstat`, a non-zero (or wrong-shaped) batch read the pools are built
- * from, or an mdadm.conf that exists but cannot be read WHILE an array is
- * unread ("no pins" there would let a held pool vanish — fail closed). A
- * failed per-array `--detail` is NOT a throw: it lands in `unread` and the
- * per-pool rule ({@link unreadArrayHolders}) says whose pool it may be. An
- * ABSENT `/proc/mdstat` reads as all-empty: no md stack, honestly "no
- * arrays". A strict door that would discard the whole answer throws the
- * first unread array's own error BEFORE any of this ({@link readAhrPools}).
+ * Read the system ONCE: the pools it built, the pools it could not clear of
+ * an unread array, and the arrays no pool explains. Throws ONLY when the read
+ * itself failed (rows 1, 3, 5): a failed mdstat, a failed or wrong-shaped
+ * batch read, or a conf that cannot be read while an array is unread. A
+ * failed per-array `--detail` is not a throw — {@link unreadArrayHolders}
+ * says whose pool it may be.
  */
 export async function readAhrTopology(executor: CommandExecutor, mdadmConfPath?: string): Promise<AhrTopology> {
   // The ONE md read (ahr.r1 — ahr-md.ts `readMdArrays` owns the mdstat read
@@ -1429,18 +1398,10 @@ async function buildAhrTopology(
 }
 
 /**
- * The STRICT view of {@link readAhrTopology}: every AHR pool as a
- * schema-validated {@link AhrPool} record, or a throw — an empty list when no
- * AHR arrays exist, when the readable topology names none (a foreign md — not
- * ours), and when `/proc/mdstat` is ABSENT: the node has no md stack, honestly
- * "no arrays". Throws {@link AhrTopologyUnreadableError} when ANY array could
- * not be read — the first unread array's own error, first in mdstat order,
- * thrown BEFORE the batch reads, pool building or mdadm.conf read, because a
- * door that would discard the whole answer must not spend reads (or hit a
- * second failing read) on it — and when a shared read failed (D12): a read
- * that cannot see cannot assert "no ANAS pools". Doors that can answer per
- * pool read {@link readAhrTopology} and ask it by name instead
- * ({@link ahrPoolNamed}).
+ * The STRICT view of {@link readAhrTopology}: every AHR pool, or a throw. Any
+ * unread array throws its own error BEFORE the batch reads — a door that
+ * would discard the whole answer must not spend reads on it. Doors that can
+ * answer per pool read {@link readAhrTopology} and ask {@link ahrPoolNamed}.
  */
 export async function readAhrPools(executor: CommandExecutor, mdadmConfPath?: string): Promise<AhrPool[]> {
   const md = await readMdArrays(executor)
@@ -1451,13 +1412,8 @@ export async function readAhrPools(executor: CommandExecutor, mdadmConfPath?: st
 }
 
 /**
- * The unreadable record for one held pool: its hold (what {@link
- * unreadArrayHolders} decided), its mount from the SAME location rule the
- * builder uses, and its own sentence. The sentence names the array it CAN
- * point at: for cause `pv` the array the pool's volume group itself lists
- * (the only cause whose array is a fact, not a suspicion), otherwise the
- * first unread array in mdstat order — the array the strict door always
- * threw for.
+ * The unreadable record for one held pool: its hold, its mount from the
+ * builder's location rule, and its own sentence.
  */
 function unreadPoolRecord(poolName: string, holder: UnreadHolder, lvs: LvmLv[], mounts: FindmntNode[], lsblk: LsblkIndex): AhrUnreadablePool {
   const { message, named } = unreadablePoolSentence(poolName, holder.known, holder.cause, holder.pvKernelName, holder.unread)
@@ -1638,24 +1594,20 @@ export function buildAhrWarnings(pools: AhrPool[]): DashboardWarning[] {
 
 /**
  * Collect the dashboard 'ahr' warnings from the live topology + the per-pool
- * expansion intent. Fail-open per pool: an unreadable intent file degrades
- * only that pool's halted-expansion card. The D12 topology-read failure — an
- * unreadable mdstat / `--detail` — PROPAGATES as
- * {@link AhrTopologyUnreadableError} so the route marks the 'ahr' section
- * unavailable: a topology that could not be seen is never "no warnings"
- * (cr.35). Since cr3 every other error propagates too (the section reads
- * unavailable, never "no warnings"); the dashboard stays a 200 either way.
+ * expansion intent. Cards come from the pools the read could BUILD (ahr.r1):
+ * a pool holding an unread array has no state to card, and the ahrPools
+ * section names it. A topology-wide read failure PROPAGATES as
+ * {@link AhrTopologyUnreadableError} — a read that could not see is never
+ * "no warnings" (cr.35) — and so does any other error (cr3); the dashboard
+ * stays a 200 either way. An unreadable intent file degrades only that
+ * pool's halted-expansion card.
  */
 export async function collectAhrWarnings(
   executor: CommandExecutor,
   intentDir?: string,
   decorate: AhrPoolDecorator = p => p,
 ): Promise<DashboardWarning[]> {
-  // cr3 review2 1: no error reads as "no warnings" — a node whose AHR read
-  // failed is not a healthy one. Every topology error propagates; the route
-  // marks the 'ahr' section unavailable. Only an intent file that cannot be
-  // read degrades — that one pool's halted-expansion card.
-  const pools = await readAhrPools(executor)
+  const { pools } = await readAhrTopology(executor)
   const withIntents = await Promise.all(pools.map(async (pool): Promise<AhrPool> => {
     try {
       const { intent } = await readPoolIntent(pool, intentDir)
@@ -1775,18 +1727,37 @@ export function buildAhrCapacityWarnings(briefs: AhrPoolBrief[]): DashboardWarni
 }
 
 /**
- * Collect the dashboard AHR pool briefs from the live topology. EVERY error
- * propagates (cr3 review2 1): the route marks the 'ahrPools' section
- * unavailable for any throw, and an empty Pools section must never read as
- * "no AHR pools" when the read failed — the typed
- * {@link AhrTopologyUnreadableError} (cr.35) and any error this function does
- * not specifically understand alike (a schema refusal, a failed read). Only
- * a READABLE topology with no AHR arrays answers `[]`.
+ * What the read could not clear, for a door to print: one entry per unreadable
+ * pool, then one per stray array (`pool: null`). THE one list — the pool list,
+ * the dashboard and the panel all say these sentences and no door builds its own.
+ */
+export function ahrUnreadableEntries(topology: AhrTopology): AhrUnreadable[] {
+  return [
+    ...topology.unreadable.map(u => ({ pool: u.name, message: u.error.message })),
+    ...topology.strays.map(s => ({ pool: null, message: strayArraySentence(s) })),
+  ]
+}
+
+/**
+ * Collect the dashboard AHR pool briefs from the live topology. Briefs come
+ * from the pools the read could build; every pool and stray array it could
+ * not clear is named to the section reader through `incomplete` (ahr.r1) —
+ * the section is then marked, not emptied. EVERY error propagates (cr3
+ * review2 1): a topology-wide throw — the typed
+ * {@link AhrTopologyUnreadableError} (cr.35) and any other alike — marks the
+ * 'ahrPools' section unavailable, because an empty Pools section must never
+ * read as "no AHR pools" when the read failed. Only a READABLE topology with
+ * no AHR arrays answers `[]`.
  */
 export async function collectAhrPoolBriefs(
   executor: CommandExecutor,
   mdadmConfPath?: string,
   decorate: AhrPoolDecorator = p => p,
+  /** The dashboard section reader's partial-read callback (ahr.r1): one call per pool and per stray the read could not clear. */
+  incomplete?: (reason: string) => void,
 ): Promise<AhrPoolBrief[]> {
-  return buildAhrPoolBriefs((await readAhrPools(executor, mdadmConfPath)).map(decorate))
+  const topology = await readAhrTopology(executor, mdadmConfPath)
+  for (const entry of ahrUnreadableEntries(topology))
+    incomplete?.(entry.message)
+  return buildAhrPoolBriefs(topology.pools.map(decorate))
 }

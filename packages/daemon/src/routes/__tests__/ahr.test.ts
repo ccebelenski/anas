@@ -1,6 +1,9 @@
-import type { AhrLayoutPreview, AhrPool } from '@anas/shared'
+import type { AhrLayoutPreview, AhrPool, AhrUnreadable } from '@anas/shared'
 import type { ExecResult } from '../../executor/types.js'
 import assert from 'node:assert/strict'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import Fastify from 'fastify'
 import { MockExecutor } from '../../executor/mock.js'
@@ -12,6 +15,7 @@ import { LVS_ARGS, VGS_ARGS } from '../../parsers/lvm-report.js'
 import { mdadmDetailExportArgs } from '../../parsers/mdadm-detail.js'
 import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
 import { createServer } from '../../server.js'
+import { TWO_POOL_CONF, twoPoolExecutor } from '../../services/__tests__/ahr-test-support.js'
 import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS } from '../../services/ahr-topology.js'
 import { DiskIdentityCache } from '../../services/disk-identity-cache.js'
 import { ahrRoutes } from '../ahr.js'
@@ -262,28 +266,82 @@ describe('D12 — /ahr read failure shapes', () => {
     return s
   }
 
-  const ahrDetailFault: (command: string, args: string[]) => ExecResult | undefined = (command, args) =>
-    command === MDADM && args[0] === '--detail' && args[1] === '--export' && args[2] === '/dev/md127'
-      ? { stdout: '', stderr: 'mdadm: cannot open /dev/md127: injected by the w2b node pass', exitCode: 1 }
-      : undefined
+  // ---- ahr.r1: one pool's band is unread — the list names it, never a 503 ----
+  // The two-pool world: ahr0 reads in full, bulk's band md125 exits 1. The
+  // sentence is the operator's, verbatim; ahr0 must not vanish with it.
+  const BULK_SENTENCE = 'AHR pool \'bulk\' could not be read: mdadm --detail --export /dev/md125 exited 1 (mdadm: cannot open /dev/md125: injected by the w2b node pass), and /dev/md125 is in its volume group. Every AHR pool that is listed was read in full. Run mdadm --detail /dev/md125 on the node to see the array, then refresh.'
+  // A stray carries the read's own error verbatim (no pool sentence exists for
+  // an array that is no pool's until the attribution story).
+  const STRAY_SENTENCE = 'The md array /dev/md40 could not be read: mdadm --detail --export /dev/md40 exited 1 (mdadm: cannot open /dev/md40: injected by the w2b node pass). No AHR pool\'s volume group or mdadm.conf pin points at it, so every AHR pool that is listed was read in full; if a pool is missing from the list, this array may belong to it. Run mdadm --detail /dev/md40 on the node to see the array, then refresh.'
 
-  it('(a) `mdadm --detail --export /dev/md127` exit 1 — GET /ahr answers 503 naming the read, never []', async () => {
-    const server = await faultedServer(ahrDetailFault)
-    const res = await server.inject({ method: 'GET', url: '/v1/ahr' })
-    assert.equal(res.statusCode, 503)
-    const { error } = res.json() as { error: { code: string, message: string } }
-    assert.equal(error.code, 'UNAVAILABLE')
-    assert.match(error.message, /the AHR topology could not be read/)
-    assert.match(error.message, /mdadm --detail --export \/dev\/md127/)
-    await server.close()
-  })
+  describe('ahr.r1 — one unreadable pool beside a readable one', () => {
+    let confDir: string
+    const savedConf = process.env.ANAS_MDADM_CONF
+    beforeEach(async () => {
+      confDir = await mkdtemp(join(tmpdir(), 'ahrr1-routes-'))
+      const confPath = join(confDir, 'mdadm.conf')
+      await writeFile(confPath, TWO_POOL_CONF)
+      process.env.ANAS_MDADM_CONF = confPath
+    })
+    afterEach(async () => {
+      if (savedConf === undefined)
+        delete process.env.ANAS_MDADM_CONF
+      else
+        process.env.ANAS_MDADM_CONF = savedConf
+      await rm(confDir, { recursive: true, force: true })
+    })
+    async function twoPoolServer(broken: 'md125' | 'md40' | '') {
+      const executor = twoPoolExecutor(broken)
+      const server = Fastify({ logger: false })
+      await server.register(ahrRoutes, { prefix: '/v1', executor, diskIdentityCache: new DiskIdentityCache(executor) })
+      return server
+    }
 
-  it('(a) the same read — GET /ahr/:name answers 503, never a 404', async () => {
-    const server = await faultedServer(ahrDetailFault)
-    const res = await server.inject({ method: 'GET', url: '/v1/ahr/ahr0' })
-    assert.equal(res.statusCode, 503)
-    assert.equal((res.json() as { error: { code: string } }).error.code, 'UNAVAILABLE')
-    await server.close()
+    it('bulk\'s detail exits 1 — GET /ahr answers 200: ahr0 listed, bulk named unreadable', async () => {
+      const server = await twoPoolServer('md125')
+      const res = await server.inject({ method: 'GET', url: '/v1/ahr' })
+      assert.equal(res.statusCode, 200)
+      const body = res.json() as { data: AhrPool[], unreadable?: AhrUnreadable[] }
+      assert.deepEqual(body.data.map(p => p.name), ['ahr0'])
+      assert.deepEqual(body.unreadable, [{ pool: 'bulk', message: BULK_SENTENCE }])
+      await server.close()
+    })
+
+    it('the same read — GET /ahr/ahr0 answers 200, GET /ahr/bulk 503 with its sentence', async () => {
+      const server = await twoPoolServer('md125')
+      const okRes = await server.inject({ method: 'GET', url: '/v1/ahr/ahr0' })
+      assert.equal(okRes.statusCode, 200)
+      assert.equal((okRes.json() as { data: AhrPool }).data.name, 'ahr0')
+      const heldRes = await server.inject({ method: 'GET', url: '/v1/ahr/bulk' })
+      assert.equal(heldRes.statusCode, 503)
+      const { error } = heldRes.json() as { error: { code: string, message: string } }
+      assert.equal(error.code, 'UNAVAILABLE')
+      assert.equal(error.message, BULK_SENTENCE)
+      await server.close()
+    })
+
+    it('a stray — GET /ahr lists both pools and names the array with pool null; any other name 503s, never 404', async () => {
+      const server = await twoPoolServer('md40')
+      const res = await server.inject({ method: 'GET', url: '/v1/ahr' })
+      assert.equal(res.statusCode, 200)
+      const body = res.json() as { data: AhrPool[], unreadable?: AhrUnreadable[] }
+      assert.deepEqual(body.data.map(p => p.name), ['ahr0', 'bulk'])
+      assert.deepEqual(body.unreadable, [{ pool: null, message: STRAY_SENTENCE }])
+      const named = await server.inject({ method: 'GET', url: '/v1/ahr/nope' })
+      assert.equal(named.statusCode, 503)
+      assert.deepEqual((named.json() as { error: { code: string, message: string } }).error, { code: 'UNAVAILABLE', message: STRAY_SENTENCE })
+      await server.close()
+    })
+
+    it('nothing unread — the reply carries no `unreadable` field at all (the healthy reply is unchanged)', async () => {
+      const server = await twoPoolServer('')
+      const res = await server.inject({ method: 'GET', url: '/v1/ahr' })
+      assert.equal(res.statusCode, 200)
+      const body = res.json() as Record<string, unknown>
+      assert.deepEqual(Object.keys(body), ['data'])
+      assert.deepEqual((body.data as AhrPool[]).map(p => p.name), ['ahr0', 'bulk'])
+      await server.close()
+    })
   })
 
   it('(b) `cat /proc/mdstat` exit 1 — GET /ahr answers 503 naming the read', async () => {
