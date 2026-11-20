@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises'
+import { backupPath } from './config-writer.js'
 import { errorWord } from './error-word.js'
 
 /**
@@ -9,6 +10,15 @@ import { errorWord } from './error-word.js'
  */
 export function configuredFstabPath(): string {
   return process.env.ANAS_FSTAB_PATH ?? '/etc/fstab'
+}
+
+/**
+ * The path of the config writer's backup copy of the fstab at `path` — the
+ * copy `editConfig` refreshes before every write. The suffix is the writer's
+ * (`backupPath`), so the backup is named one way everywhere.
+ */
+export function fstabBackupPath(path: string): string {
+  return backupPath(path)
 }
 
 /**

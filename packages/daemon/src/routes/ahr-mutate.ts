@@ -12,13 +12,13 @@ import { dirname, join, relative, resolve as resolvePath } from 'node:path'
 import { AhrCreateRequest, AhrMirrorReconcileRequest, AhrMountpointRequest, AhrParityRewriteRequest, AhrRepairRequest, AhrScrubJobDetail, configPathKey, isComposableDisk, PoolName } from '@anas/shared'
 import { currentLane } from '../executor/deadline.js'
 import { parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
-import { hasMount, parseFstab } from '../parsers/fstab.js'
+import { hasMount } from '../parsers/fstab.js'
 import { parseVgsReport, VGS_ARGS } from '../parsers/lvm-report.js'
 import { ahrnameClaim, diskClaim, guardCheck, guardConfirm, guarded, mountClaim, sendRefusal } from '../safety/guard.js'
 import { changeAhrMountpoint, createAhrPool, remountAhrPool } from '../services/ahr-create.js'
 import { destroyAhrPool } from '../services/ahr-destroy.js'
 import { inventoryUnreadableRefusal, isDiskStatusUnknown } from '../services/ahr-disk-recheck.js'
-import { isAhrPoolOwnLine, readAhrPoolLine } from '../services/ahr-fstab.js'
+import { ahrPoolLine, readAhrPoolLine } from '../services/ahr-fstab.js'
 import { ahrGuard, ahrPoolHeldByLun } from '../services/ahr-guard.js'
 import { ahrNameOccupancy, isIntentStaleForPool } from '../services/ahr-identity.js'
 import { defaultAhrIntentDir, readIntent } from '../services/ahr-intent.js'
@@ -431,14 +431,9 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
   async function ahrConfiguredMountpoint(poolName: string): Promise<string | undefined> {
     if (!fstabPath)
       return undefined
-    const fstabText = await readFstabAbsentAsEmpty(fstabPath)
-    for (const entry of parseFstab(fstabText)) {
-      // cr3 AHR-CORE-M3: the pool's OWN line — never the @snapshots line,
-      // which carries the same LV spec.
-      if (isAhrPoolOwnLine(entry, poolName) && entry.mountpoint.startsWith('/'))
-        return entry.mountpoint
-    }
-    return undefined
+    // cr3 AHR-CORE-M3: the pool's OWN line — never the @snapshots line,
+    // which carries the same LV spec.
+    return ahrPoolLine(await readFstabAbsentAsEmpty(fstabPath), poolName)?.mountpoint
   }
 
   /**

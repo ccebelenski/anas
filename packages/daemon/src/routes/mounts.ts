@@ -12,14 +12,15 @@ import { join, resolve as resolvePath } from 'node:path'
 import { AbsolutePath, CreateMountRequest, DeleteMountQuery, MountCifsSec, MountNfsSec, MountStateRequest, MountTestRequest, normalizeMountTarget, sameConfigPath, UpdateMountRequest } from '@anas/shared'
 import { CommandTimeoutError } from '../executor/deadline.js'
 import { classifyKind, parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
-import { addMount, ANAS_MARKER, carriesAutomount, carriesInlineSecret, cifsCredentialTokenScan, directMountOptionArgs, disableMount, enableMount, getMount, hasMount, isCifs, isNfs, linesFor, mountLine, removeMount, replaceMount, serializeMountLine } from '../parsers/fstab.js'
+import { addMount, ANAS_MARKER, carriesAutomount, carriesInlineSecret, cifsCredentialTokenScan, directMountOptionArgs, disableMount, enableMount, getMount, hasExactLine, hasMount, isCifs, isNfs, linesFor, mountLine, removeExactLine, removeMount, replaceExactLine, replaceMount, serializeMountLine } from '../parsers/fstab.js'
 import { PVE_STORAGE_CFG, readPveMountPathsStrict, readPveTerritoryClaims, readZfsMountpoints } from '../parsers/pve-storage.js'
 import { guardCheck, guardConfirm, guarded, GuardRefusalError, mountClaim, sendRefusal } from '../safety/guard.js'
 import { ahrMountBase } from '../services/ahr-paths.js'
 import { diagnoseBusyPath, enrichBusyError, formatHolders, runFuser, toolNotFound } from '../services/busy-diagnosis.js'
 import { duplicateKeyRefusal } from '../services/config-duplicates.js'
 import { editConfig, writeFileAtomic } from '../services/config-writer.js'
-import { readFstabAbsentAsEmpty } from '../services/fstab-file.js'
+import { withFileLock } from '../services/file-lock.js'
+import { fstabBackupPath, readFstabAbsentAsEmpty } from '../services/fstab-file.js'
 import { createIscsiClaimCache, heldByLun, heldByLunRefusal } from '../services/iscsi-held.js'
 import { describeLive, liveAtTarget, specMatchesLive } from '../services/mount-match.js'
 import {
@@ -553,23 +554,27 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
    * spelling of the line), the job says so with the one command that clears it.
    */
   async function scrubFstabBackup(oldRaw: string, newRaw: string | null, entry: MountEntry): Promise<string | undefined> {
-    const bak = `${fstabPath}.bak`
+    const bak = fstabBackupPath(fstabPath)
     const secrets = [entry.inlineCredentials?.password, entry.inlineCredentials?.password2, ...(entry.secretOptions ?? [])].filter((v): v is string => typeof v === 'string' && v !== '')
     const clear = `/etc/fstab's backup ${bak} still holds the password this edit took off the line — clear it on the node: cp ${fstabPath} ${bak}`
-    let text: string
-    try {
-      text = await readFile(bak, 'utf8')
-    }
-    catch (err) {
-      return (err as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : clear
-    }
-    const holds = (t: string): boolean => t.split('\n').includes(oldRaw) || secrets.some(sec => t.includes(sec))
-    if (!holds(text))
-      return undefined
-    const next = text.split('\n').flatMap(l => (l === oldRaw ? (newRaw === null ? [] : [newRaw]) : [l])).join('\n')
-    if (holds(next))
-      return clear
-    return writeFileAtomic(bak, next).then(() => undefined, () => clear)
+    // The backup is the writer's copy of this fstab, so the scrub holds the
+    // writer's own per-file lock while it reads, edits and replaces it.
+    return withFileLock(fstabPath, async () => {
+      let text: string
+      try {
+        text = await readFile(bak, 'utf8')
+      }
+      catch (err) {
+        return (err as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : clear
+      }
+      const holds = (t: string): boolean => hasExactLine(t, oldRaw) || secrets.some(sec => t.includes(sec))
+      if (!holds(text))
+        return undefined
+      const next = newRaw === null ? removeExactLine(text, oldRaw) : replaceExactLine(text, oldRaw, newRaw)
+      if (holds(next))
+        return clear
+      return writeFileAtomic(bak, next).then(() => undefined, () => clear)
+    })
   }
 
   /** A state gate: `holds(o)` must be true, else the refusal (the route's 4xx, the job's error). */

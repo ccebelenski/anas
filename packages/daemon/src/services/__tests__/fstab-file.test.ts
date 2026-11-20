@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, describe, it } from 'node:test'
-import { configuredFstabPath, FstabUnreadableError, readFstab, readFstabAbsentAsEmpty } from '../fstab-file.js'
+import { configuredFstabPath, fstabBackupPath, FstabUnreadableError, readFstab, readFstabAbsentAsEmpty } from '../fstab-file.js'
 
 /**
  * The contract of the /etc/fstab file owner: one read of a file says its
@@ -94,5 +94,12 @@ describe('configuredFstabPath', () => {
       else
         process.env.ANAS_FSTAB_PATH = saved
     }
+  })
+})
+
+describe('fstabBackupPath', () => {
+  it('names the config writer\'s backup copy beside the given fstab', () => {
+    assert.equal(fstabBackupPath('/etc/fstab'), '/etc/fstab.bak')
+    assert.equal(fstabBackupPath(join(dir, 'fstab')), join(dir, 'fstab.bak'))
   })
 })

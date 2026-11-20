@@ -15,6 +15,7 @@ import {
   disableMount,
   enableMount,
   getMount,
+  hasExactLine,
   hasExactMountLine,
   hasMount,
   inlineCommentIndex,
@@ -23,9 +24,12 @@ import {
   mountOptionTokens,
   parseFstab,
   parseFstabDoc,
+  referencesPath,
+  removeExactLine,
   removeExactMountLine,
   removeMount,
   removeMountLinesBySpec,
+  replaceExactLine,
   replaceMount,
   serializeFstabDoc,
   serializeMountLine,
@@ -1227,5 +1231,55 @@ describe('hasExactMountLine — is the job-written line still in the file', () =
 
   it('false against a line that differs by one option', () => {
     assert.equal(hasExactMountLine('UUID=jobvol /mnt/job xfs nofail,noatime 0 0\n', entry), false)
+  })
+})
+
+describe('hasExactLine / replaceExactLine / removeExactLine — raw-line edits, every other byte kept', () => {
+  const line = 'UUID=jobvol /mnt/job xfs nofail 0 0'
+
+  it('the raw-line test matches as written, including a line the parser would not round-trip', () => {
+    assert.equal(hasExactLine(`# noise\n${line}\n`, line), true)
+    assert.equal(hasExactLine('#ANAS UUID=jobvol /mnt/job xfs nofail 0 0\n', line), false)
+  })
+
+  it('replace rewrites EVERY line that reads exactly the old text and leaves the rest alone', () => {
+    const text = `${line}\n# keep\n${line}\n`
+    assert.equal(replaceExactLine(text, line, 'UUID=jobvol /mnt/job xfs nofail,noatime 0 0'), 'UUID=jobvol /mnt/job xfs nofail,noatime 0 0\n# keep\nUUID=jobvol /mnt/job xfs nofail,noatime 0 0\n')
+  })
+
+  it('remove drops EVERY line that reads exactly the given text and leaves the rest alone', () => {
+    assert.equal(removeExactLine(`${line}\n# keep\n${line}\n`, line), '# keep\n')
+  })
+
+  it('no match is a no-op, byte for byte', () => {
+    const text = '# keep\n\nUUID=other /mnt/other ext4 ro 0 0\n'
+    assert.equal(replaceExactLine(text, line, 'x'), text)
+    assert.equal(removeExactLine(text, line), text)
+  })
+})
+
+/**
+ * The query "does the file still reference this path", moved here from the
+ * credentials-file remover with its answers unchanged. The two substring arms
+ * OVER-MATCH on purpose: they err toward keeping a file ANAS would otherwise
+ * delete, so a prefix and a comment both count as a reference.
+ */
+describe('referencesPath — the file still names this path', () => {
+  const path = '/etc/pve/priv/anas/creds/tank-hashed'
+
+  it('true for a line whose credentialsFile resolves to the path', () => {
+    assert.equal(referencesPath(`UUID=x /mnt/x cifs credentials=${path},vers=3.1.1 0 0\n`, path), true)
+  })
+
+  it('over-match pinned: a path that is a PREFIX of another line\'s path counts as a reference', () => {
+    assert.equal(referencesPath(`UUID=x /mnt/x cifs credentials=${path}-other,vers=3.1.1 0 0\n`, path), true)
+  })
+
+  it('over-match pinned: the path inside a COMMENT counts as a reference', () => {
+    assert.equal(referencesPath(`# was ${path} once\nUUID=x / ext4 defaults 0 1\n`, path), true)
+  })
+
+  it('false when no spelling of the path appears', () => {
+    assert.equal(referencesPath('UUID=x /mnt/x cifs credentials=/etc/pve/priv/anas/creds/other,vers=3.1.1 0 0\n', path), false)
   })
 })

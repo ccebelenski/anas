@@ -5,13 +5,13 @@ import type { AhrBandSlice } from './ahr-geometry.js'
 import type { AhrLayoutDisk } from './ahr-layout.js'
 import type { DiskIdentityCache } from './disk-identity-cache.js'
 import { join } from 'node:path'
-import { addMount, addMountOption, hasMount, parseFstab, removeMount } from '../parsers/fstab.js'
+import { addMount, addMountOption, hasMount, removeMount } from '../parsers/fstab.js'
 import { mdadmDetailExportArgs, parseMdadmDetailExport } from '../parsers/mdadm-detail.js'
 import { ROLLED_BACK_MARKER } from './ahr-create-status.js'
 import { destroyAhrPool } from './ahr-destroy.js'
 import { requireComposableNow } from './ahr-disk-recheck.js'
 import { LVM_MIXED_BLOCK_ARGS, run, UPDATE_INITRAMFS_BUDGET_MS } from './ahr-exec.js'
-import { AHR_ISCSI_DEVICE_TIMEOUT_OPTION, AHR_ISCSI_ORDERING_OPTION, ahrFstabEntry, ahrPoolLineForRemount, isAhrPoolOwnLine, isAhrSnapshotsLine, mountAhrPool } from './ahr-fstab.js'
+import { AHR_ISCSI_DEVICE_TIMEOUT_OPTION, AHR_ISCSI_ORDERING_OPTION, ahrFstabEntry, ahrPoolLineAt, ahrPoolLineForRemount, mountAhrPool } from './ahr-fstab.js'
 import { ahrDataOffsetArg, planDiskPartitions } from './ahr-geometry.js'
 import { ahrNameOccupancy } from './ahr-identity.js'
 import { clearIntent } from './ahr-intent.js'
@@ -138,16 +138,6 @@ export async function clearGhostMdSignatures(
 // and ahr-boot-scan — the entry is the mount's identity everywhere).
 
 /**
- * The fstab line that stands for a pool: its own active line, found by
- * MOUNTPOINT or by LV spec, so an unmounted or hand-edited pool still matches.
- * Never the `@snapshots` line, which shares the LV spec (cr3 AHR-CORE-M3).
- * THE one line-finding rule (the move and the LUN ordering edge both use it).
- */
-function findAhrPoolLine(text: string, name: string, mountpoint: string): MountEntry | undefined {
-  return parseFstab(text).find(e => !isAhrSnapshotsLine(e) && (e.mountpoint === mountpoint || isAhrPoolOwnLine(e, name)))
-}
-
-/**
  * Add {@link AHR_ISCSI_ORDERING_OPTION} and
  * {@link AHR_ISCSI_DEVICE_TIMEOUT_OPTION} to an EXISTING pool's fstab line,
  * once, surgically (story `iscsi.8`; device-timeout from live-proof O3).
@@ -177,7 +167,7 @@ export async function ensureAhrTargetOrdering(
   try {
     await editConfig(fstabPath, (current) => {
       // cr3 AHR-CORE-M3: never the @snapshots line, which shares the LV spec.
-      const existing = findAhrPoolLine(current, pool.name, pool.mountpoint)
+      const existing = ahrPoolLineAt(current, pool.name, pool.mountpoint)
       if (!existing)
         return current
       // Two tokens, each added idempotently: the ordering edge (iscsi.8) and the
@@ -684,7 +674,7 @@ export async function changeAhrMountpoint(
       throw new Error(`could not read ${opts.fstabPath} for a line of pool '${name}' to carry (${read.reason}), and the pool is not mounted so its layout cannot be read — nothing was unmounted`)
     // An absent fstab reads as an empty one: the pool then has no line to carry.
     const current = read.state === 'read' ? read.text : ''
-    const movable = findAhrPoolLine(current, name, pool.mountpoint)
+    const movable = ahrPoolLineAt(current, name, pool.mountpoint)
     if (!movable || movable.spec !== lvPath || movable.disabled)
       throw new Error(`pool '${name}' is not mounted, so its layout cannot be read, and it has no line of its own in ${opts.fstabPath} to carry — nothing was unmounted. Mount it from the Hybrid RAID view, then try again`)
   }
@@ -704,7 +694,7 @@ export async function changeAhrMountpoint(
     // fabricates a subvolume option the filesystem does not have.
     // cr3 AHR-CORE-M3: the @snapshots line carries the same LV spec; it is
     // never the pool's line, so a move never carries it off.
-    const existing = findAhrPoolLine(current, name, pool.mountpoint)
+    const existing = ahrPoolLineAt(current, name, pool.mountpoint)
     const without = existing ? removeMount(current, existing.mountpoint) : current
     // cr.52s-a: the pool's OWN active line moves with only its mountpoint
     // changed — the operator's options (`noatime`, `compress=`, …) stay;

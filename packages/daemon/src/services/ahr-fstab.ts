@@ -144,6 +144,38 @@ export function isAhrPoolOwnLine(entry: MountEntry, name: string): boolean {
 }
 
 /**
+ * The pool's own ACTIVE line in `text` — the first line
+ * {@link isAhrPoolOwnLine} accepts that is not disabled, or undefined. This is
+ * the line a mount uses: a disabled line is a line the next boot skips.
+ */
+export function ahrPoolActiveLine(text: string, name: string): MountEntry | undefined {
+  return parseFstab(text).find(e => isAhrPoolOwnLine(e, name) && !e.disabled)
+}
+
+/**
+ * The pool's OWN line in `text`, a disabled line counted — the first line
+ * {@link isAhrPoolOwnLine} accepts, or undefined. A reader that wants the
+ * path the pool is configured at takes `.mountpoint` of this; no caller tests
+ * the path itself, because the parser yields only absolute mountpoints (a
+ * line with a relative one is not an entry at all).
+ */
+export function ahrPoolLine(text: string, name: string): MountEntry | undefined {
+  return parseFstab(text).find(e => isAhrPoolOwnLine(e, name))
+}
+
+/**
+ * The line that STANDS FOR the pool in `text` at `mountpoint`: the first line
+ * that is not the `@snapshots` line and either names `mountpoint` (the exact
+ * spelling the caller read) or is the pool's own line — so an unmounted or
+ * hand-edited pool (one written by `UUID=`) still matches. The two
+ * alternatives are tested in FILE ORDER, not own-line-first: a line at the
+ * mountpoint above the pool's own line answers first, as it always has.
+ */
+export function ahrPoolLineAt(text: string, name: string, mountpoint: string): MountEntry | undefined {
+  return parseFstab(text).find(e => !isAhrSnapshotsLine(e) && (e.mountpoint === mountpoint || isAhrPoolOwnLine(e, name)))
+}
+
+/**
  * The pool's OWN fstab line as stored, three-valued (cr.52s-a): `line` — the
  * active line whose spec is the pool's LV path; `none` — the file was read and
  * carries no such active line; `unreadable` — the file could not be read, which
@@ -163,7 +195,7 @@ export async function readAhrPoolLine(fstabPath: string, name: string): Promise<
     return { kind: 'unreadable', detail: read.reason }
   if (read.state === 'absent')
     return { kind: 'unreadable', detail: 'the file does not exist' }
-  const entry = parseFstab(read.text).find(e => isAhrPoolOwnLine(e, name) && !e.disabled)
+  const entry = ahrPoolActiveLine(read.text, name)
   return entry ? { kind: 'line', entry } : { kind: 'none' }
 }
 

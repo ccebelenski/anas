@@ -26,7 +26,7 @@ import { createConnection } from 'node:net'
 import { basename, dirname, join, normalize, resolve } from 'node:path'
 import { CIFS_CREDENTIAL_OPTION_KEYS, configPathKey, fstabOptionTokens, MountCifsSec, MountExtraOptions, MountNfsSec, nofailDefeatingOption, normalizeMountTarget, sameConfigPath } from '@anas/shared'
 import { classifyKind, effectiveMountAt, effectiveMounts, isIgnoredMount, optionsReadOnly, parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
-import { cifsAuthToken, cifsCredentialTokenScan, getMount, linesFor, mountLine, parseFstab, parseFstabDoc } from '../parsers/fstab.js'
+import { cifsAuthToken, cifsCredentialTokenScan, getMount, linesFor, mountLine, parseFstab, parseFstabDoc, referencesPath } from '../parsers/fstab.js'
 import { getArrays, parseMdadmConfDoc } from '../parsers/mdadm-conf.js'
 import { matchAhrArrayName } from '../parsers/mdadm-detail.js'
 import { PVE_STORAGE_CFG, readPveMountPathsStrict } from '../parsers/pve-storage.js'
@@ -883,9 +883,7 @@ export async function removeCredentialsFileIfUnreferenced(
   }
   if (realParent !== realDir)
     return `Credentials file '${path}' was left in place — it is not in the ANAS credentials directory ${credsDir}.`
-  const referenced = fstabText.includes(target) || fstabText.includes(path)
-    || parseFstab(fstabText).some(e => e.credentialsFile !== undefined && resolve(e.credentialsFile) === target)
-  if (referenced)
+  if (referencesPath(fstabText, path))
     return `Credentials file '${path}' was left in place — another /etc/fstab line still references it.`
   try {
     const st = await lstat(target)

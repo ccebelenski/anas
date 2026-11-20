@@ -1,4 +1,5 @@
 import type { CifsCredentialKeyKind, MountCifsOptions, MountCommonOptions, MountEntry, MountInlineCredentials, MountNfsOptions, MountOptions } from '@anas/shared'
+import { resolve } from 'node:path'
 import { cifsCredentialKeyKind, escapeFstabField, escapeFstabOptionValue, MountCifsCache, MountCifsSec, MountLookupCache, MountNfsProto, MountNfsSec, sameConfigPath, unescapeFstabField, X_ANAS_DISABLED_AUTOMOUNT_TOKEN, X_ANAS_DISABLED_KEPT_TOKEN, X_ANAS_DISABLED_TOKEN, X_SYSTEMD_AUTOMOUNT_TOKEN } from '@anas/shared'
 
 /** Recognized enum-value sets, mirrored from the shared schema (never drift). */
@@ -359,6 +360,20 @@ export function carriesAutomount(text: string, mountpoint: string): boolean {
   return false
 }
 
+/**
+ * Does `text` still REFERENCE `path`? One text-in query for "another line
+ * still names this file": the path as given and its resolved form, matched as
+ * SUBSTRINGS of the whole text, or an entry's `credentialsFile` resolving to
+ * the same path. The substring arms over-match on purpose and err toward
+ * KEEPING the file: a path that is a prefix of another line's path counts, and
+ * so does one named inside a comment.
+ */
+export function referencesPath(text: string, path: string): boolean {
+  const target = resolve(path)
+  return text.includes(target) || text.includes(path)
+    || parseFstab(text).some(e => e.credentialsFile !== undefined && resolve(e.credentialsFile) === target)
+}
+
 /** What {@link cifsCredentialTokenScan} reports about one line. */
 export interface CifsCredentialTokens {
   /** Index of the LAST honoured user token. */
@@ -482,6 +497,25 @@ export function removeExactMountLine(text: string, entry: MountEntry): string {
 export function hasExactMountLine(text: string, entry: MountEntry): boolean {
   const wanted = serializeMountLine(entry)
   return parseFstabDoc(text).some(l => isActiveLineMatching(l, wanted))
+}
+
+/**
+ * Does any line of `text` read exactly `wanted`? A RAW-line test, not an
+ * entry's: the line is compared as written, so a spelling the parser would
+ * not round-trip (an older form of the line) still matches.
+ */
+export function hasExactLine(text: string, wanted: string): boolean {
+  return text.split('\n').includes(wanted)
+}
+
+/** Replace EVERY line of `text` that reads exactly `from` with `to`; every other byte stays. */
+export function replaceExactLine(text: string, from: string, to: string): string {
+  return text.split('\n').map(l => (l === from ? to : l)).join('\n')
+}
+
+/** Remove EVERY line of `text` that reads exactly `line`; every other byte stays. */
+export function removeExactLine(text: string, line: string): string {
+  return text.split('\n').filter(l => l !== line).join('\n')
 }
 
 /**

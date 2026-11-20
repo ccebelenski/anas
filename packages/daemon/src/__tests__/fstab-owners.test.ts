@@ -32,10 +32,13 @@ interface OwnerRule {
 }
 
 const RULES: OwnerRule[] = [
-  { name: 'read', re: /(readFile|readFileSync|readConfig|readConfigOr)\([^)]*fstab/i, home: 'services/fstab-file.ts', message: 'reads the fstab itself: use readFstab or readFstabAbsentAsEmpty (services/fstab-file.ts)' },
-  { name: 'path', re: /(\?\?|\|\||=) '\/etc\/fstab'|process\.env\.ANAS_FSTAB_PATH/, home: 'services/fstab-file.ts', message: 'decides the fstab path: use configuredFstabPath()' },
+  { name: 'read', re: /(readFile|readFileSync|readConfig|readConfigOr|open|createReadStream)\([^)]*fstab/i, home: 'services/fstab-file.ts', message: 'reads the fstab itself: use readFstab or readFstabAbsentAsEmpty (services/fstab-file.ts)' },
+  { name: 'handle-read', re: /\.readFile\(/, home: 'services/fstab-file.ts', message: 'reads a file through a handle: the fstab is read by readFstab / readFstabAbsentAsEmpty (services/fstab-file.ts)' },
+  { name: 'path', re: /(\?\?|\|\||=) ["']\/etc\/fstab["']|process\.env\.ANAS_FSTAB_PATH|join\([^)]*["']fstab["']/, home: 'services/fstab-file.ts', message: 'decides the fstab path: use configuredFstabPath()' },
   { name: 'text', re: /serializeFstabDoc/, home: 'parsers/fstab.ts', message: 'edits the fstab document by hand: add or use a text-in, text-out function in parsers/fstab.ts' },
   { name: 'line', re: /parseFstabDoc\(/, home: 'parsers/fstab.ts', message: 'scans the fstab document for a line: use mountLine / linesFor (parsers/fstab.ts)' },
+  { name: 'handscan', re: /[A-Za-z_$]*[fF]stab[A-Za-z_$]*\.split\(/, home: 'parsers/fstab.ts', message: 'scans the fstab text line by line: use the line queries in parsers/fstab.ts (mountLine / linesFor / hasExactLine / replaceExactLine)' },
+  { name: 'write', re: /(writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream|copyFile|copyFileSync|rename|renameSync|writeFileAtomic)\([^)]*fstab/i, home: 'services/config-writer.ts', message: 'writes the fstab or its backup outside the config writer: edit through editConfig(fstabPath, edit), and a backup scrub through writeFileAtomic under withFileLock(fstabPath) (services/config-writer.ts)' },
 ]
 
 /**
@@ -53,6 +56,7 @@ interface AllowEntry {
 
 const ALLOW: AllowEntry[] = [
   { rule: 'path', file: 'server.ts', pattern: /const envFstabPath = process\.env\.ANAS_FSTAB_PATH/, max: 1, reason: 'server.ts asks whether the operator set a path, for mock seeding' },
+  { rule: 'write', file: 'server.ts', pattern: /copyFileSync\(join\(mountsFixtures, 'fstab-anas-managed'\), fstabPath\)/, max: 1, reason: 'server.ts seeds the mock-mode copy of the fstab once at startup — not an edit of the node\'s file' },
   { rule: 'line', file: 'services/mounts.ts', max: 1, reason: 'fstabLineFor returns the display line, the first that is not a `#` comment line — a different question from `mountLine`' },
 ]
 
@@ -149,14 +153,26 @@ describe('the fstab owners: no owned fact derived outside its owner', () => {
 describe('the scan proves each rule (and the comment fence) on planted files', () => {
   const root = mkdtempSync(join(tmpdir(), 'fstab-owners-'))
   writeFileSync(join(root, 'breaks-read.ts'), 'const text = await readFile(fstabPath, \'utf8\')\n')
+  writeFileSync(join(root, 'breaks-open.ts'), 'const fh = await open(fstabPath, \'r\')\n')
+  writeFileSync(join(root, 'breaks-handle.ts'), 'const text = await fh.readFile(\'utf8\')\n')
   writeFileSync(join(root, 'breaks-path.ts'), 'const fallback = opts.path ?? \'/etc/fstab\'\n')
+  writeFileSync(join(root, 'breaks-join.ts'), 'const p = join(\'/etc\', \'fstab\')\n')
+  writeFileSync(join(root, 'breaks-quote.ts'), 'const p = "/etc/fstab"\n')
   writeFileSync(join(root, 'breaks-text.ts'), 'const out = serializeFstabDoc(doc)\n')
   writeFileSync(join(root, 'breaks-line.ts'), 'const doc = parseFstabDoc(text)\n')
+  writeFileSync(join(root, 'breaks-scan.ts'), 'const lines = fstabText.split(\'\\n\')\n')
+  writeFileSync(join(root, 'breaks-write.ts'), 'await writeFileAtomic(configuredFstabPath(), next)\n')
   writeFileSync(join(root, 'commented.ts'), [
     '// const text = await readFile(fstabPath, \'utf8\')',
+    '// const fh = await open(fstabPath, \'r\')',
+    '// const text = await fh.readFile(\'utf8\')',
     '// const fallback = opts.path ?? \'/etc/fstab\'',
+    '// const p = join(\'/etc\', \'fstab\')',
+    '// const p = "/etc/fstab"',
     '// const out = serializeFstabDoc(doc)',
     '/* const doc = parseFstabDoc(text) */',
+    '// const lines = fstabText.split(\'\\n\')',
+    '// await writeFileAtomic(configuredFstabPath(), next)',
     'const nothing = 1',
     '',
   ].join('\n'))
@@ -165,10 +181,16 @@ describe('the scan proves each rule (and the comment fence) on planted files', (
 
   it('each planted file is reported once, under its own rule; the commented file is not reported', () => {
     assert.deepEqual(scan.hits.map(h => `${h.file} ${h.rule}`).sort(), [
+      'breaks-handle.ts handle-read',
+      'breaks-join.ts path',
       'breaks-line.ts line',
+      'breaks-open.ts read',
       'breaks-path.ts path',
+      'breaks-quote.ts path',
       'breaks-read.ts read',
+      'breaks-scan.ts handscan',
       'breaks-text.ts text',
+      'breaks-write.ts write',
     ])
   })
 

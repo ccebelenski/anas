@@ -134,6 +134,15 @@ export async function writeFileAtomic(path: string, data: string, opts: WriteAto
   }
 }
 
+/**
+ * The backup path the writer keeps beside a config file: `<path>.bak`. The ONE
+ * spelling of the suffix — the writer's backup copy and every reader or scrub
+ * of that copy ask here.
+ */
+export function backupPath(path: string): string {
+  return `${path}.bak`
+}
+
 /** Thrown when the file changed on disk between our read and write. */
 export class ConfigConflictError extends Error {
   constructor(public readonly path: string) {
@@ -188,7 +197,7 @@ export async function editConfig(
     // Back up the current file (only if it exists) before replacing it.
     try {
       await access(path, fsConstants.F_OK)
-      await copyFile(path, `${path}.bak`)
+      await copyFile(path, backupPath(path))
     }
     catch {
       // no existing file to back up (first write) — fine
