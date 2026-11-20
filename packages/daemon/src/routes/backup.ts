@@ -2689,7 +2689,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
           // A PBS that did not answer has no guard status (502); the job fails
           // with the route's own sentence.
           if (archiveNow.status === 502)
-            throw new Error(archiveNow.message)
+            throw new Error(`${archiveNow.message} Nothing was disabled and nothing was written; send the restore again once the repository answers.`)
           throw new GuardRefusalError({
             status: 404,
             code: 'NOT_FOUND',

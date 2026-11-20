@@ -2919,6 +2919,17 @@ describe('POST /v1/backup/restore — the whole-image LUN restore (backup2.7)', 
       assert.equal(mockOf().calls.some(c => c.command === SETFATTR), false, 'no restore mark was set')
     })
 
+    it('a PBS that stopped answering while it waited: the route\'s sentence, and it says nothing was disabled or written', async () => {
+      await serveAnas()
+      const job = await acceptedThenChange(body(), () => {
+        mockOf().prependFixture({ command: PBC, result: { stdout: '', stderr: 'pbs unreachable\n', exitCode: 1 } })
+      })
+      assert.equal(job.status, 'failed', JSON.stringify(job.result))
+      assert.match(job.error!.message, /^Could not read '.+' in repository 'pbs-main': .+ Nothing was disabled and nothing was written; send the restore again once the repository answers\.$/s)
+      assertNothingDestructive()
+      assert.equal(mockOf().calls.some(c => c.command === SETFATTR), false, 'no restore mark was set')
+    })
+
     it('an archive whose manifest size CHANGED while it waited: STATE_CHANGED naming both sizes, nothing disabled or written', async () => {
       await serveAnas()
       const grown = IMAGE_SIZE + 4096

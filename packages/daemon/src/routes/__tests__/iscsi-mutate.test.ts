@@ -2149,6 +2149,33 @@ describe('the iSCSI mutation routes — every gate before the job', () => {
       assert.match(res.body.error!.message, /no longer resolves/)
     })
 
+    it('"Also destroy" on an image that no longer resolves names the way out; a grow of the same LUN does not borrow it', async () => {
+      // Only the zvol is listed, so the image's path gets the real stat: nothing there.
+      process.env.ANAS_ISCSI_DEVICE_STAT = `${SERVED_ZVOL}=230:16`
+      const savedPresent = process.env.ANAS_ISCSI_BACKING_PRESENT
+      process.env.ANAS_ISCSI_BACKING_PRESENT = SERVED_IMAGE
+      try {
+        await serveAnas({ fileLun: SERVED_IMAGE })
+        resolveImageOnTank(mockOf())
+        const wayOut = ' Delete the LUN without "Also destroy" to drop it; that leaves whatever is at that path untouched.'
+        const res = await call('DELETE', `${targetUrl()}/luns/1?destroyBacking=true`)
+        assert.equal(res.statusCode, 409, JSON.stringify(res.body))
+        assert.equal(res.body.error!.reason, 'served-device-unknown')
+        assert.match(res.body.error!.message, /no longer resolves/)
+        assert.ok(res.body.error!.message.endsWith(wayOut), res.body.error!.message)
+        assert.equal(res.headers['x-anas-confirm-code'], undefined)
+        const grow = await call('PUT', `${targetUrl()}/luns/1`, { size: 8589934592 })
+        assert.equal(grow.body.error!.reason, 'served-device-unknown')
+        assert.ok(!grow.body.error!.message.includes('Also destroy'), grow.body.error!.message)
+      }
+      finally {
+        if (savedPresent === undefined)
+          delete process.env.ANAS_ISCSI_BACKING_PRESENT
+        else
+          process.env.ANAS_ISCSI_BACKING_PRESENT = savedPresent
+      }
+    })
+
     it('a write-cache change alone does not need the backing — it is not refused on a mismatch', async () => {
       process.env.ANAS_ISCSI_DEVICE_STAT = `${SERVED_ZVOL}=230:32`
       await serveAnas()
@@ -2890,7 +2917,7 @@ describe('the iSCSI mutation routes — every gate before the job', () => {
     // promises a removal `deleteIscsiLun` would not perform.
     const refusalSentence = `LUN 1 of '${ANAS_IQN}' is backed by ${SERVED_IMAGE}, which ANAS reports as 'foreign': `
       + `it is not a volume or an image file that ANAS can destroy. Delete the LUN without "Also destroy"; `
-      + `that removes the LUN and keeps the backing. This refusal has no confirm bypass.`
+      + `that removes the LUN and leaves whatever is at that path untouched. This refusal has no confirm bypass.`
 
     // The image's existence check answers "there" — the foreignness comes from
     // WHERE it sits, not from it being missing (an absent file would read

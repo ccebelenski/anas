@@ -606,17 +606,26 @@ export function imageRestoreGates(index: number): Gate<TargetObject>[] {
   return [saveableGate, foreignGate, lunExistsGate(index), backingRestorableGate(index), backingPresentGate(index)]
 }
 
+/** The way out every "Also destroy" refusal about an unseen device names. */
+const LUN_DELETE_KEEP_BACKING = 'Delete the LUN without "Also destroy" to drop it; that leaves whatever is at that path untouched.'
+
 /**
  * ident.2 (audit #8): a verb that acts on the backing object runs a ZFS verb on
  * the volume the PATH names (or unlinks the file at it), so that object must be
  * the one LIO serves.
  */
-function lunServedGate(deps: IscsiGuardDeps): Gate<LunObject> {
+function lunServedGate(deps: IscsiGuardDeps, unknownWayOut?: string): Gate<LunObject> {
   const served: Gate<LunObject> = async ({ state, lun }, reads) => {
     if (!lun)
       return null
-    const verdict = await servedVerdict(deps, reads, lun, state.ctx.live)
-    return verdict.refusal ? conflict(verdict.refusal) : null
+    const { refusal } = await servedVerdict(deps, reads, lun, state.ctx.live)
+    if (!refusal)
+      return null
+    // The mismatch sentences name their own way out; a device that could not
+    // be seen at all gets the door's (a refusal names what the operator can do).
+    return conflict(unknownWayOut && refusal.reason === 'served-device-unknown'
+      ? { ...refusal, message: `${refusal.message} ${unknownWayOut}` }
+      : refusal)
   }
   return served
 }
@@ -703,7 +712,7 @@ export function lunDeleteSpec(
       reason: 'backing-not-destroyable',
       message: `LUN ${index} of '${iqn}' is backed by ${lun.backingPath}, which ANAS reports as '${lun.kind}': `
         + `it is not a volume or an image file that ANAS can destroy. Delete the LUN without "Also destroy"; `
-        + `that removes the LUN and keeps the backing. This refusal has no confirm bypass.`,
+        + `that removes the LUN and leaves whatever is at that path untouched. This refusal has no confirm bypass.`,
     })
   }
 
@@ -746,7 +755,7 @@ export function lunDeleteSpec(
       foreignGate,
       lunExistsGate(index),
       sessions,
-      ...(destroyBacking ? [destroyable, shared, lunServedGate(deps), snapshots] : []),
+      ...(destroyBacking ? [destroyable, shared, lunServedGate(deps, LUN_DELETE_KEEP_BACKING), snapshots] : []),
     ],
     ...(opts.locks ? { locks: opts.locks } : {}),
   }
