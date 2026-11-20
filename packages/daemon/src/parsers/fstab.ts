@@ -225,6 +225,22 @@ export function addMount(text: string, entry: MountEntry): string {
   return serializeFstabDoc(doc)
 }
 
+/** The sentence for a mountpoint that already has a line: the create gate's refusal and the write's own last check say it one way. */
+export function mountAlreadyInFstab(mountpoint: string): string {
+  return `Mount '${mountpoint}' is already in /etc/fstab`
+}
+
+/**
+ * {@link addMount}, for a mountpoint that must not have a line yet: throws
+ * {@link mountAlreadyInFstab} when it has one (inside the config writer that
+ * leaves the file's bytes as they were).
+ */
+export function addNewMount(text: string, entry: MountEntry): string {
+  if (hasMount(text, entry.mountpoint))
+    throw new Error(mountAlreadyInFstab(entry.mountpoint))
+  return addMount(text, entry)
+}
+
 /**
  * Replace ONLY the line for `mountpoint` with a freshly serialized line. Every
  * other line is emitted unchanged. The line's inline trailing comment (if any)

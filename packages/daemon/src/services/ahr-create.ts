@@ -5,7 +5,7 @@ import type { AhrBandSlice } from './ahr-geometry.js'
 import type { AhrLayoutDisk } from './ahr-layout.js'
 import type { DiskIdentityCache } from './disk-identity-cache.js'
 import { join } from 'node:path'
-import { addMount, addMountOption, hasMount, removeMount } from '../parsers/fstab.js'
+import { addMount, addMountOption, addNewMount, removeMount } from '../parsers/fstab.js'
 import { mdadmDetailExportArgs, parseMdadmDetailExport } from '../parsers/mdadm-detail.js'
 import { ROLLED_BACK_MARKER } from './ahr-create-status.js'
 import { destroyAhrPool } from './ahr-destroy.js'
@@ -441,11 +441,7 @@ async function executeCreate(
   // --- Mountpoint + fstab persistence + mount (subvol=@data) -------------------
   updateProgress(`Mounting at ${mountpoint}`)
   const written = ahrFstabEntry(name, mountpoint, true)
-  await editConfig(opts.fstabPath, (current) => {
-    if (hasMount(current, mountpoint))
-      throw new Error(`Mount '${mountpoint}' is already in /etc/fstab`)
-    return addMount(current, written)
-  })
+  await editConfig(opts.fstabPath, current => addNewMount(current, written))
   ledger.fstabEntriesWritten.push(written)
   await run(executor, SYSTEMCTL, ['daemon-reload'])
   // cr.52r D3: the pool mounts DIRECTLY from the entry just written, through

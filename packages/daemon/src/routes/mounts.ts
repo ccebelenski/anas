@@ -12,7 +12,7 @@ import { join, resolve as resolvePath } from 'node:path'
 import { AbsolutePath, CreateMountRequest, DeleteMountQuery, MountCifsSec, MountNfsSec, MountStateRequest, MountTestRequest, normalizeMountTarget, sameConfigPath, UpdateMountRequest } from '@anas/shared'
 import { CommandTimeoutError } from '../executor/deadline.js'
 import { classifyKind, parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
-import { addMount, ANAS_MARKER, carriesAutomount, carriesInlineSecret, cifsCredentialTokenScan, directMountOptionArgs, disableMount, enableMount, getMount, hasExactLine, hasMount, isCifs, isNfs, linesFor, mountLine, removeExactLine, removeMount, replaceExactLine, replaceMount, serializeMountLine } from '../parsers/fstab.js'
+import { addNewMount, ANAS_MARKER, carriesAutomount, carriesInlineSecret, cifsCredentialTokenScan, directMountOptionArgs, disableMount, enableMount, getMount, hasExactLine, hasMount, isCifs, isNfs, linesFor, mountAlreadyInFstab, mountLine, removeExactLine, removeMount, replaceExactLine, replaceMount, serializeMountLine } from '../parsers/fstab.js'
 import { PVE_STORAGE_CFG, readPveMountPathsStrict, readPveTerritoryClaims, readZfsMountpoints } from '../parsers/pve-storage.js'
 import { guardCheck, guardConfirm, guarded, GuardRefusalError, mountClaim, sendRefusal } from '../safety/guard.js'
 import { ahrMountBase } from '../services/ahr-paths.js'
@@ -820,7 +820,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
             : null
         },
         async s => hasMount(s.fstabText, s.mountpoint)
-          ? { status: 409, code: 'CONFLICT', message: `Mount '${s.mountpoint}' is already in /etc/fstab` }
+          ? { status: 409, code: 'CONFLICT', message: mountAlreadyInFstab(s.mountpoint) }
           : null,
       ],
       locks: async () => [mountClaim(normalizeMountpointPath(mp))],
@@ -1073,11 +1073,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
           }
           if (req.persistent) {
             updateProgress('Writing /etc/fstab entry')
-            await editConfig(fstabPath, (current) => {
-              if (hasMount(current, req.mountpoint))
-                throw new Error(`Mount '${req.mountpoint}' is already in /etc/fstab`)
-              return addMount(current, entry)
-            })
+            await editConfig(fstabPath, current => addNewMount(current, entry))
           }
         }
         catch (err) {
