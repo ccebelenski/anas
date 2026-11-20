@@ -2,7 +2,7 @@ import type { AhrPool, AhrPoolTelemetry, DiskTelemetry } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import type { DiskstatsCounters } from '../parsers/diskstats.js'
 import { diskstatsToIoStats, parseDiskstats } from '../parsers/diskstats.js'
-import { dmName, readAhrPools } from './ahr-topology.js'
+import { dmName, readAhrTopology } from './ahr-topology.js'
 
 /**
  * AHR I/O telemetry sampler (story 11.15, AHR-DESIGN §10).
@@ -149,7 +149,7 @@ export async function collectAhrTelemetry(
       return []
     const prev = parseDiskstats(prevText)
     const cur = parseDiskstats(curText)
-    const pools = await readAhrPools(executor, mdadmConfPath)
+    const pools = (await readAhrTopology(executor, mdadmConfPath)).pools
     if (pools.length === 0)
       return []
     const out: AhrPoolTelemetry[] = []

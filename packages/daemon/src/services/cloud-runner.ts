@@ -3,6 +3,7 @@ import type { DeadlineOptions } from '../executor/deadline.js'
 import type { CommandExecutor, SpawnedChild } from '../executor/types.js'
 import type { FindmntNode } from '../parsers/findmnt.js'
 import type { SubvolumeLstat } from './access-walk.js'
+import type { AhrTopology } from './ahr-topology.js'
 import type { BackupSnapshotOptions, TakenSnapshot } from './backup-snapshots.js'
 import type { RcloneConfigPaths } from './rclone-config.js'
 import { readdir, stat } from 'node:fs/promises'
@@ -10,7 +11,7 @@ import { posix } from 'node:path'
 import { CLOUD_STATS_INTERVAL_SECS, isPathWithin } from '@anas/shared'
 import { btrfsSubvolListArgs } from '../parsers/btrfs-subvol-list.js'
 import { confirmedSubvolumesBelowMount } from './access-walk.js'
-import { readAhrPools } from './ahr-topology.js'
+import { readAhrTopology } from './ahr-topology.js'
 import { deriveConsistency, readConsistencyFacts } from './backup-consistency.js'
 import { snapshotRoot } from './backup-expansion.js'
 import {
@@ -308,7 +309,7 @@ export async function readExcludedNested(
   executor: CommandExecutor,
   real: string,
   consistency: BackupArchiveConsistency,
-  facts: { mounts: Map<string, FindmntNode>, ahrPools: AhrPool[] },
+  facts: { mounts: Map<string, FindmntNode>, ahr: AhrTopology | null },
   /** The subvolume confirmation's lstat (review R2); a test serves its own. */
   lstat?: SubvolumeLstat,
 ): Promise<{ excluded: { path: string, name: string }[], problem: string | null }> {
@@ -345,7 +346,7 @@ export async function readExcludedNested(
     }
   }
   else if (consistency.backend === 'ahr' && consistency.target) {
-    const pool = facts.ahrPools.find(p => p.name === consistency.target)
+    const pool = facts.ahr?.pools.find(p => p.name === consistency.target)
     if (!pool)
       return { excluded: [], problem: `AHR pool '${consistency.target}' is no longer resolvable` }
     let listed
@@ -407,7 +408,7 @@ export async function readCloudSourceView(
       nestedUnknown = `the nested-filesystem scan of ${real} could not run: ${err instanceof Error ? err.message : String(err)}`
     }
   }
-  const facts = await readConsistencyFacts(executor, readAhrPools, consistencyOptions)
+  const facts = await readConsistencyFacts(executor, readAhrTopology, consistencyOptions)
   const consistency = deriveConsistency(real, facts, source)
   const snapshot = consistency.consistency === 'snapshot' && !!consistency.target
   let excluded: { path: string, name: string }[] = []
@@ -436,7 +437,7 @@ export async function readCloudSourceView(
     excludedUnknown,
     unexcludable,
     excludes: snapshot ? nestedFilesystemExcludes(real, excluded.map(e => e.path)) : [],
-    ahrPools: facts.ahrPools,
+    ahrPools: facts.ahr?.pools ?? [],
   }
 }
 

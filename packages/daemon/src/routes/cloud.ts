@@ -42,7 +42,7 @@ import { listSections, parseRcloneConf } from '../parsers/rclone-conf.js'
 import { directFromClientRefusal, TASK_RUNNER_USER } from '../runner-poll.js'
 import { ConfirmStore } from '../safety/confirm.js'
 import { guardCheck, guardConfirm, guarded, GuardRefusalError, sendRefusal, sourcePathsMoved, taskClaim, unheldClaimsRefusal } from '../safety/guard.js'
-import { readAhrPools } from '../services/ahr-topology.js'
+import { readAhrTopology } from '../services/ahr-topology.js'
 import { notifyCloudRun } from '../services/cloud-notify.js'
 import { checkPreviewSource, cloudPreviewDeps, PreviewRefusal, runPreview } from '../services/cloud-preview.js'
 import { describeChange, describeTasks, destinationChanges, tasksReachingRemote } from '../services/cloud-retarget.js'
@@ -1510,7 +1510,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
     // hold (the source edited onto another filesystem while the run waited).
     const sourceTask = direct ? await readTask(systemdDir, name) : null
     const source = sourceTask
-      ? await pathSourceClaims(executor, [sourceTask.source], readAhrPools)
+      ? await pathSourceClaims(executor, [sourceTask.source], readAhrTopology)
       : { claims: [], unlocked: [], unread: [], resolved: new Map() }
     // cr.41 (§4.2 task key, cr.33b constraint): ONLY the DIRECT run holds the
     // task's key — shared — because it is the one that reads the task and does
@@ -1573,7 +1573,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
           // recompute: a read that succeeds now is not that path having moved.
           // An EDITED path is another path, and still recomputed.
           const routeUnread = new Set(source.unread)
-          const needed = await pathSourceClaims(executor, [task.source].filter(p => !routeUnread.has(p)), readAhrPools)
+          const needed = await pathSourceClaims(executor, [task.source].filter(p => !routeUnread.has(p)), readAhrTopology)
           const moved = unheldClaimsRefusal(
             `Cloud sync task '${name}'`,
             sourcePathsMoved({ name: 'source', plural: false }, sourceTask ? [sourceTask.source] : [], [task.source]),

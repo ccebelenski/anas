@@ -1,3 +1,5 @@
+import type { AhrPool } from '@anas/shared'
+import type { AhrTopology } from '../ahr-topology.js'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -27,6 +29,16 @@ export function loadFixture(name: string): string {
 
 export function ok(stdout: string) {
   return { stdout, stderr: '', exitCode: 0 }
+}
+
+/** A minimal READABLE AHR topology carrying just the pools a classification asks about (ahr.r1 step 3 — the iSCSI ownership input is the topology). */
+export function ahrTopologyOf(pools: [name: string, mountpoint: string][]): AhrTopology {
+  return {
+    pools: pools.map(([name, mountpoint]) => ({ name, mountpoint } as unknown as AhrPool)),
+    unreadable: [],
+    strays: [],
+    mountsKnown: true,
+  }
 }
 
 /** The stage-0 phase-A pool `ahr0`, healthy and mounted. */
@@ -79,7 +91,7 @@ export function rawRows(fixture: string, key: 'vg' | 'lv' | 'pv'): Record<string
   return JSON.parse(loadFixture(fixture)).report[0][key] as Record<string, string>[]
 }
 
-function twoPoolFindmnt(): string {
+export function twoPoolFindmnt(): string {
   const table = JSON.parse(loadFixture('findmnt-ahr0.json')) as { filesystems: Record<string, string>[] }
   const poolFs = table.filesystems.find(fs => fs.target.startsWith('/mnt/anas-ahr/'))
   if (poolFs === undefined)

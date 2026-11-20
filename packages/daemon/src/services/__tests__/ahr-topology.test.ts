@@ -1,3 +1,5 @@
+import type { AhrPool } from '@anas/shared'
+import type { AhrTopology, AhrUnreadablePool } from '../ahr-topology.js'
 import assert from 'node:assert/strict'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -9,8 +11,8 @@ import { LVS_ARGS, PVS_ARGS, VGS_ARGS } from '../../parsers/lvm-report.js'
 import { mdadmDetailExportArgs } from '../../parsers/mdadm-detail.js'
 import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
 import { isPvUnderSized, PV_UNDERSIZE_MARGIN_BYTES } from '../ahr-layout.js'
-import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS, ahrPoolHolding, ahrPoolNamed, AhrPoolUnreadableError, ahrTopologyPoolMountedAt, AhrTopologyUnreadableError, allAhrPools, buildAhrPoolBriefs, buildAhrWarnings, readAhrPools, readAhrTopology, withExpansionIntent } from '../ahr-topology.js'
-import { detailFails, healthyExecutor, loadFixture, noAhrArrayExecutor, ok, rawRows, TWO_POOL_CONF, TWO_POOL_INJECTED, twoPoolExecutor } from './ahr-test-support.js'
+import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS, ahrPoolHolding, ahrPoolNamed, AhrPoolUnreadableError, ahrTopologyPoolHolding, ahrTopologyPoolMountedAt, AhrTopologyUnreadableError, allAhrPools, buildAhrPoolBriefs, buildAhrWarnings, readAhrPools, readAhrTopology, withExpansionIntent } from '../ahr-topology.js'
+import { detailFails, healthyExecutor, loadFixture, noAhrArrayExecutor, ok, rawRows, TWO_POOL_CONF, TWO_POOL_INJECTED, twoPoolExecutor, twoPoolFindmnt } from './ahr-test-support.js'
 
 const HOT1 = 'scsi-0QEMU_QEMU_HARDDISK_ANAS_HOT1'
 const HOT2 = 'scsi-0QEMU_QEMU_HARDDISK_ANAS_HOT2'
@@ -1215,6 +1217,34 @@ describe('ahrPoolHolding — the deepest mountpoint holds', () => {
   })
 })
 
+describe('ahrTopologyPoolHolding — the pool holding a path, or that it cannot be told (step 3, D2)', () => {
+  const pool = (name: string, mountpoint: string): AhrPool => ({ name, mountpoint } as AhrPool)
+  const record = (name: string, mountpoint: string | null): AhrUnreadablePool => ({ name, mountpoint } as unknown as AhrUnreadablePool)
+  const topology = (pools: AhrPool[], unreadable: AhrUnreadablePool[], mountsKnown = true): AhrTopology => ({ pools, unreadable, strays: [], mountsKnown })
+
+  it('a readable pool holds a path under its mount', () => {
+    const t = topology([pool('ahr0', '/mnt/anas-ahr/ahr0')], [])
+    assert.deepEqual(ahrTopologyPoolHolding('/mnt/anas-ahr/ahr0/x', t), { kind: 'pool', pool: t.pools[0] })
+  })
+
+  it('a record NESTED below a readable pool is the deepest holder — unknown, never the ancestor', () => {
+    const t = topology([pool('ahr0', '/mnt/anas-ahr/ahr0')], [record('bulk', '/mnt/anas-ahr/ahr0/bulk')])
+    assert.deepEqual(ahrTopologyPoolHolding('/mnt/anas-ahr/ahr0/bulk/x', t), { kind: 'unknown' })
+    // A path the record does not cover is still the readable pool's.
+    assert.deepEqual(ahrTopologyPoolHolding('/mnt/anas-ahr/ahr0/x', t), { kind: 'pool', pool: t.pools[0] })
+  })
+
+  it('a path on no pool is unknown while anything is unreadable, and none only when nothing is', () => {
+    assert.deepEqual(ahrTopologyPoolHolding('/srv/x', topology([], [record('bulk', '/mnt/anas-ahr/bulk')])), { kind: 'unknown' })
+    assert.deepEqual(ahrTopologyPoolHolding('/srv/x', topology([], [])), { kind: 'none' })
+  })
+
+  it('an unread mount table leaves a record without a mountpoint able to be anywhere — unknown', () => {
+    const t = topology([pool('ahr0', '/mnt/anas-ahr/ahr0')], [record('bulk', null)], false)
+    assert.deepEqual(ahrTopologyPoolHolding('/mnt/anas-ahr/ahr0/x', t), { kind: 'unknown' })
+  })
+})
+
 // ---- ahr.r1 step 5 — readAhrTopology, the per-pool door ---------------------
 // Two ANAS pools in one mdstat: healthyExecutor's `ahr0` plus a second pool
 // `bulk` (one band md125 = bulk-r1, one PV, one LV, mounted) and a foreign
@@ -1268,6 +1298,18 @@ describe('readAhrTopology — the per-pool door (ahr.r1 step 5)', () => {
       err.message,
       'AHR pool \'bulk\' could not be read: mdadm --detail --export /dev/md125 exited 1 (mdadm: cannot open /dev/md125: injected by the w2b node pass), and /dev/md125 is in its volume group. Every AHR pool that is listed was read in full. Run mdadm --detail /dev/md125 on the node to see the array, then refresh.',
     )
+    // The SAME builders' shorter form: the list's tail is absent, nothing
+    // else differs (ahr.r1 step 3).
+    assert.equal(
+      err.summary,
+      'AHR pool \'bulk\' could not be read: mdadm --detail --export /dev/md125 exited 1 (mdadm: cannot open /dev/md125: injected by the w2b node pass), and /dev/md125 is in its volume group.',
+    )
+    assert.ok(err.message.startsWith(err.summary))
+  })
+
+  it('a plain topology-wide error\'s summary IS its message — there is no list tail to drop', () => {
+    const err = new AhrTopologyUnreadableError('cat /proc/mdstat', 1, 'cat: /proc/mdstat: EACCES')
+    assert.equal(err.summary, err.message)
   })
 
   it('the sentence for cause unknown-pv: a PV of its VG that no read accounts for', async () => {
@@ -1398,9 +1440,9 @@ describe('readAhrTopology — the per-pool door (ahr.r1 step 5)', () => {
 
   it('ahrTopologyPoolMountedAt: a held pool mounted here throws instead of answering null', async () => {
     const t = await readAhrTopology(twoPoolExecutor('md125'), confPath)
-    assert.equal(ahrTopologyPoolMountedAt(t, '/mnt/anas-ahr/ahr0'), t.pools[0])
-    assert.throws(() => ahrTopologyPoolMountedAt(t, '/mnt/anas-ahr/bulk'), AhrPoolUnreadableError)
-    assert.equal(ahrTopologyPoolMountedAt(t, '/mnt/elsewhere'), null)
+    assert.equal(ahrTopologyPoolMountedAt(t, { target: '/mnt/anas-ahr/ahr0', source: '/dev/mapper/ahr0-ahr0--vol' }), t.pools[0])
+    assert.throws(() => ahrTopologyPoolMountedAt(t, { target: '/mnt/anas-ahr/bulk', source: '/dev/mapper/bulk-bulk--vol' }), AhrPoolUnreadableError)
+    assert.equal(ahrTopologyPoolMountedAt(t, { target: '/mnt/elsewhere', source: '/dev/sdz9' }), null)
   })
 
   // ---- ahr.r1 step 2 — the helpers' fail-closed edges (probe 2's cases) ----
@@ -1417,14 +1459,17 @@ describe('readAhrTopology — the per-pool door (ahr.r1 step 5)', () => {
       assert.ok(err instanceof AhrTopologyUnreadableError)
       assert.equal(err instanceof AhrPoolUnreadableError, false)
       assert.equal(err.command, 'mdadm --detail --export /dev/md40')
+      // The stray's SUMMARY is its first sentence; the message adds the list's tail.
+      assert.equal(err.summary, 'The md array /dev/md40 could not be read: mdadm --detail --export /dev/md40 exited 1 (mdadm: cannot open /dev/md40: injected by the w2b node pass).')
+      assert.ok(err.message.startsWith(err.summary))
       return true
     })
   })
 
   it('a stray is not "nothing mounted here" either — a built pool\'s mount answers, any other mount throws the stray\'s error', async () => {
     const t = await readAhrTopology(twoPoolExecutor('md40'), confPath)
-    assert.equal(ahrTopologyPoolMountedAt(t, t.pools[0]!.mountpoint), t.pools[0])
-    assert.throws(() => ahrTopologyPoolMountedAt(t, '/mnt/anas-ahr/tank'), (err: unknown) => {
+    assert.equal(ahrTopologyPoolMountedAt(t, { target: t.pools[0]!.mountpoint, source: '/dev/mapper/ahr0-ahr0--vol' }), t.pools[0])
+    assert.throws(() => ahrTopologyPoolMountedAt(t, { target: '/mnt/anas-ahr/tank', source: '/dev/sdz9' }), (err: unknown) => {
       assert.ok(err instanceof AhrTopologyUnreadableError)
       assert.equal(err.command, 'mdadm --detail --export /dev/md40')
       return true
@@ -1433,8 +1478,8 @@ describe('readAhrTopology — the per-pool door (ahr.r1 step 5)', () => {
 
   it('D4: mount spelling is configPathKey — a trailing slash names the same mount', async () => {
     const t = await readAhrTopology(twoPoolExecutor('md125'), confPath)
-    assert.throws(() => ahrTopologyPoolMountedAt(t, '/mnt/anas-ahr/bulk/'), AhrPoolUnreadableError)
-    assert.equal(ahrTopologyPoolMountedAt(t, '/mnt/anas-ahr/ahr0/'), t.pools[0])
+    assert.throws(() => ahrTopologyPoolMountedAt(t, { target: '/mnt/anas-ahr/bulk/', source: '/dev/mapper/bulk-bulk--vol' }), AhrPoolUnreadableError)
+    assert.equal(ahrTopologyPoolMountedAt(t, { target: '/mnt/anas-ahr/ahr0/', source: '/dev/mapper/ahr0-ahr0--vol' }), t.pools[0])
   })
 
   it('D5: a mount table that could not be read is UNKNOWN, not "not mounted" — every mount refuses', async () => {
@@ -1444,12 +1489,48 @@ describe('readAhrTopology — the per-pool door (ahr.r1 step 5)', () => {
     assert.equal(t.mountsKnown, false)
     assert.equal(t.unreadable[0].mountpoint, null)
     // The held pool's mount is unknown, so no mount can be called clear of it.
-    assert.throws(() => ahrTopologyPoolMountedAt(t, '/mnt/anas-ahr/bulk'), AhrPoolUnreadableError)
-    assert.throws(() => ahrTopologyPoolMountedAt(t, '/mnt/somewhere-else'), AhrPoolUnreadableError)
+    assert.throws(() => ahrTopologyPoolMountedAt(t, { target: '/mnt/anas-ahr/bulk', source: '/dev/mapper/bulk-bulk--vol' }), AhrPoolUnreadableError)
+    assert.throws(() => ahrTopologyPoolMountedAt(t, { target: '/mnt/somewhere-else', source: '/dev/sdz9' }), AhrPoolUnreadableError)
     // A readable pool's own mount still answers while the table was read.
     const readable = await readAhrTopology(twoPoolExecutor(''), confPath)
     assert.equal(readable.mountsKnown, true)
-    assert.equal(ahrTopologyPoolMountedAt(readable, '/mnt/anas-ahr/bulk'), readable.pools[1])
+    assert.equal(ahrTopologyPoolMountedAt(readable, { target: '/mnt/anas-ahr/bulk', source: '/dev/mapper/bulk-bulk--vol' }), readable.pools[1])
+  })
+
+  // ---- ahr.r1 step 3 (D1) — a mount belongs to the pool whose VOLUME it is --
+
+  /** The two-pool table with a mount of bulk's volume at another target (W8/W9). */
+  function withBind(first: boolean): string {
+    const table = JSON.parse(twoPoolFindmnt()) as { filesystems: Record<string, unknown>[] }
+    const bind = { target: '/srv/bulkbind', source: '/dev/mapper/bulk-bulk--vol[/share]', fstype: 'btrfs', options: 'rw,subvol=/' }
+    const own = { target: '/mnt/anas-ahr/bulk', source: '/dev/mapper/bulk-bulk--vol', fstype: 'btrfs', options: 'rw,subvol=/' }
+    table.filesystems = table.filesystems.filter(f => f.target !== '/mnt/anas-ahr/bulk')
+    table.filesystems.push(...(first ? [bind, own] : [own, bind]))
+    return JSON.stringify(table)
+  }
+
+  it('W8: a bind mount of an unreadable pool\'s volume is that pool\'s, whatever its target', async () => {
+    const mock = twoPoolExecutor('md125')
+    mock.prependFixture({ command: '/usr/bin/findmnt', args: AHR_FINDMNT_ARGS, result: ok(withBind(false)) })
+    const t = await readAhrTopology(mock, confPath)
+    assert.equal(t.unreadable[0]!.name, 'bulk')
+    assert.equal(t.unreadable[0]!.mountpoint, '/mnt/anas-ahr/bulk')
+    // The target names no unreadable pool; the SOURCE does.
+    assert.throws(() => ahrTopologyPoolMountedAt(t, { target: '/srv/bulkbind', source: '/dev/mapper/bulk-bulk--vol[/share]' }), AhrPoolUnreadableError)
+    // A mount whose source is no record's volume and whose target no record
+    // holds is still provably clear.
+    assert.equal(ahrTopologyPoolMountedAt(t, { target: '/srv/bulkbind', source: '/dev/sdz9' }), null)
+  })
+
+  it('W9: a bind mount listed BEFORE the pool mount — both the bind and the pool\'s own mount refuse', async () => {
+    const mock = twoPoolExecutor('md125')
+    mock.prependFixture({ command: '/usr/bin/findmnt', args: AHR_FINDMNT_ARGS, result: ok(withBind(true)) })
+    const t = await readAhrTopology(mock, confPath)
+    // The FIRST mount of the volume is the recorded mountpoint...
+    assert.equal(t.unreadable[0]!.mountpoint, '/srv/bulkbind')
+    // ...but the pool's OWN mount is still recognised by its source.
+    assert.throws(() => ahrTopologyPoolMountedAt(t, { target: '/mnt/anas-ahr/bulk', source: '/dev/mapper/bulk-bulk--vol' }), AhrPoolUnreadableError)
+    assert.throws(() => ahrTopologyPoolMountedAt(t, { target: '/srv/bulkbind', source: '/dev/mapper/bulk-bulk--vol[/share]' }), AhrPoolUnreadableError)
   })
 
   it('no readable AHR array and one unread: the per-pool door reaches the shared reads', async () => {

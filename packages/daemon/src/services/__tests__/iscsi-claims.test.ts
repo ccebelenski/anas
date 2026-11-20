@@ -14,6 +14,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { claimsFromState } from '../iscsi-mutate.js'
 import { buildIscsiTargets } from '../iscsi.js'
+import { ahrTopologyOf } from './ahr-test-support.js'
 import { contextOf } from './lio-model.js'
 
 const IQN = 'iqn.2026-08.nas.anas:claims'
@@ -62,7 +63,7 @@ describe('claimsFromState — a saved LUN missing live holds its backing and say
       backstores: [backstore],
       luns: [{ iqn: IQN, tag: 1, index: 0, backstore: 'img', plugin: 'fileio' }],
     }, BASE)
-    ctx.inputs.ahrMountpoints = new Map([['ahr1', '/mnt/ahr1']])
+    ctx.inputs.ahrTopology = ahrTopologyOf([['ahr1', '/mnt/ahr1']])
     ctx.backing.set(IMG, { exists: false, size: null })
     const claims = await claimsOf(ctx)
     assert.equal(claims.length, 2)

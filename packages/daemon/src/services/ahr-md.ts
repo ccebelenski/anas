@@ -38,14 +38,22 @@ export function firstStderrLine(stderr: string): string {
  * honestly "no pools" and never throw this.
  */
 export class AhrTopologyUnreadableError extends Error {
+  /**
+   * The sentence WITHOUT a list's tail: per-pool and stray subclasses override
+   * it with the shorter text a backup verdict or a lock refusal can carry (the
+   * topology-wide class's summary IS its message).
+   */
+  summary: string
   constructor(
     /** The command whose non-zero exit made the topology unreadable — names what could not be read. */
     readonly command: string,
     readonly exitCode: number,
     readonly stderr: string,
   ) {
-    super(`the AHR topology could not be read (${command} exited ${exitCode}: ${firstStderrLine(stderr)})`)
+    const text = `the AHR topology could not be read (${command} exited ${exitCode}: ${firstStderrLine(stderr)})`
+    super(text)
     this.name = 'AhrTopologyUnreadableError'
+    this.summary = text
   }
 }
 

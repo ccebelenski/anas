@@ -295,6 +295,8 @@ interface PoolVolumeLocation {
   lvName: string
   /** null = no mount in what the mount read saw. An unreadable table is the CALLER's fact to report (it holds findmnt's exit), not this helper's. */
   mount: FindmntNode | null
+  /** The volume's SOURCE spellings (the mapper path and `/dev/<pool>/<lv>`) — a mount whose source is one of these is this pool's volume. */
+  sources: readonly string[]
 }
 
 /**
@@ -311,6 +313,7 @@ function ahrPoolVolumeLocation(pool: string, lvs: LvmLv[], mounts: FindmntNode[]
     ?? lvs.find(l => l.vgName === pool)
   const lvName = lv?.name ?? `${pool}-vol`
   const mapperPath = `/dev/mapper/${dmName(pool, lvName)}`
+  const sources = [mapperPath, `/dev/${pool}/${lvName}`] as const
   // findmnt appends the mounted subvolume to a btrfs source
   // (`…-vol[/@data]`) — an exact `source === mapperPath` match MISSES every
   // §12 subvol-layout pool and falls through to the options-less lsblk
@@ -319,11 +322,11 @@ function ahrPoolVolumeLocation(pool: string, lvs: LvmLv[], mounts: FindmntNode[]
   // A daemon-run `mount -c` (cr.52r's fd-pinned direct mount) records the LV
   // path AS GIVEN — `/dev/<vg>/<lv>`, never canonicalised to the mapper name
   // (stunt node, 2026-10-17) — so both spellings name the pool's mount.
-  const mount = mounts.find(m => [mapperPath, `/dev/${pool}/${lvName}`].includes(stripSubvolSuffix(m.source)))
+  const mount = mounts.find(m => sources.includes(stripSubvolSuffix(m.source)))
     ?? (lsblk.lvmByDmName.get(dmName(pool, lvName))?.mountpoint
       ? { target: lsblk.lvmByDmName.get(dmName(pool, lvName))!.mountpoint!, source: mapperPath, fstype: 'btrfs', options: '' }
       : null)
-  return { lv, lvName, mount }
+  return { lv, lvName, mount, sources }
 }
 
 /**
@@ -552,19 +555,25 @@ export class AhrPoolUnreadableError extends AhrTopologyUnreadableError {
     /** The pool this refusal is about — the name its door was asked for. */
     readonly pool: string,
     message: string,
+    /** The shorter text (no list tail) a backup verdict or a lock refusal carries. */
+    summary: string,
     /** The named array's own error — the fields every existing catch reads. */
     unreadError: AhrTopologyUnreadableError,
   ) {
     super(unreadError.command, unreadError.exitCode, unreadError.stderr)
     this.name = 'AhrPoolUnreadableError'
     this.message = message
+    this.summary = summary
   }
 }
 
 /**
- * The operator sentence for one unreadable pool, and the array it names. The
- * ONLY reader of a hold's `cause` and `known`: every caller carries the
- * finished `message` and nothing branches on the cause again.
+ * The operator sentence for one unreadable pool, and the array it names — in
+ * two forms from the SAME builders: `message` (the pool LIST's, with the tail
+ * that names the refresh) and `summary` (the same sentence without the tail,
+ * for a backup verdict or a lock refusal, which have no list). The ONLY reader
+ * of a hold's `cause` and `known`: every caller carries the finished text and
+ * nothing branches on the cause again.
  */
 function unreadablePoolSentence(
   pool: string,
@@ -572,7 +581,7 @@ function unreadablePoolSentence(
   cause: UnreadHoldCause,
   pvKernelName: string | null,
   unread: UnreadMdArray[],
-): { message: string, named: UnreadMdArray } {
+): { message: string, summary: string, named: UnreadMdArray } {
   const pvArray = cause === 'pv' && pvKernelName !== null
     ? unread.find(u => u.mdstat.kernelName === pvKernelName)
     : undefined
@@ -597,8 +606,11 @@ function unreadablePoolSentence(
       break
   }
   const subject = known ? `AHR pool '${pool}'` : `The volume group '${pool}' may be an AHR pool that`
+  const summary = `${subject} could not be read: ${what}, and ${clause}.`
+  // The list's tail is the pool LIST's to say; a backup verdict or a lock
+  // refusal carries only the summary (same builders, not a string cut).
   const tail = `Every AHR pool that is listed was read in full. Run mdadm --detail ${md} on the node to see the array, then refresh.`
-  return { message: `${subject} could not be read: ${what}, and ${clause}. ${tail}`, named }
+  return { message: `${summary} ${tail}`, summary, named }
 }
 
 /**
@@ -613,6 +625,8 @@ export class AhrConfUnreadableError extends AhrTopologyUnreadableError {
     this.name = 'AhrConfUnreadableError'
     const arrays = unread.map(u => `/dev/${u.mdstat.kernelName}`).join(', ')
     this.message = `the AHR topology could not be read: ${path} could not be read (${reason}), and the md arrays ${arrays} could not be detailed, so the pins that would place them in their pools are unknown. Make ${path} readable, then refresh.`
+    // A whole-topology failure: its summary is its message, like the base class.
+    this.summary = this.message
   }
 }
 
@@ -629,6 +643,8 @@ export interface AhrUnreadablePool {
   unread: UnreadMdArray[]
   /** Its mount from {@link ahrPoolVolumeLocation}; null = not mounted, or UNKNOWN when {@link AhrTopology.mountsKnown} is false. */
   mountpoint: string | null
+  /** The volume's source spellings (the mapper path and `/dev/<pool>/<lv>`) — a mount whose source is one of these is this pool's, whatever its target. */
+  volumeSources: readonly string[]
   /** This pool's own refusal — what {@link ahrPoolNamed} throws for it. */
   error: AhrPoolUnreadableError
 }
@@ -659,10 +675,16 @@ export function allAhrPools(topology: AhrTopology): AhrPool[] {
   return topology.pools
 }
 
-/** The sentence for an unread array no pool explains (a stray). Only reached when no pool is unreadable, so every listed pool was built. */
+/** The sentence WITHOUT the list's tail for an unread array no pool explains (a stray) — see {@link strayArraySentence}. */
+function strayArraySummary(stray: UnreadMdArray): string {
+  const dev = `/dev/${stray.mdstat.kernelName}`
+  return `The md array ${dev} could not be read: ${stray.error.command} exited ${stray.error.exitCode} (${firstStderrLine(stray.error.stderr)}).`
+}
+
+/** The sentence for an unread array no pool explains (a stray): the summary + the pool LIST's tail (same builder). Only reached when no pool is unreadable, so every listed pool was built. */
 function strayArraySentence(stray: UnreadMdArray): string {
   const dev = `/dev/${stray.mdstat.kernelName}`
-  return `The md array ${dev} could not be read: ${stray.error.command} exited ${stray.error.exitCode} (${firstStderrLine(stray.error.stderr)}). `
+  return `${strayArraySummary(stray)} `
     + `No AHR pool's volume group or mdadm.conf pin points at it, so every AHR pool that is listed was read in full; `
     + `if a pool is missing from the list, this array may belong to it. Run mdadm --detail ${dev} on the node to see the array, then refresh.`
 }
@@ -670,6 +692,7 @@ function strayArraySentence(stray: UnreadMdArray): string {
 /** A stray's refusal for a door asked by name or by mount: the stray's own sentence, never the topology-wide one (the topology WAS read). */
 function strayError(stray: UnreadMdArray): AhrTopologyUnreadableError {
   const err = new AhrTopologyUnreadableError(stray.error.command, stray.error.exitCode, stray.error.stderr)
+  err.summary = strayArraySummary(stray)
   err.message = strayArraySentence(stray)
   return err
 }
@@ -693,14 +716,20 @@ export function ahrPoolNamed(topology: AhrTopology, name: string): AhrPool | nul
 }
 
 /**
- * The pool mounted at exactly `mount`, with {@link ahrPoolNamed}'s fail-closed
- * rule: an unreadable pool mounted here THROWS, and while the mount table is
- * unknown so does every mount. Mounts compare by {@link configPathKey}. The
- * backup-side twin {@link ahrPoolMountedAt} stays as it is.
+ * The pool whose mount is `mount`, with {@link ahrPoolNamed}'s fail-closed
+ * rule: a mount on an unreadable pool's VOLUME throws that pool's error, and
+ * while the mount table is unknown so does every mount. A mount belongs to
+ * the pool whose volume it is, whatever its TARGET — a bind mount or a second
+ * subvolume of an unreadable record's volume is that record's too (step 3,
+ * D1). Targets compare by {@link configPathKey}, sources by
+ * {@link stripSubvolSuffix}. Answers null only for a mount PROVEN on no
+ * unreadable record's volume.
  */
-export function ahrTopologyPoolMountedAt(topology: AhrTopology, mount: string): AhrPool | null {
-  const key = configPathKey(mount)
-  const held = topology.unreadable.find(u => u.mountpoint !== null && configPathKey(u.mountpoint) === key)
+export function ahrTopologyPoolMountedAt(topology: AhrTopology, mount: { target: string, source: string }): AhrPool | null {
+  const key = configPathKey(mount.target)
+  const source = stripSubvolSuffix(mount.source)
+  const held = topology.unreadable.find(u =>
+    (u.mountpoint !== null && configPathKey(u.mountpoint) === key) || u.volumeSources.includes(source))
   if (held !== undefined)
     throw held.error
   const unknownMount = topology.mountsKnown ? undefined : topology.unreadable.find(u => u.mountpoint === null)
@@ -1416,14 +1445,16 @@ export async function readAhrPools(executor: CommandExecutor, mdadmConfPath?: st
  * builder's location rule, and its own sentence.
  */
 function unreadPoolRecord(poolName: string, holder: UnreadHolder, lvs: LvmLv[], mounts: FindmntNode[], lsblk: LsblkIndex): AhrUnreadablePool {
-  const { message, named } = unreadablePoolSentence(poolName, holder.known, holder.cause, holder.pvKernelName, holder.unread)
+  const { message, summary, named } = unreadablePoolSentence(poolName, holder.known, holder.cause, holder.pvKernelName, holder.unread)
+  const location = ahrPoolVolumeLocation(poolName, lvs, mounts, lsblk)
   return {
     name: poolName,
     known: holder.known,
     cause: holder.cause,
     unread: holder.unread,
-    mountpoint: ahrPoolVolumeLocation(poolName, lvs, mounts, lsblk).mount?.target ?? null,
-    error: new AhrPoolUnreadableError(poolName, message, named.error),
+    mountpoint: location.mount?.target ?? null,
+    volumeSources: location.sources,
+    error: new AhrPoolUnreadableError(poolName, message, summary, named.error),
   }
 }
 
@@ -1453,6 +1484,42 @@ export function ahrPoolHolding<T extends { name: string, mountpoint: string }>(p
     }
   }
   return best
+}
+
+/** "Which pool holds this path" over a whole topology — see {@link ahrTopologyPoolHolding}. */
+export type AhrPathHolder
+  = | { kind: 'pool', pool: AhrPool }
+    | { kind: 'unknown' }
+    | { kind: 'none' }
+
+/**
+ * The pool holding `path`, or that it cannot be told (ahr.r1 step 3, D2) — the
+ * ONE path-to-pool answer for a consumer that must not take a throw.
+ *
+ * The candidates are the readable pools AND every unreadable record that has a
+ * mountpoint; the deepest mount wins ({@link ahrPoolHolding}'s rule, not a
+ * second one). A record at the deepest mark — or a record with NO mountpoint
+ * while the mount table was not read (it could be mounted anywhere, over a
+ * readable ancestor too) — is `unknown`, never the readable ancestor's pool.
+ * With no holder at all, any unreadable record or stray still leaves the path
+ * unattributable (`unknown`); only a topology with nothing unreadable can
+ * prove `none`.
+ */
+export function ahrTopologyPoolHolding(path: string, topology: AhrTopology): AhrPathHolder {
+  const candidates: { name: string, mountpoint: string, pool: AhrPool | null }[] = [
+    ...topology.pools.map(pool => ({ name: pool.name, mountpoint: pool.mountpoint, pool: pool as AhrPool | null })),
+    ...topology.unreadable.filter(u => u.mountpoint !== null).map(u => ({ name: u.name, mountpoint: u.mountpoint!, pool: null })),
+  ]
+  const best = ahrPoolHolding(path, candidates)
+  // An unread mount table leaves a record with no mountpoint free to be
+  // mounted anywhere — over the deepest readable pool too. Unknown wins.
+  if (!topology.mountsKnown && topology.unreadable.some(u => u.mountpoint === null))
+    return { kind: 'unknown' }
+  if (best === null)
+    return ahrTopologyHasUnreadable(topology) ? { kind: 'unknown' } : { kind: 'none' }
+  if (best.pool === null)
+    return { kind: 'unknown' }
+  return { kind: 'pool', pool: best.pool }
 }
 
 // --- Dashboard warnings (story 11.10, AHR-DESIGN §10) ------------------------
@@ -1727,11 +1794,22 @@ export function buildAhrCapacityWarnings(briefs: AhrPoolBrief[]): DashboardWarni
 }
 
 /**
+ * Whether the read could not clear some pool or stray array — THE one spelling
+ * of "is anything unreadable" every consumer asks (the entries list, the
+ * iSCSI ownership inputs, {@link ahrTopologyPoolHolding}).
+ */
+export function ahrTopologyHasUnreadable(topology: AhrTopology): boolean {
+  return topology.unreadable.length > 0 || topology.strays.length > 0
+}
+
+/**
  * What the read could not clear, for a door to print: one entry per unreadable
  * pool, then one per stray array (`pool: null`). THE one list — the pool list,
  * the dashboard and the panel all say these sentences and no door builds its own.
  */
 export function ahrUnreadableEntries(topology: AhrTopology): AhrUnreadable[] {
+  if (!ahrTopologyHasUnreadable(topology))
+    return []
   return [
     ...topology.unreadable.map(u => ({ pool: u.name, message: u.error.message })),
     ...topology.strays.map(s => ({ pool: null, message: strayArraySentence(s) })),

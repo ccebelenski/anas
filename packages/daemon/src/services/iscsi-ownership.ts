@@ -49,9 +49,10 @@
 import type { IscsiLunKind, IscsiOwnershipTag, PveOwnership, PveStorageRef, SystemPoolFacts } from '@anas/shared'
 import type { FindmntNode } from '../parsers/findmnt.js'
 import type { ZfsMountpoint } from '../parsers/pve-storage.js'
+import type { AhrTopology } from './ahr-topology.js'
 import { configPathKey, isAnasIqn, ZVOL_PATH_PREFIX, zvolDatasetFromPath } from '@anas/shared'
 import { matchMountpoint } from '../parsers/pve-storage.js'
-import { ahrPoolHolding } from './ahr-topology.js'
+import { ahrTopologyPoolHolding } from './ahr-topology.js'
 import { ownershipWithFallback } from './pve-footprint.js'
 
 /** What ANAS knows about the storage a LUN's backing object sits on. */
@@ -132,15 +133,19 @@ export interface OwnershipInputs {
    */
   findmntNodes?: FindmntNode[] | null
   /**
-   * cr4 (D-11): the AHR pool topology read FAILED (it was attempted because a
-   * file LUN resolved onto no ZFS dataset, and `readAhrPools` threw). A file
-   * that matched neither a ZFS dataset nor an AHR mountpoint is then UNKNOWN —
-   * it could be on an AHR pool ANAS manages, so it is never a positive
-   * "foreign". Absent/false = the topology was not needed, or it read.
+   * cr4 (D-11): the AHR pool topology could not be READ (it was attempted
+   * because a file LUN resolved onto no ZFS dataset, and the read threw). A
+   * file that matched neither a ZFS dataset nor an AHR mountpoint is then
+   * UNKNOWN — it could be on an AHR pool ANAS manages, so it is never a
+   * positive "foreign". Absent/false = the topology was not needed.
    */
   ahrUnreadable?: boolean
-  /** AHR pool mountpoints (`name -> mountpoint`); an AHR pool's only block kind is a file. */
-  ahrMountpoints?: Map<string, string>
+  /**
+   * The AHR topology when the read SUCCEEDED — {@link ahrTopologyPoolHolding}
+   * answers from it over the readable pools AND every unreadable record. Absent
+   * when the topology was not needed, or the read threw ({@link ahrUnreadable}).
+   */
+  ahrTopology?: AhrTopology
   /**
    * Boot facts per imported pool (`readSystemPoolFacts()`), for the
    * system/boot-tree rule of the footprint predicate. `null` (or omitted — a
@@ -285,14 +290,15 @@ export function classifyBacking(
     }
   }
 
-  // AHR's only block object is a file on its btrfs volume, so an AHR pool
-  // mountpoint is as much "ANAS-managed storage" as a ZFS dataset is. When
-  // pool mountpoints nest, the deepest holder wins (ahrPoolHolding owns that
-  // rule); the answer keeps the slash-stripped spelling it always carried.
-  if (inputs.ahrMountpoints) {
-    const best = ahrPoolHolding(devPath, Array.from(inputs.ahrMountpoints, ([name, mountpoint]) => ({ name, mountpoint })))
-    if (best)
-      return { kind: 'file', pool: best.name, dataset: null, mountpoint: configPathKey(best.mountpoint), pveOwned: false, pveOwnership: null, pveGuestVolume: false }
+  // AHR's only block object is a file on its btrfs volume, so a pool's
+  // mountpoint is ANAS-managed storage. The owner query weighs the readable
+  // pools AND every unreadable record: a record at the deepest mark is unknown.
+  if (inputs.ahrTopology) {
+    const held = ahrTopologyPoolHolding(devPath, inputs.ahrTopology)
+    if (held.kind === 'pool')
+      return { kind: 'file', pool: held.pool.name, dataset: null, mountpoint: configPathKey(held.pool.mountpoint), pveOwned: false, pveOwnership: null, pveGuestVolume: false }
+    if (held.kind === 'unknown')
+      return { ...unmatched, backingUnreadable: 'ahr' }
   }
 
   // cr3: with the mountpoint table unreadable, "no dataset matched" proves

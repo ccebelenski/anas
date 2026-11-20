@@ -1,11 +1,11 @@
-import type { AhrPool } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import type { LockClaim } from '../jobs/locks.js'
+import type { AhrTopology } from './ahr-topology.js'
 import { posix } from 'node:path'
 import { zvolDatasetFromPath } from '@anas/shared'
 import { ahrPoolClaims, insideGuardDoor, LockClaimsUnreadableError, mountClaim, zfsDatasetClaims } from '../safety/guard.js'
 import { readPoolGuid } from '../safety/stable-id.js'
-import { readFilesystemFacts, sourceFilesystemOf } from './backup-consistency.js'
+import { ahrPoolAtMount, readFilesystemFacts, sourceFilesystemOf } from './backup-consistency.js'
 import { normalizeMountpointPath } from './mounts.js'
 import { normalizePath } from './nested-filesystems.js'
 import { boundedRealpathRun } from './source-guard.js'
@@ -128,11 +128,11 @@ export function ahrSourceClaims(pool: string, vgUuid: string | null | undefined)
 export async function pathSourceClaims(
   executor: CommandExecutor,
   paths: readonly string[],
-  readAhrPools: (executor: CommandExecutor) => Promise<AhrPool[]>,
+  readAhrTopology: (executor: CommandExecutor) => Promise<AhrTopology>,
 ): Promise<SourceClaims> {
   if (paths.length === 0)
     return { claims: [], unlocked: [], unread: [], resolved: new Map() }
-  const facts = await readFilesystemFacts(executor, readAhrPools)
+  const facts = await readFilesystemFacts(executor, readAhrTopology)
   // cr3.backup M3: resolved through the ONE bounded resolver the source guard
   // uses (a child under `timeout -s KILL`), never node's in-process realpath —
   // a source on a dead hard NFS mount answers "as written" in seconds instead
@@ -158,10 +158,16 @@ export async function pathSourceClaims(
         throw new LockClaimsUnreadableError(`the mount table could not be read (${facts.mountsUnreadable}), so the filesystem ${path} lives on cannot be locked`)
       unread.push(path)
     }
-    const ahrUnread = facts.ahrUnreadable === true && fs?.kind === 'other' && facts.mounts.get(fs.mountpoint)?.fstype === 'btrfs'
-    if (ahrUnread) {
-      if (failClosed)
-        throw new LockClaimsUnreadableError(`the AHR topology could not be read (${facts.ahrUnreadableReason ?? 'unreadable'}), so it is unknown whether the btrfs filesystem ${path} lives on is an ANAS AHR pool to lock`)
+    const btrfsNode = fs?.kind === 'other' ? facts.mounts.get(fs.mountpoint) : undefined
+    const btrfsMount = btrfsNode?.fstype === 'btrfs' ? btrfsNode : null
+    const ahrUnread = btrfsMount === null ? null : ahrPoolAtMount(facts, btrfsMount)
+    const ahrUnknown = ahrUnread?.kind === 'unreadable' ? ahrUnread : null
+    if (ahrUnknown) {
+      if (failClosed) {
+        throw new LockClaimsUnreadableError(ahrUnknown.wholeTopology
+          ? `the AHR topology could not be read (${ahrUnknown.reason}), so it is unknown whether the btrfs filesystem ${path} lives on is an ANAS AHR pool to lock`
+          : `it is unknown whether the btrfs filesystem ${path} lives on is an ANAS AHR pool to lock. ${ahrUnknown.reason}`)
+      }
       unread.push(path)
     }
     if (!fs) {
@@ -175,7 +181,7 @@ export async function pathSourceClaims(
     // no `ahr:` key, and says so, exactly like the mount-table failure: the
     // btrfs mount might be ANAS's, and an `ahr:` key it should have held would
     // have made a destroy accepted beside the run wait for it.
-    if (ahrUnread) {
+    if (ahrUnknown) {
       unlocked.push(`${path}: no lock on the source - the AHR topology could not be read, so it is unknown whether the filesystem is an ANAS AHR pool`)
     }
     if (fs.kind === 'zfs')

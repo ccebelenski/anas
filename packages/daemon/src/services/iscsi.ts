@@ -42,7 +42,7 @@ import { join } from 'node:path'
 import { anasTargetName, portalKey } from '@anas/shared'
 import { findBackstore, LIO_SAVECONFIG_PATH, readLioSaveconfigState } from '../parsers/lio-saveconfig.js'
 import { PVE_STORAGE_CFG, readPveStorages, readZfsMountpointsFull } from '../parsers/pve-storage.js'
-import { readAhrPools } from './ahr-topology.js'
+import { ahrTopologyHasUnreadable, readAhrTopology } from './ahr-topology.js'
 import { filesystemOf } from './backup-consistency.js'
 import { CONFIGFS_TARGET_ROOT, normalizePlugin, readConfigfs } from './iscsi-configfs.js'
 import { classifyBacking, deriveOwnership } from './iscsi-ownership.js'
@@ -437,10 +437,14 @@ export async function readIscsiContext(
   })
   if (needsAhr) {
     try {
-      const pools = await readAhrPools(executor)
-      inputs.ahrMountpoints = new Map(
-        pools.filter(p => p.mountpoint.length > 0).map(p => [p.name, p.mountpoint]),
-      )
+      const topology = await readAhrTopology(executor)
+      // The whole topology rides in: the owner query weighs the readable pools
+      // AND every unreadable record that has a mountpoint (ahr.r1 step 3, D2).
+      inputs.ahrTopology = topology
+      // A pool (or a stray array) this read could not clear leaves some file
+      // LUN's owner unknown — never "foreign".
+      if (ahrTopologyHasUnreadable(topology))
+        inputs.ahrUnreadable = true
     }
     catch {
       // The AHR topology could not be read. A file LUN that matched no ZFS

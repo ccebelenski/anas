@@ -1,13 +1,19 @@
 import type { AhrPool, PveStorageRef, SystemPoolFacts } from '@anas/shared'
+import type { CommandExecutor } from '../../executor/types.js'
+import type { AhrTopology } from '../ahr-topology.js'
 import type { ConsistencyFacts } from '../backup-consistency.js'
 import assert from 'node:assert/strict'
-import { describe, it } from 'node:test'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { after, before, describe, it } from 'node:test'
 import { MockExecutor } from '../../executor/mock.js'
 import { mdadmDetailExportArgs } from '../../parsers/mdadm-detail.js'
 import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
-import { readAhrPools } from '../ahr-topology.js'
+import { readAhrTopology } from '../ahr-topology.js'
 import { deriveArchiveConsistency, deriveConsistency, filesystemOf, isZvolConsistency, readConsistencyFacts } from '../backup-consistency.js'
 import { mountIndex } from '../nested-filesystems.js'
+import { twoPoolExecutor, twoPoolFindmnt } from './ahr-test-support.js'
 
 /**
  * backup2.3 — the DERIVED per-source consistency matrix.
@@ -20,6 +26,25 @@ import { mountIndex } from '../nested-filesystems.js'
  */
 
 const FINDMNT = '/usr/bin/findmnt'
+
+/**
+ * ahr.r1 step 3 — the tests that reach the REAL `readAhrTopology` bind it to a
+ * conf path of their OWN (an empty temp file: "no pins"), so no sentence pin
+ * depends on whether the HOST has an /etc/mdadm/mdadm.conf.
+ */
+let confDir: string
+let confPath: string
+before(async () => {
+  confDir = await mkdtemp(join(tmpdir(), 'ahr-consistency-'))
+  confPath = join(confDir, 'mdadm.conf')
+  await writeFile(confPath, '')
+})
+after(async () => {
+  await rm(confDir, { recursive: true, force: true })
+})
+function readTopology(executor: CommandExecutor): Promise<AhrTopology> {
+  return readAhrTopology(executor, confPath)
+}
 
 /** A findmnt tree covering the whole matrix in one table. */
 const TABLE = JSON.stringify({
@@ -56,12 +81,15 @@ function pool(name: string, mountpoint: string, subvolLayout: boolean, mounted =
   return { name, mountpoint, subvolLayout, mounted } as unknown as AhrPool
 }
 
+/** A readable topology of exactly these pools (no unreadable pool, no stray). */
+const topologyOf = (pools: AhrPool[]) => ({ pools, unreadable: [], strays: [], mountsKnown: true })
+
 const FACTS: ConsistencyFacts = {
   mounts: mountIndex(TABLE),
-  ahrPools: [
+  ahr: topologyOf([
     pool('ahr1', '/mnt/ahr1', true),
     pool('ahrflat', '/mnt/ahrflat', false),
-  ],
+  ]),
   storagesUnavailable: false,
   // pvepool.1 — the PVE footprint refs the predicate judges each source's own
   // dataset by. `pvepool` carries a BARE zfspool storage (the pool root is the
@@ -162,7 +190,7 @@ describe('backup consistency derivation (backup2.3)', () => {
   })
 
   it('an UNMOUNTED AHR pool is live, not a snapshot claim', () => {
-    const facts = { ...FACTS, ahrPools: [pool('ahr1', '/mnt/ahr1', true, false)] }
+    const facts = { ...FACTS, ahr: topologyOf([pool('ahr1', '/mnt/ahr1', true, false)]) }
     const c = deriveConsistency('/mnt/ahr1/share', facts)
     assert.equal(c.consistency, 'live')
     assert.match(c.reason, /not mounted/)
@@ -195,7 +223,7 @@ describe('backup consistency derivation (backup2.3)', () => {
   })
 
   it('an unreadable mount table derives LIVE and says the derivation could not see the system', () => {
-    const c = deriveConsistency('/tank/media', { mounts: new Map(), ahrPools: [], pveStorages: new Map(), storagesUnavailable: false })
+    const c = deriveConsistency('/tank/media', { mounts: new Map(), ahr: topologyOf([]), pveStorages: new Map(), storagesUnavailable: false })
     assert.equal(c.consistency, 'live')
     assert.match(c.reason, /mount table could not be read/)
   })
@@ -214,7 +242,7 @@ describe('backup consistency derivation (backup2.3)', () => {
     // The boot probe (pvepool.1) fails open on these fixtures — no system facts.
     mock.addFixture({ command: '/usr/sbin/zpool', args: ['get', '-H', '-o', 'name,value', 'bootfs'], result: { stdout: '', stderr: '', exitCode: 0 } })
     mock.addFixture({ command: FINDMNT, args: ['-n', '-o', 'SOURCE,FSTYPE', '/'], result: { stdout: '', stderr: '', exitCode: 1 } })
-    const facts = await readConsistencyFacts(mock, async () => FACTS.ahrPools, { pveStorageCfg: '/nonexistent/storage.cfg' })
+    const facts = await readConsistencyFacts(mock, async () => FACTS.ahr!, { pveStorageCfg: '/nonexistent/storage.cfg' })
     assert.ok(facts.mounts.size > 0)
     // storage.cfg is a FILE read (fail-open), so no path is ever stat'ed; the
     // executor calls are the mount table, the footprint's own mountpoint read
@@ -231,25 +259,40 @@ describe('backup consistency derivation (backup2.3)', () => {
     const facts = await readConsistencyFacts(mock, async () => {
       throw new Error('lvm is unhappy')
     })
-    assert.deepEqual(facts.ahrPools, [])
-    // cr.33c F1: the facts SAY the AHR read failed — a btrfs pool with no
+    assert.equal(facts.ahr, null)
+    // cr.33c F1: the facts SAY the AHR read threw — a btrfs pool with no
     // topology degrades to live, not a crash, and the reason names the
     // unreadable topology instead of claiming "not an ANAS AHR pool".
-    assert.equal(facts.ahrUnreadable, true)
     const c = deriveConsistency('/mnt/ahr1', facts)
     assert.equal(c.consistency, 'live')
     assert.match(c.reason, /the AHR topology could not be read/)
     // The same facts object answered a MOUNTED anas pool before (the readable
     // twin: a Readable-but-empty AHR list is "no pools", never "unreadable").
-    const readable = await readConsistencyFacts(new MockExecutor(), async () => [])
-    assert.equal(readable.ahrUnreadable, false)
+    const readable = await readConsistencyFacts(new MockExecutor(), async () => topologyOf([]))
+    assert.notEqual(readable.ahr, null)
   })
 
-  it('cr.33d — a NON-ZERO `--detail` exit (D12 mode A) reaches ahrUnreadable too: the btrfs reason is the honest one, never "not an ANAS AHR pool"', async () => {
+  it('cr.33d — a NON-ZERO `--detail` exit with the shared reads answering is a PER-POOL unread: the reason is the honest per-pool summary, never "not an ANAS AHR pool"', async () => {
+    // D3 (ahr.r1 step 3): serve the shared reads so the failed detail is what
+    // the topology sees — bulk unreadable, everything else read.
+    const mock = twoPoolExecutor('md125')
+    mock.addFixture({ command: FINDMNT, args: ['--json'], result: { stdout: twoPoolFindmnt(), stderr: '', exitCode: 0 } })
+    const facts = await readConsistencyFacts(mock, readTopology, { pveStorageCfg: '/nonexistent/storage.cfg' })
+    assert.notEqual(facts.ahr, null)
+    assert.equal(facts.ahr!.unreadable[0]!.name, 'bulk')
+    const c = deriveConsistency('/mnt/anas-ahr/bulk/share', facts)
+    assert.equal(c.consistency, 'live')
+    assert.match(c.reason, /could not confirm or rule out as an AHR pool, so the backup is live\. The volume group 'bulk' may be an AHR pool that could not be read: mdadm --detail --export \/dev\/md125 exited 1 \(mdadm: cannot open \/dev\/md125: injected by the w2b node pass\), and \/dev\/md125 is in its volume group\.$/)
+    assert.doesNotMatch(c.reason, /not an ANAS AHR pool/)
+    assert.doesNotMatch(c.reason, /read in full/)
+  })
+
+  it('cr.33d — a FAILED lsblk is the WHOLE topology, and the btrfs reason says the topology could not be read', async () => {
+    // The pre-step-3 world proved only this: with no shared fixtures, lsblk
+    // (and LVM) cannot answer, so the failure is topology-WIDE — not the
+    // per-pool sentence its old name claimed.
     const mock = new MockExecutor()
     mock.addFixture({ command: FINDMNT, args: ['--json'], result: { stdout: TABLE, stderr: '', exitCode: 0 } })
-    // The real readAhrPools with a node whose mdstat answers but whose single
-    // array's `mdadm --detail --export` EXITS 1 (the node-proved shape).
     mock.addFixture({ command: '/usr/bin/cat', args: MDSTAT_CAT_ARGS, result: {
       stdout: 'Personalities : [raid1]\nmd127 : active raid1 sde1[1] sdd1[0]\n      1047552 blocks super 1.2 [2/2] [UU]\n\nunused devices: <none>\n',
       stderr: '',
@@ -260,9 +303,8 @@ describe('backup consistency derivation (backup2.3)', () => {
       stderr: 'mdadm: cannot open /dev/md127: injected by the w2b node pass',
       exitCode: 1,
     } })
-    const facts = await readConsistencyFacts(mock, readAhrPools, { pveStorageCfg: '/nonexistent/storage.cfg' })
-    assert.equal(facts.ahrUnreadable, true)
-    assert.deepEqual(facts.ahrPools, [])
+    const facts = await readConsistencyFacts(mock, readTopology, { pveStorageCfg: '/nonexistent/storage.cfg' })
+    assert.equal(facts.ahr, null)
     const c = deriveConsistency('/mnt/ahr1', facts)
     assert.equal(c.consistency, 'live')
     assert.match(c.reason, /the AHR topology could not be read/)
@@ -278,7 +320,7 @@ describe('backup consistency derivation (backup2.3)', () => {
     const out = await deriveArchiveConsistency(
       mock,
       [{ path: '/tank/media' }, { path: '/mnt/nas/x' }, { path: '/mnt/ahr1' }],
-      async () => FACTS.ahrPools,
+      async () => FACTS.ahr!,
     )
     assert.deepEqual(out.map(c => c.consistency), ['snapshot', 'live', 'snapshot'])
     // One mount table + the footprint's own mountpoint read (review fix 5) —
@@ -429,5 +471,91 @@ describe('backup consistency derivation — block sources (backup2.4)', () => {
     assert.equal(isZvolConsistency(deriveConsistency('/dev/zvol/tank/vol1', FACTS)), true)
     assert.equal(isZvolConsistency(deriveConsistency('/tank/media', FACTS)), false)
     assert.equal(isZvolConsistency(deriveConsistency('/dev/sdb', FACTS)), false)
+  })
+})
+
+/**
+ * ahr.r1 step 2 — a pool the read could clear answers exactly as on a healthy
+ * node while a DIFFERENT pool (or a stray array) is unreadable. Built on the
+ * shared two-pool world (ahr0 + bulk) so the route tests cannot differ.
+ */
+describe('ahr.r1 step 2 — a readable pool is judged as on a healthy node beside an unread one', () => {
+  const PVELESS = { pveStorages: new Map(), storagesUnavailable: false }
+  /** The two-pool table, plus any extra btrfs mount a case needs. */
+  function mountsWith(extra: { target: string, source: string }[] = []) {
+    const table = JSON.parse(twoPoolFindmnt()) as { filesystems: Record<string, unknown>[] }
+    for (const e of extra)
+      table.filesystems.push({ target: e.target, source: e.source, fstype: 'btrfs', options: 'rw,subvol=/' })
+    return mountIndex(JSON.stringify(table))
+  }
+  /** The fixture pools are flat; the snapshot verdict needs the @data layout. */
+  function withLayout(t: AhrTopology): AhrTopology {
+    return { ...t, pools: t.pools.map(p => ({ ...p, subvolLayout: true })) }
+  }
+  const AHR0 = '/mnt/anas-ahr/ahr0/share'
+  const BULK = '/mnt/anas-ahr/bulk/share'
+
+  it('with bulk unreadable, a path on ahr0 is SNAPSHOT — exactly as with nothing unread', async () => {
+    const mounts = mountsWith()
+    const healthy = withLayout(await readTopology(twoPoolExecutor('')))
+    const bulkUnread = withLayout(await readTopology(twoPoolExecutor('md125')))
+    const c = deriveConsistency(AHR0, { mounts, ahr: bulkUnread, ...PVELESS })
+    assert.equal(c.consistency, 'snapshot')
+    assert.equal(c.backend, 'ahr')
+    assert.equal(c.target, 'ahr0')
+    assert.deepEqual(c, deriveConsistency(AHR0, { mounts, ahr: healthy, ...PVELESS }))
+  })
+
+  it('with bulk unreadable, a path on bulk is LIVE naming the pool that could not be read', async () => {
+    const mounts = mountsWith()
+    const bulkUnread = await readTopology(twoPoolExecutor('md125'))
+    const c = deriveConsistency(BULK, { mounts, ahr: bulkUnread, ...PVELESS })
+    assert.equal(c.consistency, 'live')
+    // The SUMMARY ends the sentence: a backup verdict has no pool list to
+    // point at, so the list's tail must not ride along (ahr.r1 step 3).
+    assert.match(c.reason, /could not confirm or rule out as an AHR pool, so the backup is live\. The volume group 'bulk' may be an AHR pool that could not be read: mdadm --detail --export \/dev\/md125 exited 1 \(mdadm: cannot open \/dev\/md125: injected by the w2b node pass\), and \/dev\/md125 is in its volume group\.$/)
+    assert.doesNotMatch(c.reason, /read in full/)
+  })
+
+  it('D1: a bind mount of an unreadable pool\'s volume is that pool\'s, whatever its target', async () => {
+    // W8: bulk's volume is ALSO bind-mounted at /srv/bulkbind. The mount's
+    // TARGET names no pool; its SOURCE is bulk's volume, so the honest reason
+    // is the per-pool one — never "not an ANAS AHR pool".
+    const mounts = mountsWith([{ target: '/srv/bulkbind', source: '/dev/mapper/bulk-bulk--vol[/share]' }])
+    const bulkUnread = await readTopology(twoPoolExecutor('md125'))
+    const c = deriveConsistency('/srv/bulkbind/x', { mounts, ahr: bulkUnread, ...PVELESS })
+    assert.equal(c.consistency, 'live')
+    assert.match(c.reason, /could not confirm or rule out as an AHR pool, so the backup is live\. The volume group 'bulk' may be an AHR pool that could not be read:/)
+    assert.doesNotMatch(c.reason, /not an ANAS AHR pool/)
+    assert.doesNotMatch(c.reason, /read in full/)
+  })
+
+  it('with bulk unreadable, a btrfs mount that is neither pool is still "not an ANAS AHR pool"', async () => {
+    const mounts = mountsWith([{ target: '/mnt/otherbtrfs', source: '/dev/sdz9' }])
+    const c = deriveConsistency('/mnt/otherbtrfs/x', { mounts, ahr: await readTopology(twoPoolExecutor('md125')), ...PVELESS })
+    assert.equal(c.consistency, 'live')
+    assert.match(c.reason, /not an ANAS AHR pool/)
+  })
+
+  it('with a STRAY instead of bulk, both pools answer healthy and a third mount says the stray may be it', async () => {
+    const mounts = mountsWith([{ target: '/mnt/otherbtrfs', source: '/dev/sdz9' }])
+    const stray = await readTopology(twoPoolExecutor('md40'))
+    const healthy = withLayout(await readTopology(twoPoolExecutor('')))
+    const laidOut = withLayout(stray)
+    assert.deepEqual(deriveConsistency(AHR0, { mounts, ahr: laidOut, ...PVELESS }), deriveConsistency(AHR0, { mounts, ahr: healthy, ...PVELESS }))
+    assert.deepEqual(deriveConsistency(BULK, { mounts, ahr: laidOut, ...PVELESS }), deriveConsistency(BULK, { mounts, ahr: healthy, ...PVELESS }))
+    const third = deriveConsistency('/mnt/otherbtrfs/x', { mounts, ahr: stray, ...PVELESS })
+    assert.equal(third.consistency, 'live')
+    // The stray's SUMMARY, without the pool list's tail.
+    assert.match(third.reason, /could not confirm or rule out as an AHR pool, so the backup is live\. The md array \/dev\/md40 could not be read: mdadm --detail --export \/dev\/md40 exited 1 \(mdadm: cannot open \/dev\/md40: injected by the w2b node pass\)\.$/)
+    assert.doesNotMatch(third.reason, /read in full/)
+  })
+
+  it('with the WHOLE topology unreadable, both paths keep the existing sentence', () => {
+    const mounts = mountsWith()
+    for (const p of [AHR0, BULK]) {
+      const c = deriveConsistency(p, { mounts, ahr: null, ...PVELESS })
+      assert.equal(c.reason, `${p} is on a btrfs filesystem (${mounts.get(p.startsWith('/mnt/anas-ahr/ahr0') ? '/mnt/anas-ahr/ahr0' : '/mnt/anas-ahr/bulk')!.source}) and the AHR topology could not be read, so it cannot be told whether it is an ANAS AHR pool - the backup is live`)
+    }
   })
 })

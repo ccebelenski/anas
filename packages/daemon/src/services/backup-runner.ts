@@ -18,7 +18,7 @@ import { lookup } from 'node:dns/promises'
 import { createConnection, isIP } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
 import { archiveSpecType, effectiveArchiveKind, effectiveIncludeNested, hasControlChars } from '@anas/shared'
-import { readAhrPools } from './ahr-topology.js'
+import { readAhrTopology } from './ahr-topology.js'
 import { deriveConsistency, isZvolConsistency, readConsistencyFacts } from './backup-consistency.js'
 import { planExpansion } from './backup-expansion.js'
 import { backupTargetLine } from './backup-notify.js'
@@ -856,7 +856,7 @@ export async function runBackup(
   // plus the live AHR topology. Read once for the whole task; both probes fail
   // open to `live` with a stated reason, so a derivation that cannot see the
   // system NEVER claims a snapshot it did not take.
-  const facts = await readConsistencyFacts(executor, readAhrPools, deps.consistencyOptions ?? {})
+  const facts = await readConsistencyFacts(executor, readAhrTopology, deps.consistencyOptions ?? {})
   // cr.64b2-iii (O): derive on the REAL path the run's lock derivation resolved
   // (the same read, resolved once where the keys are taken), and print the
   // configured one — a symlinked archive is snapshotted on the filesystem its
@@ -947,7 +947,7 @@ export async function runBackup(
     // here a cancel leaves nothing taken (rclone.5 review).
     deps.checkCancel?.('the transient snapshots')
     const zfsTargets = distinctZfsTargets(consistency)
-    const ahrTargets = distinctAhrTargets(consistency, facts.ahrPools)
+    const ahrTargets = distinctAhrTargets(consistency, facts.ahr?.pools ?? [])
 
     for (const dataset of zfsTargets)
       warnings.push(...await sweepZfsTransients(executor, dataset, task.name, now, updateProgress))

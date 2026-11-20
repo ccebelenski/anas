@@ -18,6 +18,7 @@ import { assertSaveable, claimsFromTargets, iscsiClaims, resolveFileBackingDir }
 import { classifyBacking, deriveOwnership } from '../iscsi-ownership.js'
 import { buildIscsiWarnings, collectIscsiWarnings } from '../iscsi-warnings.js'
 import { buildIscsiTargets, iscsiAvailability, toTargetSummary } from '../iscsi.js'
+import { ahrTopologyOf } from './ahr-test-support.js'
 
 const ANAS_IQN = 'iqn.2026-08.pve1.anas:vmstore'
 
@@ -80,7 +81,7 @@ describe('ISCSI-H1 — an absent or placeholder image never takes a target away 
         ],
         findmntNodes: [{ target: '/', source: 'rpool/ROOT/pve-1', fstype: 'zfs', options: 'rw' }],
         systemFacts: [{ pool: 'rpool', bootfs: 'rpool/ROOT/pve-1', rootDataset: 'rpool/ROOT/pve-1' }],
-        ahrMountpoints: new Map([['ahr1', '/mnt/ahr1']]),
+        ahrTopology: ahrTopologyOf([['ahr1', '/mnt/ahr1']]),
       },
       nodeAddresses: null,
       backing: new Map([[PATH, probe]]),

@@ -885,9 +885,11 @@ const OFFERABLE = ['ata-BLANK']
 
 {
   const notice = { hidden: true, html: '', update(h) { this.html = h }, setHidden(b) { this.hidden = b } }
-  const store = { rows: [], loadData(r) { this.rows = r }, findRecord() { return null } }
+  const EMPTY = 'No Hybrid RAID pools — Create composes one from mixed-size disks.'
+  const store = { rows: [], loadData(r) { this.rows = r }, findRecord() { return null }, getCount() { return this.rows.length } }
   function noticeGrid() {
     const btns = {}
+    const view = { emptyText: EMPTY, refreshed: 0, refresh() { this.refreshed++ } }
     const make = id => ({
       id,
       setDisabled(d) { this.disabled = d },
@@ -897,10 +899,12 @@ const OFFERABLE = ['ata-BLANK']
     return {
       notice,
       store,
+      view,
       destroyed: false,
       destroying: false,
       setLoading() {},
       getStore() { return store },
+      getView() { return view },
       getSelection() { return [] },
       getSelectionModel() { return { select() {} } },
       down(sel) {
@@ -923,6 +927,7 @@ const OFFERABLE = ['ata-BLANK']
   ok('ahr.r1: it carries the heading', /Not every Hybrid RAID pool could be read:/.test(g.notice.html), g.notice.html)
   ok('ahr.r1: one line per entry, the message verbatim', text(g.notice.html).includes(BULK) && text(g.notice.html).includes(STRAY), text(g.notice.html))
   ok('ahr.r1: the sentences are encoded — no raw markup', !/<b>/.test(g.notice.html) && /&lt;b&gt;/.test(g.notice.html), g.notice.html)
+  ok('ahr.r1: rows present keeps the normal empty text', g.view.emptyText === EMPTY, JSON.stringify(g.view.emptyText))
 
   routes = { 'GET /ahr': { data: [pool()] } }
   A.loadPools(g, 'n1')
@@ -934,6 +939,12 @@ const OFFERABLE = ['ata-BLANK']
   A.loadPools(g, 'n1')
   await settle()
   ok('ahr.r1: a reply with no readable pools still shows the note', g.notice.hidden === false && g.store.rows.length === 0)
+  ok('ahr.r1: no rows + a pool named above the grid suppresses the "no pools" text', g.view.emptyText === '' && g.view.refreshed > 0, JSON.stringify(g.view.emptyText))
+
+  routes = { 'GET /ahr': { data: [] } }
+  A.loadPools(g, 'n1')
+  await settle()
+  ok('ahr.r1: no rows and nothing unreadable brings the empty text back', g.view.emptyText === EMPTY, JSON.stringify(g.view.emptyText))
 }
 
 console.log(`cr3-ahr-panel: ${passed} passed, ${failed} failed`)

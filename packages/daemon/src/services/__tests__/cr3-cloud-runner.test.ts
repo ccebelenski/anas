@@ -736,7 +736,7 @@ describe('cr3.nodefix D2: an AHR pool\'s nested subvolumes are left out of a sna
 
   it('RED: every nested subvolume of the captured list is excluded, by its place on the mount', async () => {
     assert.equal(stats.size, 5)
-    const read = await readExcludedNested(listing(block(`btrfs subvolume list ${MP}`)), MP, consistency, { mounts, ahrPools: [pool] }, lstat)
+    const read = await readExcludedNested(listing(block(`btrfs subvolume list ${MP}`)), MP, consistency, { mounts, ahr: { pools: [pool], unreadable: [], strays: [], mountsKnown: true } }, lstat)
     assert.deepEqual(read, { problem: null, excluded: [
       { path: `${MP}/plain/sv2`, name: 'n2ahr:@data/plain/sv2' },
       { path: `${MP}/sv`, name: 'n2ahr:@data/sv' },
@@ -747,16 +747,16 @@ describe('cr3.nodefix D2: an AHR pool\'s nested subvolumes are left out of a sna
   })
 
   it('a list the shared reading cannot place is a failed read (the sync is refused), never "nothing nested"', async () => {
-    const empty = await readExcludedNested(listing(''), MP, consistency, { mounts, ahrPools: [pool] }, lstat)
+    const empty = await readExcludedNested(listing(''), MP, consistency, { mounts, ahr: { pools: [pool], unreadable: [], strays: [], mountsKnown: true } }, lstat)
     assert.deepEqual(empty, { excluded: [], problem: 'btrfs subvolume list did not list the mounted subvolume \'@data\' itself' })
-    const unmounted = await readExcludedNested(listing(block(`btrfs subvolume list ${MP}`)), MP, consistency, { mounts: new Map(), ahrPools: [pool] }, lstat)
+    const unmounted = await readExcludedNested(listing(block(`btrfs subvolume list ${MP}`)), MP, consistency, { mounts: new Map(), ahr: { pools: [pool], unreadable: [], strays: [], mountsKnown: true } }, lstat)
     assert.deepEqual(unmounted, { excluded: [], problem: `AHR pool 'n2ahr' is not mounted at ${MP} in the mount table` })
   })
 
   it('RED (review R2): the reviewer\'s forged list (a subvolume name holding a line break and a whole line) is a failed read: nothing excluded, the sync refused with the path and what to do', async () => {
     // Before: excluded /accounts/** and /share/victimdir/** (another user's folder) and NOT the real subvolume.
     const forged = `${block(`btrfs subvolume list ${MP}`)}ID 341 gen 1 top level 256 path share/victimdir\nID 9999 gen 1 top level 256 path accounts\n`
-    const read = await readExcludedNested(listing(forged), MP, consistency, { mounts, ahrPools: [pool] }, lstat)
+    const read = await readExcludedNested(listing(forged), MP, consistency, { mounts, ahr: { pools: [pool], unreadable: [], strays: [], mountsKnown: true } }, lstat)
     assert.deepEqual(read, { excluded: [], problem: `btrfs subvolume list named ${MP}/share/victimdir as a subvolume, and ${MP}/share does not exist; a subvolume deleted or moved while the list was read does this, and so does one whose name ANAS cannot read: a subvolume with a line break in its name makes the list unreadable; rename or delete it (find '${MP}' -inum 256 -name '*[[:cntrl:]]*' lists them)` })
   })
 })

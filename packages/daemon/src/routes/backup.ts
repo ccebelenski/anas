@@ -71,7 +71,7 @@ import { readPbsStorages, readPbsStoragesChecked as readPbsStoragesCheckedAt, re
 import { directFromClientRefusal, TASK_RUNNER_USER } from '../runner-poll.js'
 import { guardCheck, guardConfirm, guarded, GuardReads, GuardRefusalError, iscsiTargetClaim, reverify, sendRefusal, sourcePathsMoved, taskClaim, unheldClaimsRefusal, zfsDatasetClaims } from '../safety/guard.js'
 import { readPoolGuid } from '../safety/stable-id.js'
-import { readAhrPools } from '../services/ahr-topology.js'
+import { readAhrTopology } from '../services/ahr-topology.js'
 import { browseArchiveLevel } from '../services/backup-catalog.js'
 import { deriveConsistency, readConsistencyFacts } from '../services/backup-consistency.js'
 import { notifyBackupRun } from '../services/backup-notify.js'
@@ -327,7 +327,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
    */
   async function withConsistency(scans: BackupNestedScan[]): Promise<BackupNestedScan[]> {
     try {
-      const facts = await readConsistencyFacts(executor, readAhrPools, { pveStorageCfg: paths.pveStorageCfg })
+      const facts = await readConsistencyFacts(executor, readAhrTopology, { pveStorageCfg: paths.pveStorageCfg })
       // backup2.11 — the save-time WARNING half of the source guard. The same
       // fstab + mount table, read ONCE for the whole request, and the run's own
       // guard reads them again at run start: this answer is time-dependent (a
@@ -1236,7 +1236,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
     // wizard's preview uses, so the picker and the row agree by construction.
     let facts: ConsistencyFacts | null = null
     try {
-      facts = await readConsistencyFacts(executor, readAhrPools, { pveStorageCfg: paths.pveStorageCfg })
+      facts = await readConsistencyFacts(executor, readAhrTopology, { pveStorageCfg: paths.pveStorageCfg })
     }
     catch (err) {
       server.log.warn(`[backup] LUN-source consistency derivation failed: ${err instanceof Error ? err.message : String(err)}`)
@@ -1700,7 +1700,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
     // waited behind the update that holds the task key).
     const sourceTask = direct ? await readTask(systemdDir, name) : null
     const source = sourceTask
-      ? await pathSourceClaims(executor, sourceTask.archives.map(a => a.path), readAhrPools)
+      ? await pathSourceClaims(executor, sourceTask.archives.map(a => a.path), readAhrTopology)
       : { claims: [], unlocked: [], unread: [], resolved: new Map() }
     // cr.41 (§4.2 task key, cr.33b constraint): ONLY the DIRECT run holds the
     // task's key — shared — because it is the one that reads the task and does
@@ -1781,7 +1781,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
           // recompute: a read that succeeds now is not that path having moved.
           // An EDITED path is another path, and still recomputed.
           const routeUnread = new Set(source.unread)
-          const needed = await pathSourceClaims(executor, task.archives.map(a => a.path).filter(p => !routeUnread.has(p)), readAhrPools)
+          const needed = await pathSourceClaims(executor, task.archives.map(a => a.path).filter(p => !routeUnread.has(p)), readAhrTopology)
           const moved = unheldClaimsRefusal(
             `Backup task '${name}'`,
             sourcePathsMoved({ name: 'archive paths', plural: true }, (sourceTask?.archives ?? []).map(a => a.path), task.archives.map(a => a.path)),
@@ -2935,7 +2935,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
           claims.push(...zfsDatasetClaims(guid?.guid, b.ok.backing.dataset ?? `${pool}/${newLun.name}`, 'exclusive'))
         }
         else if (b.ok.dir) {
-          claims.push(...(await pathSourceClaims(executor, [b.ok.dir], readAhrPools)).claims)
+          claims.push(...(await pathSourceClaims(executor, [b.ok.dir], readAhrTopology)).claims)
         }
         return claims
       },
@@ -3374,7 +3374,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
         return { refusal: estimate.refuse ? `Not enough free space for this restore. ${estimate.detail}` : null, warnings }
       })
       // The filesystem the destination is on, as the lock keys name it.
-      const claims = (): Promise<SourceClaims> => reads.once('restore:claims', () => pathSourceClaims(executor, [target], readAhrPools))
+      const claims = (): Promise<SourceClaims> => reads.once('restore:claims', () => pathSourceClaims(executor, [target], readAhrTopology))
       return { target, kind, kindUnknown, merge, writeDir, selection, space, claims }
     }
 

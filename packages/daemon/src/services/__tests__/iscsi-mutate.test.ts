@@ -49,6 +49,7 @@ import {
   zvolExistsArgs,
 } from '../iscsi-mutate.js'
 import { attributeTokens, ISCSI_MAX_UNMAP_LBA_COUNT, replayAttributes } from '../iscsi-rules.js'
+import { ahrTopologyOf } from './ahr-test-support.js'
 
 /**
  * iSCSI mutation sequences, asserted as EXACT argv lists (story `iscsi.4`).
@@ -1211,7 +1212,7 @@ describe('resolveFileBackingDir — an AHR pool name is a backing, like a datase
     // An AHR-backed LUN exists already: the inputs carry the map. The answer is the same,
     // so the add-LUN job still orders this pool's mount before the restore service.
     const ctx = emptyCtx()
-    ctx.inputs.ahrMountpoints = new Map([['ahr0', pool.mountpoint]])
+    ctx.inputs.ahrTopology = ahrTopologyOf([['ahr0', pool.mountpoint]])
     const later = await resolveFileBackingDir(ahrExecutor(pool.mountpoint), dir, ctx)
     assert.ok('ok' in later)
     assert.equal(later.ok.pool, 'ahr0')

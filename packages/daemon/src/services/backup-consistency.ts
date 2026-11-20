@@ -1,7 +1,9 @@
 import type { AhrPool, BackupArchiveConsistency, PveStorageRef, SystemPoolFacts } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import type { FindmntNode } from '../parsers/findmnt.js'
+import type { AhrTopology } from './ahr-topology.js'
 import { isPathWithin, pveStoragePath, zvolDatasetFromPath, zvolDevicePath } from '@anas/shared'
+import { ahrTopologyPoolMountedAt, AhrTopologyUnreadableError } from './ahr-topology.js'
 import { mountIndex, normalizePath, relativeTo } from './nested-filesystems.js'
 import { loadPveFootprint, ownedDescendantIn, ownershipWithFallback } from './pve-footprint.js'
 
@@ -23,7 +25,7 @@ import { loadPveFootprint, ownedDescendantIn, ownershipWithFallback } from './pv
  *      (Epic 18's rule). The source path's filesystem is found by LONGEST-PREFIX
  *      match against the table, never by `stat`-ing the path — the hang trap
  *      applies here exactly as it does to the boundary walk.
- *   2. `readAhrPools()` — the live AHR topology, for the btrfs branch.
+ *   2. `readAhrTopology()` — the live AHR topology, for the btrfs branch.
  *
  * The three verdicts:
  *
@@ -81,19 +83,8 @@ const ZFS_SNAPDIR_RE = /(?:^|\/)\.zfs\/snapshot(?:\/|$)/
 export interface ConsistencyFacts {
   /** findmnt targets → their mount rows. */
   mounts: Map<string, FindmntNode>
-  /**
-   * Live AHR topology (empty when it could not be read — read why with
-   * {@link ahrUnreadable}).
-   */
-  ahrPools: AhrPool[]
-  /**
-   * The AHR topology read FAILED (unreadable, not "no AHR pools"). While true
-   * every btrfs source derives `live` with a reason that says the topology
-   * could not be read — a btrfs mount cannot be confirmed as (or excluded
-   * from being) an ANAS AHR pool (cr.33c F1). Absent/`false` when the read
-   * succeeded, or when the caller built the facts without one.
-   */
-  ahrUnreadable?: boolean
+  /** The live AHR topology, or null when the whole read threw. */
+  ahr: AhrTopology | null
   /**
    * PVE footprint refs per pool root, from `storage.cfg` WITH the ZFS
    * mountpoint map (pvepool.1 — a `dir` storage's path resolves onto its
@@ -131,10 +122,10 @@ export interface ConsistencyFacts {
  */
 export async function readConsistencyFacts(
   executor: CommandExecutor,
-  readAhrPools: (executor: CommandExecutor) => Promise<AhrPool[]>,
+  readAhrTopology: (executor: CommandExecutor) => Promise<AhrTopology>,
   opts: { pveStorageCfg?: string } = {},
 ): Promise<ConsistencyFacts> {
-  const { mounts, ahrPools, ahrUnreadable } = await readFilesystemFacts(executor, readAhrPools)
+  const { mounts, ahr } = await readFilesystemFacts(executor, readAhrTopology)
   // Per-source ownership is the ONE footprint service's answer (pvepool.1
   // review fixes): it assembles storage.cfg + the ZFS mountpoint list (with the
   // ANAS_STORAGE_CFG env override this route honours everywhere else) + the
@@ -148,28 +139,22 @@ export async function readConsistencyFacts(
   // toward hands-off through the whole-pool fallback, exactly like the
   // footprint service does.
   const systemFacts = pve.systemFactsUnavailable ? null : pve.systemFacts
-  return { mounts, ahrPools, ahrUnreadable, pveStorages: pve.storagesByPool, storagesUnavailable: pve.storagesUnavailable, ...(pve.storagesUnavailableCause !== undefined && { storagesUnavailableCause: pve.storagesUnavailableCause }), systemFacts }
+  return { mounts, ahr, pveStorages: pve.storagesByPool, storagesUnavailable: pve.storagesUnavailable, ...(pve.storagesUnavailableCause !== undefined && { storagesUnavailableCause: pve.storagesUnavailableCause }), systemFacts }
 }
 
-/** The two facts that say which filesystem a path lives on (the mount table, the AHR pools). */
+/** The two facts that say which filesystem a path lives on (the mount table, the AHR topology). */
 export interface FilesystemFacts {
   /** findmnt targets → their mount rows (empty when the table could not be read). */
   mounts: Map<string, FindmntNode>
-  /** Live AHR topology (empty when it could not be read — see {@link ahrUnreadable}). */
-  ahrPools: AhrPool[]
-  /**
-   * The AHR topology read FAILED (unreadable, not "no AHR pools"). While true
-   * a btrfs mount cannot be confirmed as an ANAS pool, so the source-claim
-   * builder takes no `ahr:` key and says why (cr.33c F1).
-   */
-  ahrUnreadable?: boolean
+  /** The live AHR topology, or null when the whole read threw (see {@link ahrUnreadableReason}). */
+  ahr: AhrTopology | null
   /**
    * Why the mount table could not be read (the exit status and stderr), when
    * it could not — `mounts` is then empty. The source-claim builder names it
    * when a guard door must refuse rather than lock nothing (cr.64b1 (B)).
    */
   mountsUnreadable?: string
-  /** Why the AHR topology could not be read, beside {@link ahrUnreadable}. */
+  /** Why the whole topology read threw (the topology-wide reason, {@link ahr} null). */
   ahrUnreadableReason?: string
 }
 
@@ -179,16 +164,13 @@ function firstLine(text: string): string {
 }
 
 /**
- * Read the mount table and the AHR topology. Both fail OPEN to empty, and
- * {@link FilesystemFacts.ahrUnreadable} says which of the two could not be
- * read — the derivation then says `live` and names why, and the source-claim
- * builder takes no key and says why (the mount-table sentence; or the AHR
- * sentence for a btrfs mount it cannot confirm as an ANAS pool) — never an
- * exception that fails a run.
+ * Read the mount table and the AHR topology. Both fail OPEN: an unreadable
+ * table or a topology read that threw is named, the derivation says `live`
+ * and why — never an exception that fails a run.
  */
 export async function readFilesystemFacts(
   executor: CommandExecutor,
-  readAhrPools: (executor: CommandExecutor) => Promise<AhrPool[]>,
+  readAhrTopology: (executor: CommandExecutor) => Promise<AhrTopology>,
 ): Promise<FilesystemFacts> {
   let mounts = new Map<string, FindmntNode>()
   let mountsUnreadable: string | undefined
@@ -203,29 +185,50 @@ export async function readFilesystemFacts(
     // fail open — derivation says `live` and names the reason
     mountsUnreadable = `findmnt --json failed: ${firstLine(err instanceof Error ? err.message : String(err))}`
   }
-  let ahrPools: AhrPool[] = []
-  let ahrUnreadable = false
+  let ahr: AhrTopology | null = null
   let ahrUnreadableReason: string | undefined
   try {
-    ahrPools = await readAhrPools(executor)
+    ahr = await readAhrTopology(executor)
   }
   catch (err) {
-    ahrPools = []
-    ahrUnreadable = true
+    ahr = null
     ahrUnreadableReason = firstLine(err instanceof Error ? err.message : String(err))
   }
   return {
     mounts,
-    ahrPools,
-    ahrUnreadable,
+    ahr,
     ...(mountsUnreadable !== undefined ? { mountsUnreadable } : {}),
     ...(ahrUnreadableReason !== undefined ? { ahrUnreadableReason } : {}),
   }
 }
 
-/** The ANAS AHR pool mounted at a btrfs mount's target, or undefined (a btrfs volume ANAS does not manage). */
-export function ahrPoolMountedAt(target: string, ahrPools: readonly AhrPool[]): AhrPool | undefined {
-  return ahrPools.find(p => normalizePath(p.mountpoint) === normalizePath(target))
+/** What an AHR mount resolved to: the pool riding it, none, or a topology that cannot say (with why). */
+export type AhrMountAnswer
+  = | { kind: 'pool', pool: AhrPool }
+    | { kind: 'none' }
+    | { kind: 'unreadable', reason: string, wholeTopology: boolean }
+
+/**
+ * The ANAS AHR pool riding the mount TABLE ROW `mount`, asked of the ONE
+ * per-pool owner ({@link ahrTopologyPoolMountedAt}) — a null topology or a
+ * throw there is `unreadable`, never "none". The row's source matters: a
+ * second mount (a bind mount, another subvolume) of an unreadable pool's
+ * volume is that pool's, whatever its target. Any other throw propagates.
+ */
+export function ahrPoolAtMount(facts: FilesystemFacts, mount: FindmntNode): AhrMountAnswer {
+  if (facts.ahr === null)
+    return { kind: 'unreadable', reason: facts.ahrUnreadableReason ?? 'unreadable', wholeTopology: true }
+  try {
+    const pool = ahrTopologyPoolMountedAt(facts.ahr, mount)
+    return pool === null ? { kind: 'none' } : { kind: 'pool', pool }
+  }
+  catch (err) {
+    if (err instanceof AhrTopologyUnreadableError)
+      // The SUMMARY, not the list-length message: a backup verdict and a lock
+      // refusal have no pool list to point at (ahr.r1 step 3).
+      return { kind: 'unreadable', reason: err.summary, wholeTopology: false }
+    throw err
+  }
 }
 
 /**
@@ -255,9 +258,9 @@ export function sourceFilesystemOf(path: string, facts: FilesystemFacts): Source
   if (node.fstype === 'zfs')
     return { kind: 'zfs', dataset: node.source, mountpoint: node.target }
   if (node.fstype === 'btrfs') {
-    const pool = ahrPoolMountedAt(node.target, facts.ahrPools)
-    if (pool)
-      return { kind: 'ahr', pool, mountpoint: node.target }
+    const hit = ahrPoolAtMount(facts, node)
+    if (hit.kind === 'pool')
+      return { kind: 'ahr', pool: hit.pool, mountpoint: node.target }
   }
   return { kind: 'other', mountpoint: node.target }
 }
@@ -433,23 +436,30 @@ export function deriveConsistency(
 
   // --- AHR (btrfs) -------------------------------------------------------
   if (node.fstype === 'btrfs') {
-    // cr.33c F1: the AHR topology is UNREADABLE, so this btrfs mount cannot be
-    // confirmed as (nor excluded from being) an ANAS pool — the honest reason,
-    // the twin to the claims builder's sentence, never "not an ANAS AHR pool"
-    // (which the empty-list–but-readable case gets to assert).
-    if (facts.ahrUnreadable) {
+    const hit = ahrPoolAtMount(facts, node)
+    // The whole topology is UNREADABLE — the twin of the claims builder's
+    // sentence, never "not an ANAS AHR pool" (which a readable one asserts).
+    if (hit.kind === 'unreadable' && hit.wholeTopology) {
       return {
         consistency: 'live',
         reason: `${shown} is on a btrfs filesystem (${node.source}) and the AHR topology could not be read, so it cannot be told whether it is an ANAS AHR pool - the backup is live`,
       }
     }
-    const pool = ahrPoolMountedAt(node.target, facts.ahrPools)
-    if (!pool) {
+    // The topology WAS read, but this mount's pool (or a stray) cannot be ruled
+    // out — the honest per-pool reason, never "not an ANAS AHR pool".
+    if (hit.kind === 'unreadable') {
+      return {
+        consistency: 'live',
+        reason: `${shown} is on a btrfs filesystem (${node.source}) that ANAS could not confirm or rule out as an AHR pool, so the backup is live. ${hit.reason}`,
+      }
+    }
+    if (hit.kind === 'none') {
       return {
         consistency: 'live',
         reason: `${shown} is on a btrfs filesystem (${node.source}) that is not an ANAS AHR pool - ANAS does not snapshot filesystems it does not manage, so the backup is live`,
       }
     }
+    const pool = hit.pool
     // cr3 (merge): null is "the mount table could not be read", not the flat layout.
     if (pool.subvolLayout === null) {
       return {
@@ -499,9 +509,9 @@ function liveReason(source: string, node: FindmntNode): string {
 export async function deriveArchiveConsistency(
   executor: CommandExecutor,
   archives: { path: string }[],
-  readAhrPools: (executor: CommandExecutor) => Promise<AhrPool[]>,
+  readAhrTopology: (executor: CommandExecutor) => Promise<AhrTopology>,
 ): Promise<BackupArchiveConsistency[]> {
-  const facts = await readConsistencyFacts(executor, readAhrPools)
+  const facts = await readConsistencyFacts(executor, readAhrTopology)
   return archives.map(a => deriveConsistency(a.path, facts))
 }
 

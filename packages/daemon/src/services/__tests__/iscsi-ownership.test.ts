@@ -3,13 +3,18 @@ import type { ZfsMountpoint } from '../../parsers/pve-storage.js'
 import type { OwnershipInputs } from '../iscsi-ownership.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { anasIqn, anasIqnAuthority, anasTargetName, isAnasIqn, IscsiIqn, PVE_GUEST_VOLUME_RE } from '@anas/shared'
 import { parseFindmntTable } from '../../parsers/findmnt.js'
 import { parsePveStorageCfg, parseZfsMountpoints } from '../../parsers/pve-storage.js'
+import { AHR_FINDMNT_ARGS } from '../ahr-topology.js'
 import { classifyBacking, deriveOwnership } from '../iscsi-ownership.js'
+import { readIscsiContext } from '../iscsi.js'
+import { ahrTopologyOf, twoPoolExecutor, twoPoolFindmnt } from './ahr-test-support.js'
 
 // A stock PVE storage.cfg: `datapool` is PVE's, `tank` is not mentioned at all.
 const STORAGE_CFG = [
@@ -197,7 +202,7 @@ describe('classifyBacking — where a LUN\'s backing object actually lives', () 
 
   it('resolves an image file on an AHR pool', () => {
     const c = classifyBacking('/ahr0/blocks/lun.raw', inputs({
-      ahrMountpoints: new Map([['ahr0', '/ahr0']]),
+      ahrTopology: ahrTopologyOf([['ahr0', '/ahr0']]),
     }))
     assert.equal(c.kind, 'file')
     assert.equal(c.pool, 'ahr0')
@@ -208,7 +213,7 @@ describe('classifyBacking — where a LUN\'s backing object actually lives', () 
     const innerFirst: [string, string][] = [['ahr-inner', '/mnt/a/b'], ['ahr-outer', '/mnt/a']]
     for (const pools of [outerFirst, innerFirst]) {
       const c = classifyBacking('/mnt/a/b/lun.raw', inputs({
-        ahrMountpoints: new Map(pools),
+        ahrTopology: ahrTopologyOf(pools),
       }))
       assert.equal(c.kind, 'file')
       assert.equal(c.pool, 'ahr-inner')
@@ -530,7 +535,7 @@ describe('D-11 — an unreadable backing is unknown, said as unknown', () => {
     // is ordinary ANAS storage (no regression from the unreadable fix).
     const tag = deriveOwnership(anas, [
       { name: 'vmdisk', backingPath: '/mnt/ahr1/vmdisk.raw' },
-    ], inputs({ ahrMountpoints: new Map([['ahr1', '/mnt/ahr1']]) }))
+    ], inputs({ ahrTopology: ahrTopologyOf([['ahr1', '/mnt/ahr1']]) }))
     assert.equal(tag.ownership, 'anas')
     assert.equal(tag.reason, 'anas-managed')
   })
@@ -682,6 +687,102 @@ describe('classifyBacking over the pvepool.1 fixture set', () => {
       const tag = deriveOwnership(anas, [{ name: 'lun0', backingPath: backing }], fx())
       assert.equal(tag.reason, reason, backing)
       assert.match(tag.detail, new RegExp(fragment.replace(/[/\\]/g, m => `\\${m}`)), backing)
+    }
+  })
+})
+
+/**
+ * ahr.r1 step 3 — the AHR inputs a PER-POOL unreadable topology hands iSCSI
+ * ownership: a file LUN on a readable pool is ANAS's exactly as on a healthy
+ * node; one on the unreadable pool, or on no pool, has an UNKNOWN owner.
+ */
+describe('ahr.r1 step 3 — a per-pool unreadable topology owns iSCSI file LUNs per pool', () => {
+  const anas = anasIqn('vmstore', { nodeName: 'nas.example.com', date: new Date(Date.UTC(2026, 7, 25)) })
+  const AHRLUN = '/mnt/anas-ahr/ahr0/blocks/lun.raw'
+  const BULKLUN = '/mnt/anas-ahr/bulk/blocks/lun.raw'
+  const NOWHERE = '/srv/exports/lun.raw'
+
+  /** The two-pool world's ownership inputs, with two file LUNs on the pools. */
+  async function inputsFor(broken: 'md125' | ''): Promise<OwnershipInputs> {
+    const dir = await mkdtemp(join(tmpdir(), 'anas-ahr-iscsi-'))
+    try {
+      const save = JSON.parse(readFileSync(join(__dirname, '../../fixtures/iscsi/saveconfig-final.json'), 'utf-8')) as { storage_objects: { dev: string }[] }
+      ;[AHRLUN, BULKLUN].forEach((dev, i) => {
+        if (save.storage_objects[i])
+          save.storage_objects[i]!.dev = dev
+      })
+      const savePath = join(dir, 'saveconfig.json')
+      await writeFile(savePath, JSON.stringify(save))
+      const ctx = await readIscsiContext(twoPoolExecutor(broken), {
+        configfsRoot: join(dir, 'no-configfs'),
+        saveconfigPath: savePath,
+        // The seam: a READABLE, empty ZFS mount list, so a file resolves onto no
+        // dataset and reaches the AHR branch (not zfsMountpointsUnreadable).
+        zfsMountpoints: async () => [],
+        pveStorageCfg: join(dir, 'no-storage.cfg'),
+      })
+      return ctx.inputs
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+
+  it('bulk unreadable: a file LUN on ahr0 is ANAS\'s exactly as with nothing unread', async () => {
+    const healthy = await inputsFor('')
+    const beside = await inputsFor('md125')
+    assert.equal(classifyBacking(AHRLUN, beside).kind, 'file')
+    assert.deepEqual(classifyBacking(AHRLUN, beside), classifyBacking(AHRLUN, healthy))
+    assert.equal(beside.ahrUnreadable, true)
+    assert.deepEqual(beside.ahrTopology!.pools.map(p => p.name), ['ahr0'])
+  })
+
+  it('bulk unreadable: a file LUN on bulk, or on no pool, is UNKNOWN — never claimed foreign', async () => {
+    const beside = await inputsFor('md125')
+    for (const p of [BULKLUN, NOWHERE]) {
+      assert.equal(classifyBacking(p, beside).backingUnreadable, 'ahr', p)
+      const tag = deriveOwnership(anas, [{ name: 'lun', backingPath: p }], beside)
+      assert.equal(tag.ownership, 'anas', p)
+      assert.equal(tag.reason, 'backing-unreadable', p)
+      assert.match(tag.detail, /AHR pool topology could not be read/, p)
+    }
+  })
+
+  it('healthy: the bulk file LUN is ANAS\'s, and nothing is unreadable', async () => {
+    const healthy = await inputsFor('')
+    assert.equal(classifyBacking(BULKLUN, healthy).pool, 'bulk')
+    assert.equal(healthy.ahrUnreadable, undefined)
+  })
+
+  it('D2/C6: a record nested BELOW a readable pool makes the owner unknown, never the readable ancestor\'s', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'anas-ahr-iscsi-'))
+    try {
+      const LUN = '/mnt/anas-ahr/ahr0/bulk/blocks/lun.raw'
+      const save = JSON.parse(readFileSync(join(__dirname, '../../fixtures/iscsi/saveconfig-final.json'), 'utf-8')) as { storage_objects: { dev: string }[] }
+      save.storage_objects[0]!.dev = LUN
+      const savePath = join(dir, 'saveconfig.json')
+      await writeFile(savePath, JSON.stringify(save))
+      const ex = twoPoolExecutor('md125')
+      // bulk is mounted at /mnt/anas-ahr/ahr0/bulk — NESTED below ahr0, the
+      // placement the create `mountpoint` override and PUT allow.
+      const table = JSON.parse(twoPoolFindmnt()) as { filesystems: Record<string, unknown>[] }
+      for (const f of table.filesystems) {
+        if (f.target === '/mnt/anas-ahr/bulk')
+          f.target = '/mnt/anas-ahr/ahr0/bulk'
+      }
+      ex.prependFixture({ command: '/usr/bin/findmnt', args: AHR_FINDMNT_ARGS, result: { stdout: JSON.stringify(table), stderr: '', exitCode: 0 } })
+      const ctx = await readIscsiContext(ex, {
+        configfsRoot: join(dir, 'no-configfs'),
+        saveconfigPath: savePath,
+        zfsMountpoints: async () => [],
+        pveStorageCfg: join(dir, 'no-storage.cfg'),
+      })
+      const c = classifyBacking(LUN, ctx.inputs)
+      assert.equal(c.backingUnreadable, 'ahr')
+      assert.notEqual(c.pool, 'ahr0')
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
     }
   })
 })

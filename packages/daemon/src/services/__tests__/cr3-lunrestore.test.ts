@@ -46,6 +46,7 @@ import { assertRepairable, planIscsiRepair, repairIscsiHoles } from '../iscsi-re
 import { buildIscsiWarnings } from '../iscsi-warnings.js'
 import { buildIscsiTargets } from '../iscsi.js'
 import { ATTR_NOT_INSTALLED, consultsJobRecord, decodeRestoreMark, describeMarkSet, enableMarkVerdict, encodeRestoreMark, GETFATTR, imageRestorePin, JOB_RECORD_ONLY, jobRecordLifetime, markDataset, markSignature, readLunMarks, readRestoreMark, readRestoreMarksBatch, restoreJobsOf, restoreMarkDetail, restoreMarkGetArgs, restoreMarkRefusal, restoreMarksGetArgs, restoreVerdict, SETFATTR, unverifiedMark, writingMark } from '../restore-mark.js'
+import { ahrTopologyOf } from './ahr-test-support.js'
 import { hexOf, withFileMarks } from './file-mark-fixtures.js'
 import { contextOf, holeIoFor, recording, replayLio, targetObjectOf } from './lio-model.js'
 
@@ -506,7 +507,7 @@ describe('cr3.lunrestore (2a) — an unmapped backstore holds its backing, door 
     ],
     luns: [],
   }, null, { iqn: IQN, tag: 1, backstores: [], luns: [] })
-  ctx.inputs.ahrMountpoints = new Map([['ahr1', '/mnt/ahr1']])
+  ctx.inputs.ahrTopology = ahrTopologyOf([['ahr1', '/mnt/ahr1']])
 
   const doors: { door: string, subject: { pool?: string, dataset?: string, path?: string }, action: string, what: string, holder: string }[] = [
     { door: 'dataset destroy of the zvol', subject: { dataset: 'tank/newvol' }, action: 'Destroying', what: 'dataset \'tank/newvol\'', holder: 'newvol' },
@@ -1908,7 +1909,7 @@ describe('cr3.lunrestore review2 — the NEW-LUN crash tables: Enable verdict an
               ? withFileMarks(withMarks(new MockExecutor()).executor, Object.fromEntries(node.files.marks)).executor
               : withMarks(new MockExecutor()).executor
             const v = await verdictsOn(SOURCE_BASE, true, reader, live, (ctx) => {
-              ctx.inputs.ahrMountpoints = new Map([['ahr1', root]])
+              ctx.inputs.ahrTopology = ahrTopologyOf([['ahr1', root]])
             })
             assert.deepEqual(v, { enable: row.enable, card: row.card })
           }
@@ -2242,7 +2243,7 @@ describe('cr3.lunrestore.filemark — every door that reads the mark, per state,
       : { backstores: [{ name: 'lun2', plugin: 'fileio', dev: F, wwn: 's2' }], luns: [{ iqn: IQN, tag: 1, index: 1, backstore: 'lun2', plugin: 'fileio' }] }
     const ctx = contextOf(tree, null, SOURCE_BASE)
     ctx.live.targets[0].tpgs[0].enabled = enabled
-    ctx.inputs.ahrMountpoints = new Map([['ahr1', '/tank/images']])
+    ctx.inputs.ahrTopology = ahrTopologyOf([['ahr1', '/tank/images']])
     const targets = await buildIscsiTargets(ctx)
     targets[0].ownership = 'anas'
     const reader = withFileMarks(withMarks(new MockExecutor()).executor, state === 'writing' ? { [F]: hex(MARKED) } : state === 'unverified' ? { [F]: hex(UNV) } : {}, {

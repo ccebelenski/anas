@@ -58,7 +58,7 @@ import { findBackstore } from '../parsers/lio-saveconfig.js'
 import { ZFS_DATASET_ABSENT_RE } from '../parsers/zfs-list.js'
 import { zfsDatasetClaims } from '../safety/guard.js'
 import { readPoolGuid } from '../safety/stable-id.js'
-import { ahrPoolHolding, readAhrPools } from './ahr-topology.js'
+import { ahrPoolHolding, readAhrPools, readAhrTopology } from './ahr-topology.js'
 import { CONFIGFS_TARGET_ROOT, describeLunHolder, describeUnmappedHolder, readMappedLuns } from './iscsi-configfs.js'
 import { computeIscsiHealth, unmappedLiveBackstores } from './iscsi-health.js'
 import { foreignHolesSentence, namedLun } from './iscsi-hole.js'
@@ -1881,7 +1881,7 @@ export async function lunBackingClaims(
     return zfsDatasetClaims(guid?.guid, dataset, mode)
   }
   if (backing.kind === 'file')
-    return (await pathSourceClaims(executor, [dirname(backing.backingPath)], readAhrPools)).claims
+    return (await pathSourceClaims(executor, [dirname(backing.backingPath)], readAhrTopology)).claims
   return []
 }
 

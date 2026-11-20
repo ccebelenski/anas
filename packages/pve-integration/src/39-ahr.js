@@ -1944,6 +1944,34 @@
         }
     }
 
+    // ahr.r1: a reply with no rows AND pools it could not read would render
+    // "No Hybrid RAID pools" under the notice that names them — suppress the
+    // empty text while the notice is up, restore it otherwise.
+    function setGridEmptyText(grid, suppress) {
+        var view = null;
+        var rows = 0;
+        try {
+            view = grid.getView();
+            rows = grid.getStore().getCount();
+        }
+        catch (eView) {
+            view = null;
+        }
+        if (!view) {
+            return;
+        }
+        if (grid._anasEmptyText === undefined) {
+            grid._anasEmptyText = view.emptyText;
+        }
+        var text = suppress && rows === 0 ? '' : grid._anasEmptyText;
+        if (view.emptyText !== text) {
+            view.emptyText = text;
+            if (typeof view.refresh === 'function') {
+                view.refresh();
+            }
+        }
+    }
+
     // ahr.r1: the pools the read could not clear, named above the grid — the
     // daemon's sentence verbatim, one line each, so a pool that is missing from
     // the grid is never silently missing. Hidden when there is nothing to say.
@@ -1954,6 +1982,7 @@
                 return;
             }
             var list = unreadable || [];
+            setGridEmptyText(grid, list.length > 0);
             if (!list.length) {
                 notice.update('');
                 notice.setHidden(true);
