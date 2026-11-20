@@ -54,6 +54,7 @@ import { open, unlink, writeFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { anasIqn, IscsiIqn, LIO_AUTH_NULL, portalKey, WILDCARD_ADDRESSES } from '@anas/shared'
+import { findBackstore } from '../parsers/lio-saveconfig.js'
 import { ZFS_DATASET_ABSENT_RE } from '../parsers/zfs-list.js'
 import { zfsDatasetClaims } from '../safety/guard.js'
 import { readPoolGuid } from '../safety/stable-id.js'
@@ -2049,8 +2050,13 @@ export function claimsFromTargets(targets: IscsiTargetDetail[]): IscsiClaim[] {
           claim.dataset = lun.dataset
         // The saved configuration names this LUN but the live tree does not:
         // it holds its backing until it is put back, and the claim says so.
+        // own.4 (N4): the row's PLUGIN travels with it — a backstore is
+        // (plugin, name), and a claim read after the row is gone must be able
+        // to say WHICH backstore it means (LIO allows one name under two
+        // plugins, GT 2026-11-19 twin capture).
         if (lun.savedOnly === true) {
           claim.lunMissing = true
+          claim.plugin = lun.plugin
           claim.detail += '; this LUN is in the saved iSCSI configuration and missing from the live one, and it holds this object until the LUN is put back'
         }
         claims.push(claim)
@@ -2104,11 +2110,11 @@ export function unmappedBackstoreClaims(ctx: IscsiReadContext): IscsiClaim[] {
  */
 export function claimsFromState(ctx: IscsiReadContext, targets: IscsiTargetDetail[]): IscsiClaim[] {
   const claims = claimsFromTargets(targets)
-  // The join already looks the live backstore up by name to set `present`;
-  // this repeats that lookup until the LUN row carries the fact itself.
-  const liveBackstoreNames = new Set(ctx.live.backstores.map(b => b.name))
+  // A missing LUN's claim carries its own plugin now, so this asks THE
+  // lookup (plugin, name): under one name it is that claim's own twin that
+  // must be live, not any backstore sharing the name (own.4 N4).
   for (const claim of claims) {
-    if (claim.lunMissing === true && !liveBackstoreNames.has(claim.backstoreName))
+    if (claim.lunMissing === true && !findBackstore(ctx.live.backstores, claim.plugin ?? null, claim.backstoreName))
       claim.backstoreMissing = true
   }
   const missingHolds = claims.filter(c => c.lunMissing === true && c.backstoreMissing === undefined)

@@ -10,6 +10,7 @@ import type { ConfigfsBackstore, LioLiveState } from './iscsi-configfs.js'
 import type { IscsiRefusal } from './iscsi-mutate.js'
 import type { DeviceStat } from './iscsi-served.js'
 import { IscsiIqn } from '@anas/shared'
+import { findBackstore } from '../parsers/lio-saveconfig.js'
 import { normalizePlugin } from './iscsi-configfs.js'
 import { targetTpgs } from './iscsi.js'
 
@@ -154,12 +155,17 @@ export function backingPathRefusal(path: string): IscsiRefusal | null {
 /** The sentence every mismatch starts with — one phrasing, every door. */
 export const SERVED_DEVICE_MISMATCH = 'LUN serves a different device than its path names'
 
-/** The live backstore a LUN maps, by name AND plugin (names are per plugin). */
+/**
+ * The live backstore a LUN maps, by name AND plugin (names are per plugin —
+ * own.4 N4, GT twin capture 2026-11-19). This is THE lookup, delegated to
+ * `findBackstore`: when the row names no plugin, the ONE backstore carrying
+ * the name, and twins answer undefined — never a pick.
+ */
 export function liveBackstoreOf(
   live: LioLiveState,
   lun: Pick<IscsiLun, 'name' | 'plugin'>,
 ): ConfigfsBackstore | undefined {
-  return live.backstores.find(b => b.name === lun.name && normalizePlugin(b.plugin) === normalizePlugin(lun.plugin))
+  return findBackstore(live.backstores, lun.plugin, lun.name)
 }
 
 /** The verdict of one served-device comparison. */

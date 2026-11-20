@@ -5,11 +5,11 @@ import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   EMPTY_SAVECONFIG,
+  findBackstore,
   normalizePortalAddress,
   parseLioSaveconfig,
   parseStorageObjectRef,
   readLioSaveconfig,
-  storageObjectsByName,
 } from '../lio-saveconfig.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -63,12 +63,11 @@ describe('parseLioSaveconfig — storage objects (the persisted backstores)', ()
     assert.equal(block.attributes.emulate_3pc, 1)
   })
 
-  it('indexes storage objects by backstore name', () => {
-    const byName = storageObjectsByName(cfg)
-    const names = [...byName.keys()]
-    names.sort()
-    assert.deepEqual(names, ['gtiscsi_lun2', 'gtiscsi_vol1'])
-    assert.equal(byName.get('gtiscsi_vol1')!.dev, '/dev/zvol/gtiscsi/vol1')
+  it('finds a storage object by backstore IDENTITY, (plugin, name)', () => {
+    assert.equal(findBackstore(cfg.storageObjects, 'block', 'gtiscsi_vol1')!.dev, '/dev/zvol/gtiscsi/vol1')
+    assert.equal(findBackstore(cfg.storageObjects, 'iblock', 'gtiscsi_vol1')!.dev, '/dev/zvol/gtiscsi/vol1')
+    assert.equal(findBackstore(cfg.storageObjects, 'fileio', 'gtiscsi_lun2')!.dev, '/gtiscsi/images/lun2.raw')
+    assert.equal(findBackstore(cfg.storageObjects, 'fileio', 'gtiscsi_vol1'), undefined)
   })
 
   it('reads the shipped fileio defaults from the pre-tuning capture (GT-26)', () => {
@@ -273,5 +272,48 @@ describe('parseLioSaveconfig — totality and fail-open', () => {
     assert.ok(cfg)
     assert.equal(cfg.targets[0].iqn, 'iqn.2026-08.dev.anas.gtiscsi:target1')
     assert.equal(cfg.storageObjects.length, 2)
+  })
+})
+
+describe('saveconfig-twin-names.json — one name under two plugins (GT 2026-11-19)', () => {
+  // The capture proves LIO allows the SAME backstore name under two plugins:
+  // a fileio and a block object both named `gtdup`, each mapped as its own
+  // LUN, saved by targetcli with the same `name` and a different `plugin`.
+  // The parser must lose neither twin — every name-keyed join downstream
+  // silently picks one for both rows.
+  const cfg = parseFixture('saveconfig-twin-names.json')
+
+  it('keeps both storage objects when they share a name', () => {
+    assert.deepEqual(cfg.storageObjects.map(s => s.name), ['gtdup', 'gtdup'])
+    const byPlugin = new Map(cfg.storageObjects.map(s => [s.plugin, s]))
+    assert.equal(byPlugin.size, 2)
+    assert.equal(byPlugin.get('fileio')!.dev, '/var/tmp/gtdup-file.img')
+    assert.equal(byPlugin.get('fileio')!.size, 16777216)
+    assert.equal(byPlugin.get('fileio')!.wwn, '386ad660-18a8-4dc6-b0ff-eb9da4b4475c')
+    assert.equal(byPlugin.get('block')!.dev, '/dev/loop2')
+    assert.equal(byPlugin.get('block')!.wwn, '09b8ef0c-beec-421b-8bfa-4993a095166e')
+  })
+
+  it('parses the storage_object of each LUN into ITS OWN (plugin, name) pair', () => {
+    const luns = cfg.targets[0]!.tpgs[0]!.luns
+    assert.deepEqual(
+      luns.map(l => ({ index: l.index, plugin: l.plugin, backstoreName: l.backstoreName })),
+      [
+        { index: 0, plugin: 'block', backstoreName: 'gtdup' },
+        { index: 1, plugin: 'fileio', backstoreName: 'gtdup' },
+      ],
+    )
+  })
+
+  it('findBackstore tells the twins apart; no plugin, twins answer NOT RESOLVED', () => {
+    assert.equal(findBackstore(cfg.storageObjects, 'block', 'gtdup')!.dev, '/dev/loop2')
+    assert.equal(findBackstore(cfg.storageObjects, 'fileio', 'gtdup')!.dev, '/var/tmp/gtdup-file.img')
+    // No plugin named and TWO twins: not resolved, never a guess.
+    assert.equal(findBackstore(cfg.storageObjects, null, 'gtdup'), undefined)
+    // No plugin named and ONE carrier of the name: that one (unchanged
+    // name-only behaviour) — here the other fixture, which has no twins.
+    const single = parseFixture('saveconfig-final.json')
+    assert.equal(findBackstore(single.storageObjects, null, 'gtiscsi_vol1')!.dev, '/dev/zvol/gtiscsi/vol1')
+    assert.equal(findBackstore(single.storageObjects, 'iblock', 'gtiscsi_vol1')!.dev, '/dev/zvol/gtiscsi/vol1')
   })
 })

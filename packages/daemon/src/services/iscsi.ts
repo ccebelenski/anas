@@ -40,7 +40,7 @@ import type { StubVerdict } from './iscsi-stub.js'
 import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { anasTargetName, portalKey } from '@anas/shared'
-import { LIO_SAVECONFIG_PATH, readLioSaveconfigState, storageObjectsByName } from '../parsers/lio-saveconfig.js'
+import { findBackstore, LIO_SAVECONFIG_PATH, readLioSaveconfigState } from '../parsers/lio-saveconfig.js'
 import { PVE_STORAGE_CFG, readPveStorages, readZfsMountpointsFull } from '../parsers/pve-storage.js'
 import { readAhrPools } from './ahr-topology.js'
 import { filesystemOf } from './backup-consistency.js'
@@ -591,11 +591,9 @@ interface TpgBuild {
   liveTpg?: ConfigfsTpg
 }
 
-/** The live and persisted halves of one target, and the backstores both name. */
+/** The target being joined. */
 interface TargetSources {
   iqn: string
-  persistedStorage: Map<string, SaveconfigStorageObject>
-  liveStorage: Map<string, ConfigfsBackstore>
 }
 
 /**
@@ -612,7 +610,7 @@ function buildTpg(
   liveTpg: ConfigfsTpg | undefined,
   persistedTpg: SaveconfigTpg | undefined,
 ): TpgBuild {
-  const { iqn, persistedStorage, liveStorage } = src
+  const { iqn } = src
 
   // --- portals: union, live first ---------------------------------------
   const portals = new Map<string, IscsiPortal>()
@@ -679,8 +677,20 @@ function buildTpg(
     const liveLun = liveLunByIndex.get(index)
     const persistedLun = persistedLunByIndex.get(index)
     const name = liveLun?.backstoreName ?? persistedLun?.backstoreName ?? ''
-    const liveBackstore = name ? liveStorage.get(name) : undefined
-    const persistedBackstore = name ? persistedStorage.get(name) : undefined
+    // The join looks the backstore up by IDENTITY (own.4 N4), and each side
+    // with its OWN LUN's reference: the live link names a plugin directory,
+    // the saved `storage_object` names a plugin, and the two may differ (a
+    // backstore re-created under the other plugin since the last save). A
+    // side that has a LUN never borrows the other side's plugin: a live LUN
+    // whose link could not be read has an UNKNOWN plugin, and then the name
+    // answers alone — the one backstore carrying it, and twins answer "not
+    // resolved". Only a side with NO LUN at this index (a saved-only LUN
+    // asking whether its backstore is still live; a live-only LUN asking
+    // whether its backstore was saved) asks with the other side's reference.
+    const livePlugin = liveLun ? liveLun.plugin : (persistedLun?.plugin ?? null)
+    const liveBackstore = findBackstore(ctx.live.backstores, livePlugin, name)
+    const savedPlugin = persistedLun ? persistedLun.plugin : (liveLun?.plugin ?? null)
+    const persistedBackstore = findBackstore(ctx.persisted?.storageObjects ?? [], savedPlugin, name)
 
     const plugin = normalizePlugin(
       liveBackstore?.plugin ?? liveLun?.plugin ?? persistedBackstore?.plugin ?? persistedLun?.plugin ?? '',
@@ -812,8 +822,6 @@ function buildTpg(
 export async function buildIscsiTargets(ctx: IscsiReadContext): Promise<IscsiTargetDetail[]> {
   const persistedByIqn = new Map((ctx.persisted?.targets ?? []).map(t => [t.iqn, t]))
   const liveByIqn = new Map(ctx.live.targets.map(t => [t.iqn, t]))
-  const persistedStorage = ctx.persisted ? storageObjectsByName(ctx.persisted) : new Map<string, SaveconfigStorageObject>()
-  const liveStorage = new Map(ctx.live.backstores.map(b => [b.name, b]))
 
   const iqns = [...new Set([...liveByIqn.keys(), ...persistedByIqn.keys()])]
   iqns.sort()
@@ -822,7 +830,7 @@ export async function buildIscsiTargets(ctx: IscsiReadContext): Promise<IscsiTar
   for (const iqn of iqns) {
     const liveTarget = liveByIqn.get(iqn)
     const persistedTarget = persistedByIqn.get(iqn)
-    const src: TargetSources = { iqn, persistedStorage, liveStorage }
+    const src: TargetSources = { iqn }
 
     const tags = [...new Set([
       ...(liveTarget?.tpgs ?? []).map(t => t.tag),

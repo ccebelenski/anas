@@ -422,7 +422,67 @@ export async function readLioSaveconfig(path: string = LIO_SAVECONFIG_PATH): Pro
   return (await readLioSaveconfigState(path)).config
 }
 
-/** Index a saveconfig's storage objects by backstore name. */
-export function storageObjectsByName(cfg: LioSaveconfig): Map<string, SaveconfigStorageObject> {
-  return new Map(cfg.storageObjects.map(s => [s.name, s]))
+/**
+ * Normalise a backstore plugin name to ONE vocabulary. configfs names the block
+ * plugin's directory `iblock_<n>` while saveconfig calls the same plugin
+ * `block`; joining the two sources requires picking one, and saveconfig's is the
+ * one `targetcli` itself takes on the command line.
+ *
+ * (own.4 N4) It lives here, next to the join helpers, because BOTH the configfs
+ * reader and this parser need it and this module is the dependency-free leaf
+ * they can each reach without a cycle — services already import parsers, never
+ * the reverse. `services/iscsi-configfs.ts` re-exports it unchanged.
+ */
+export function normalizePlugin(plugin: string): string {
+  return plugin === 'iblock' ? 'block' : plugin
+}
+
+/**
+ * The backstore the NAME refers to, when exactly ONE backstore has it. With
+ * two plugins holding it the reader could not tell which is meant, and a read
+ * that could not tell never picks one: undefined.
+ */
+function soleNamedBackstore<T extends { name: string }>(
+  backstores: readonly T[],
+  name: string,
+): T | undefined {
+  if (name === '')
+    return undefined
+  let sole: T | undefined
+  for (const b of backstores) {
+    if (b.name !== name)
+      continue
+    if (sole !== undefined)
+      return undefined
+    sole = b
+  }
+  return sole
+}
+
+/**
+ * A backstore's identity is its NORMALISED plugin AND its name. LIO allows the
+ * same name under TWO plugins (GT 2026-11-19,
+ * `fixtures/iscsi/saveconfig-twin-names.json`: `fileio_0/gtdup` and
+ * `iblock_1/gtdup` coexist and saveconfig writes both with the same `name`),
+ * so a lookup by name alone hands one twin's facts to both rows.
+ *
+ * THE LUN → backstore lookup, over either source (a live configfs backstore
+ * or a saved storage object). A LUN names its backstore by (plugin, name) —
+ * the live link's plugin directory (`parseLunSymlinkTarget`) or the saved
+ * `storage_object` path (`parseStorageObjectRef`) — and the lookup uses BOTH
+ * parts. When the LUN could not name the plugin its reference was malformed,
+ * which drops the name with it (both parsers return null as a pair), so the
+ * plugin is unknown only for a hand-built state: there the answer is the one
+ * backstore carrying that name — the name-only answer, kept for the single
+ * case where it is not a guess. Twins answer undefined.
+ */
+export function findBackstore<T extends { name: string, plugin: string }>(
+  backstores: readonly T[],
+  plugin: string | null,
+  name: string,
+): T | undefined {
+  if (plugin === null || plugin === '')
+    return soleNamedBackstore(backstores, name)
+  const wanted = normalizePlugin(plugin)
+  return backstores.find(b => b.name === name && normalizePlugin(b.plugin) === wanted)
 }

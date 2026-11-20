@@ -47,6 +47,7 @@ import type { BackingClassification } from './iscsi-ownership.js'
 import type { IscsiReadContext } from './iscsi.js'
 import type { RestoreJobFacts, RestoreMarkRead } from './restore-mark.js'
 import { portalKey } from '@anas/shared'
+import { findBackstore } from '../parsers/lio-saveconfig.js'
 import { holeKey, holeRepairVerdict } from './iscsi-hole.js'
 import { classifyBacking } from './iscsi-ownership.js'
 import { iscsiAvailability, liveUnreadablePaths, normalizePlugin, targetTpgs } from './iscsi.js'
@@ -187,7 +188,6 @@ export { restoreMarkDetail, restoreMarkState }
  */
 export function restoreHoles(ctx: IscsiReadContext, targets: IscsiTargetDetail[]): { hole: IscsiMissingLun, target: IscsiTargetDetail }[] {
   const persistedByIqn = new Map((ctx.persisted?.targets ?? []).map(t => [t.iqn, t]))
-  const persistedBackstores = new Map((ctx.persisted?.storageObjects ?? []).map(s => [s.name, s]))
   const holes: { hole: IscsiMissingLun, target: IscsiTargetDetail }[] = []
   for (const target of targets) {
     // EVERY TPG (cr3, ISCSI-H2): a hole in a second TPG is as much a hole as
@@ -213,7 +213,11 @@ export function restoreHoles(ctx: IscsiReadContext, targets: IscsiTargetDetail[]
         const persistedLun = persistedTpg?.luns.find(l => l.index === lun.index)
         if (!persistedLun)
           continue
-        const backstore = persistedLun.backstoreName ? persistedBackstores.get(persistedLun.backstoreName) : undefined
+        // The hole's storage object is looked up by IDENTITY (own.4 N4): the
+        // saved LUN's own `storage_object` names the plugin, so with twins
+        // under one name the hole carries ITS twin's path and attributes —
+        // never the other plugin's.
+        const backstore = findBackstore(ctx.persisted?.storageObjects ?? [], persistedLun.plugin, persistedLun.backstoreName ?? '')
         const backingPath = backstore?.dev ?? lun.backingPath
         const hole: IscsiMissingLun = {
           targetIqn: target.iqn,
@@ -264,8 +268,6 @@ export function computeIscsiHealth(
 
   const liveByIqn = new Map(ctx.live.targets.map(t => [t.iqn, t]))
   const persistedByIqn = new Map((ctx.persisted?.targets ?? []).map(t => [t.iqn, t]))
-  const liveBackstoreNames = new Set(ctx.live.backstores.map(b => b.name))
-  const persistedBackstores = new Map((ctx.persisted?.storageObjects ?? []).map(s => [s.name, s]))
   const liveUnreadable = liveUnreadablePaths(ctx)
 
   for (const target of targets) {
@@ -399,9 +401,18 @@ export function computeIscsiHealth(
 
       // --- a backstore whose live backing path no longer matches the saved one -
       for (const lun of tpg.luns) {
-        if (!lun.name || !liveBackstoreNames.has(lun.name))
+        // Both sides of this comparison are by IDENTITY (own.4 N4), each
+        // with its own reference: the row's plugin is the LIVE backstore's;
+        // the saved object is the one the SAVED LUN at this index names (its
+        // plugin may differ: a backstore re-created under the other plugin
+        // since the last save is exactly the change this reports). With twins
+        // under one name a name alone would compare this LUN against the
+        // other twin's saved path.
+        if (!findBackstore(ctx.live.backstores, lun.plugin, lun.name))
           continue
-        const persisted = persistedBackstores.get(lun.name)
+        const savedLun = persistedTpg?.luns.find(l => l.index === lun.index)
+        const savedPlugin = savedLun && savedLun.backstoreName === lun.name ? savedLun.plugin : lun.plugin
+        const persisted = findBackstore(ctx.persisted?.storageObjects ?? [], savedPlugin, lun.name)
         if (persisted && persisted.dev !== lun.backingPath) {
           foreignChanges.push({
             kind: 'backing-path-changed',

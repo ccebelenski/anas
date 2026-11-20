@@ -1752,7 +1752,12 @@ export const IscsiClaim = z.object({
    * consumer that keys on `targetIqn` does not see this claim at all.
    */
   unmapped: z.literal(true).optional(),
-  /** The backstore plugin (`block` / `fileio`), on an `unmapped` claim. */
+  /**
+   * The backstore plugin (`block` / `fileio`): on an `unmapped` claim, and
+   * (own.4 N4) on a `lunMissing` one too — a backstore's identity is
+   * (plugin, name), so a claim that outlives the row it came from must be
+   * able to say WHICH backstore it means.
+   */
   plugin: z.string().optional(),
   /**
    * The LUN is in the saved configuration and missing from the live one. It

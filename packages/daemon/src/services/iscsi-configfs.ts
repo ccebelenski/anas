@@ -48,6 +48,7 @@
 import { readdir, readFile, readlink, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { lioAuthUnset } from '@anas/shared'
+import { normalizePlugin } from '../parsers/lio-saveconfig.js'
 
 /** The configfs mount point of the LIO target core. */
 export const CONFIGFS_TARGET_ROOT = '/sys/kernel/config/target'
@@ -148,15 +149,11 @@ export interface ConfigfsOptions {
   blockRoot?: string
 }
 
-/**
- * Normalise a backstore plugin name to ONE vocabulary. configfs names the block
- * plugin's directory `iblock_<n>` while saveconfig calls the same plugin
- * `block`; joining the two sources requires picking one, and saveconfig's is the
- * one `targetcli` itself takes on the command line.
- */
-export function normalizePlugin(plugin: string): string {
-  return plugin === 'iblock' ? 'block' : plugin
-}
+// own.4 (N4): the plugin vocabulary now lives with the saveconfig parser —
+// the dependency-free leaf both sources reach without a cycle, and where the
+// (plugin, name) identity (findBackstore) lives. Re-exported
+// unchanged so every existing importer is untouched.
+export { normalizePlugin }
 
 /** A live backstore under `core/<plugin>_<n>/<name>/`. */
 export interface ConfigfsBackstore {

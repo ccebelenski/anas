@@ -6,13 +6,12 @@
  * is named in a sentence. Nothing here reads or writes the live tree.
  */
 import type { IscsiHoleRepair, IscsiHoleRepairState, IscsiLunAttributes, IscsiMissingLun, IscsiRestoreMarkState, IscsiTargetDetail } from '@anas/shared'
-import type { SaveconfigStorageObject } from '../parsers/lio-saveconfig.js'
 import type { ConfigfsBackstore, LioLiveState } from './iscsi-configfs.js'
 import type { HoleReplayRecord } from './iscsi-repair.js'
 import type { DeviceStat } from './iscsi-served.js'
 import type { IscsiReadContext } from './iscsi.js'
 import type { RestoreJobRecord, RestoreMarkRead } from './restore-mark.js'
-import { storageObjectsByName } from '../parsers/lio-saveconfig.js'
+import { findBackstore } from '../parsers/lio-saveconfig.js'
 import { lunsMappingBackstore, normalizePlugin } from './iscsi-configfs.js'
 import { aclNamesRefusal, attributeTokens, backingPathRefusal, backstorePath, configshellSafe, handsOffRefusal, ISCSI_DEFAULT_WRITE_BACK, liveBackstoreOf, replayAttributes, servedDevice, tpgPath } from './iscsi-rules.js'
 import { attributesFromPersisted, targetTpgs } from './iscsi.js'
@@ -123,10 +122,15 @@ export function holeReplayRecord(
   missing: IscsiMissingLun,
   targets: IscsiTargetDetail[],
 ): HoleReplayRecord {
-  const persistedStorage = ctx.persisted ? storageObjectsByName(ctx.persisted) : new Map<string, SaveconfigStorageObject>()
   const targetByIqn = new Map(targets.map(t => [t.iqn, t]))
 
-  const store = persistedStorage.get(missing.backstoreName)
+  // The hole's storage object is looked up by IDENTITY, (plugin, name) — the
+  // hole record carries the plugin the saved `storage_object` named (own.4
+  // N4: LIO allows one name under two plugins, GT 2026-11-19). A hole record
+  // with no plugin falls back to the ONE saved object carrying the name;
+  // twins answer "not resolved", and the replay below proceeds from the hole
+  // itself instead of guessing which twin to recreate.
+  const store = findBackstore(ctx.persisted?.storageObjects ?? [], missing.plugin, missing.backstoreName)
   const plugin = normalizePlugin(store?.plugin ?? missing.plugin)
   const backingPath = store?.dev || missing.backingPath
   const attributes: IscsiLunAttributes = store

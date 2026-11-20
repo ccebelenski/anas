@@ -43,6 +43,12 @@ Two more real captures, both plain stdout, nothing written to the node:
 |---|---|---|
 | `host-fw-disabled-rule.txt` | A node's own `host.fw`, three lines: `[RULES]`, a blank line, and `\|IN ACCEPT -p tcp -dport 3260 # probe` | REAL capture from a PVE 9 node. A rule made with `pvesh create /nodes/<node>/firewall/rules --type in --action ACCEPT --dport 3260 --proto tcp --enable 0 --comment probe` lands in `/etc/pve/nodes/<node>/host.fw` — NOT in `/etc/pve/firewall/` (which held no file). The leading `\|` is PVE's DISABLED marker. `services/pve-firewall.ts` reads the node's file via `/etc/pve/local/host.fw`. |
 
+## Added for `own.4(N4)` (2026-11-19, twin-name capture on the stunt node, PVE 9.2.21, kernel 7.0.14-23)
+
+| File | What it is | Provenance |
+|---|---|---|
+| `saveconfig-twin-names.json` | A `saveconfig.json` written by targetcli when the SAME backstore name exists under TWO plugins: a `fileio` object `gtdup` (`/var/tmp/gtdup-file.img`, 16 MiB) and a `block` object `gtdup` (`/dev/loop2`), mapped as LUN 0 (block) and LUN 1 (fileio) of `iqn.2026-11.test.gtdup:t1`. LIO allows it, and the saved file carries both storage objects with the same `name` and different `plugin` — the state the (plugin, name) backstore-identity rule exists for. | REAL capture; no CHAP secrets (`node_acls` empty), so nothing redacted |
+
 | File | What it is | Provenance |
 |---|---|---|
 | `package-versions.txt` | `dpkg-query -W` + `pveversion` + `uname -r` + `zfs --version` | real capture |
