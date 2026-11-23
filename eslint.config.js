@@ -34,5 +34,14 @@ export default antfu({
     // This repo uses the node:test runner (tsx --test), not vitest —
     // the auto-fix for this rule rewrites imports to a dependency we don't have
     'test/no-import-node-test': 'off',
+    // `any` switches the compiler off for whatever it touches: outside text is
+    // typed `unknown` and narrowed (ruling 2026-11-23). Tests may build partial
+    // fixtures with it.
+    'ts/no-explicit-any': 'error',
+  },
+}, {
+  files: ['**/__tests__/**', '**/*.test.ts', '**/*.spec.ts', 'tests/**', 'test/**'],
+  rules: {
+    'ts/no-explicit-any': 'off',
   },
 })

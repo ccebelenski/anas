@@ -396,7 +396,7 @@ export class DiskIdentityCache {
       // failure.
       if (isSmartctlStandby(result))
         return { kind: 'standby' }
-      let data: any
+      let data: SmartctlIdentityDoc
       try {
         data = JSON.parse(result.stdout)
       }
@@ -449,7 +449,28 @@ function emptyIdentity(): DiskIdentity {
   }
 }
 
-function formatInterface(data: any): string | null {
+/**
+ * The fields of a `smartctl -iH --json` document this file reads. The shape is
+ * smartctl's word, not checked here: every field is optional and each read
+ * falls to null (the same trust `parsePowerMode` and `isSmartctlProbeFailure`
+ * place in it).
+ */
+interface SmartctlIdentityDoc {
+  model_family?: string
+  model_name?: string
+  form_factor?: { name?: string }
+  firmware_version?: string
+  trim?: { supported?: boolean }
+  smart_status?: { passed?: boolean }
+  sata_version?: { string?: string }
+  nvme_version?: { string?: string }
+  device?: { name?: string, protocol?: string }
+  power_mode?: { ata_value?: number, name?: string }
+  smartctl?: { exit_status?: number, messages?: Array<{ string?: string, severity?: string }> }
+  [key: string]: unknown
+}
+
+function formatInterface(data: SmartctlIdentityDoc): string | null {
   if (data.sata_version?.string)
     return data.sata_version.string
   if (data.nvme_version?.string)
