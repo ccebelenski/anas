@@ -10,7 +10,7 @@ import type { IscsiPaths } from '../services/iscsi.js'
 import type { PveFootprint } from '../services/pve-footprint.js'
 import type { ReplicaTargetRead } from '../services/replication-holds.js'
 import type { Transport } from '../services/replication-transport.js'
-import { CloneSnapshotRequest, CreateDatasetRequest as CreateDatasetRequestSchema, CreateSnapshotRequest, DatasetPath, DestroyDatasetQuery, lunGrowGuidance, PoolName, RenameSnapshotRequest, reservedDatasetSegment, RollbackSnapshotQuery, SetAccessRequest, SnapshotName, UpdateDatasetPropertiesRequest as UpdateDatasetPropertiesRequestSchema } from '@anas/shared'
+import { CloneSnapshotRequest, configPathKey, CreateDatasetRequest as CreateDatasetRequestSchema, CreateSnapshotRequest, DatasetPath, DestroyDatasetQuery, lunGrowGuidance, PoolName, RenameSnapshotRequest, reservedDatasetSegment, RollbackSnapshotQuery, sameConfigPath, SetAccessRequest, SnapshotName, UpdateDatasetPropertiesRequest as UpdateDatasetPropertiesRequestSchema } from '@anas/shared'
 import { parseExports } from '../parsers/exports.js'
 import { parseSmbConf } from '../parsers/smb-conf.js'
 import { parseZfsJson } from '../parsers/utils.js'
@@ -1542,14 +1542,16 @@ export async function datasetRoutes(
     if (opts.smbConfPath) {
       const text = await readSmbConfAbsentAsEmpty(opts.smbConfPath)
       for (const share of parseSmbConf(text).shares) {
-        if (share.path === mountpoint)
+        // The question is "serves EXACTLY this path" (own.5 c) — spelling
+        // noise is one directory; a share below the mountpoint is another.
+        if (sameConfigPath(share.path, mountpoint))
           shares.push({ protocol: 'smb', name: share.name })
       }
     }
     if (opts.exportsPath) {
       const text = await readConfig(opts.exportsPath)
       for (const exp of parseExports(text)) {
-        if (exp.path === mountpoint)
+        if (sameConfigPath(exp.path, mountpoint))
           shares.push({ protocol: 'nfs', name: exp.path })
       }
     }
@@ -1564,13 +1566,17 @@ export async function datasetRoutes(
    * simply contributes no entries for that protocol.
    */
   async function sharedPathProtocols(): Promise<Map<string, Set<'smb' | 'nfs'>>> {
+    // Keyed by configPathKey — the same "serves EXACTLY this path" question
+    // `associatedShares` asks (own.5 c), so a share written `/mnt/x/` lights
+    // the dataset mounted at `/mnt/x`.
     const map = new Map<string, Set<'smb' | 'nfs'>>()
     const add = (path: string, proto: 'smb' | 'nfs') => {
       if (!path)
         return
-      const set = map.get(path) ?? new Set<'smb' | 'nfs'>()
+      const key = configPathKey(path)
+      const set = map.get(key) ?? new Set<'smb' | 'nfs'>()
       set.add(proto)
-      map.set(path, set)
+      map.set(key, set)
     }
     if (opts.smbConfPath) {
       const text = await readSmbConfAbsentAsEmpty(opts.smbConfPath)
@@ -1670,7 +1676,7 @@ export async function datasetRoutes(
       ])
       for (const d of datasets) {
         if (d.mountpoint) {
-          const protos = shareMap.get(d.mountpoint)
+          const protos = shareMap.get(configPathKey(d.mountpoint))
           if (protos && protos.size) {
             // Canonical order (smb, nfs) — matches the schema enum order.
             const over: ('smb' | 'nfs')[] = []

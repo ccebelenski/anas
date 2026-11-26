@@ -2,14 +2,14 @@ import type { ShareAccessGrantRequest, ShareAccessGrantResult, SmbConnection, Sm
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import type { CommandExecutor } from '../executor/types.js'
 import type { JobContext, JobQueue } from '../jobs/queue.js'
-import type { SelfServiceKeys } from '../parsers/smb-conf.js'
+import type { SelfServiceKeys, SmbSection } from '../parsers/smb-conf.js'
 import type { ConfirmStore } from '../safety/confirm.js'
 import type { GuardPass, GuardSpec, ObjectView, Refusal } from '../safety/guard.js'
 import type { AccessObject, AccessService, GrantShare } from '../services/access.js'
 import { createHash } from 'node:crypto'
 import { rm, writeFile } from 'node:fs/promises'
 import { CreateSmbShareRequest, isSmbSharePath, ShareName, SMB_SHARE_PATH_MSG, UpdateSmbGlobalConfigRequest, UpdateSmbShareRequest } from '@anas/shared'
-import { addMissingGrantParams, addShare, customVfsRefusal, getShare, hasCustomVfsObjects, hasShare, parseSmbConf, removeShare, serviceLineRanges, smbOtherConfiguration, smbSectionKey, updateGlobal, updateShare } from '../parsers/smb-conf.js'
+import { addMissingGrantParams, addShare, customVfsRefusal, getShare, hasCustomVfsObjects, parseSmbConf, quotedValidUsersEditRefused, quotedValidUsersMessage, removeShare, serviceLineRanges, smbOtherConfiguration, smbSection, smbSectionKey, smbSectionNameTakenMessage, smbSectionNoPathMessage, updateGlobal, updateShare } from '../parsers/smb-conf.js'
 import { parseSmbStatusJson, parseSmbStatusText } from '../parsers/smbstatus.js'
 import { guardCheck, guardConfirm, guarded, GuardRefusalError, reverify, sendRefusal, smbShareClaim } from '../safety/guard.js'
 import { createAccessService, SET_ACCESS_PRESENTATION_ONLY, signedAccessRequest } from '../services/access.js'
@@ -159,10 +159,11 @@ export async function smbShareRoutes(
   //
   // One spec per verb, both doors: the route answers a refusal in the request,
   // the job re-reads smb.conf and refuses again before it writes — item 1
-  // (vanished share) included. The reads never return null: absence lives in
-  // the per-verb existence gate carrying the routes' existing sentence, which
-  // keeps the hasShare-vs-getShare asymmetry exactly where it is (PUT answers
-  // 404 when the stanza is gone, DELETE when it has no path to remove).
+  // (vanished share) included. The reads never return null: what the name
+  // addresses lives in the per-verb existence gate, which asks `smbSection`
+  // once (own.5 c) — PUT answers 404 when the stanza is gone and when a
+  // pathless section cannot be edited into a share; DELETE answers 404 when
+  // there is no managed stanza to remove.
   //
   // A vanished update fails the JOB with NOT_FOUND, not success and not a
   // false STATE_CHANGED: reverify checks the revision BEFORE the gates, and a
@@ -174,6 +175,16 @@ export async function smbShareRoutes(
 
   const shareNotFound = (name: string): Refusal =>
     ({ status: 404, code: 'NOT_FOUND', message: `SMB share '${name}' not found` })
+
+  /**
+   * The 404 of a door that addressed a share by name and found no managed
+   * one (own.5 c): absence keeps the not-found sentence; a section without a
+   * path names itself as unmanaged, with the name as it is written.
+   */
+  const shareMissingRefusal = (section: Exclude<SmbSection, { code: 'share' }>, name: string): Refusal =>
+    section.code === 'no-path'
+      ? ({ status: 404, code: 'NOT_FOUND', message: smbSectionNoPathMessage(section.name) })
+      : shareNotFound(name)
 
   /**
    * sha256 of the stanza's own lines (header through one-before-next) — every
@@ -206,7 +217,11 @@ export async function smbShareRoutes(
    */
   const sharePathGate = (path: string) => async (): Promise<Refusal | null> => sharePathRefusal(path)
 
-  function smbUpdateGuardSpec(name: string, movedPath?: string): GuardSpec<SmbShareObject> {
+  /** The quoted-account-list refusal, one shape for the gate and the job's last-moment check. */
+  const quotedListRefusal = (name: string): Refusal =>
+    ({ status: 400, code: 'VALIDATION_ERROR', message: quotedValidUsersMessage(name) })
+
+  function smbUpdateGuardSpec(name: string, movedPath?: string, validUsers?: readonly string[]): GuardSpec<SmbShareObject> {
     return {
       operation: 'smb.config.set',
       object: {
@@ -222,7 +237,16 @@ export async function smbShareRoutes(
         },
       },
       gates: [
-        async o => (hasShare(o.text, name) ? null : shareNotFound(name)),
+        async (o) => {
+          const section = smbSection(o.text, name)
+          return section.code === 'share' ? null : shareMissingRefusal(section, name)
+        },
+        // own.5 c (operator decision 2026-11-26): a `valid users` written with
+        // quotes is not edited — re-joining the read model's fragments would
+        // silently change whom the list admits. The same status and code as
+        // the custom-`vfs objects` refusal: both say "ANAS does not edit this
+        // part of the stanza". No confirm rides past it.
+        async o => (quotedValidUsersEditRefused(o.text, name, validUsers) ? quotedListRefusal(name) : null),
         // An edit that MOVES the path re-asks the claim on the new one; the
         // stanza's own path sent back unchanged is no move (cr3.shares L6).
         ...(movedPath !== undefined
@@ -239,13 +263,26 @@ export async function smbShareRoutes(
       // A remove deletes the whole stanza — nothing survives to bind a
       // revision to (the mounts precedent); the gate re-answers the 404.
       object: smbShareView(name),
-      gates: [async o => (getShare(o.text, name) ? null : shareNotFound(name))],
+      gates: [async (o) => {
+        const section = smbSection(o.text, name)
+        return section.code === 'share' ? null : shareMissingRefusal(section, name)
+      }],
       locks: async () => [smbShareClaim(name)],
     }
   }
 
   const shareExists = (name: string): Refusal =>
     ({ status: 409, code: 'CONFLICT', message: `SMB share '${name}' already exists` })
+
+  /**
+   * Create's answer for a name slot a section already holds (own.5 c): a
+   * managed share keeps the exists sentence; a pathless section names itself
+   * as taken, with the name as it is written.
+   */
+  const slotTakenRefusal = (section: Exclude<SmbSection, { code: 'absent' }>, name: string): Refusal =>
+    section.code === 'no-path'
+      ? ({ status: 409, code: 'CONFLICT', message: smbSectionNameTakenMessage(section.name) })
+      : shareExists(name)
 
   function smbCreateGuardSpec(name: string, path: string): GuardSpec<SmbShareObject> {
     return {
@@ -256,7 +293,10 @@ export async function smbShareRoutes(
       // while the create waits refuses there, so no duplicate stanza is ever
       // written. The job's transform carries the last-moment backstop.
       object: smbShareView(name),
-      gates: [async o => (hasShare(o.text, name) ? shareExists(name) : null), sharePathGate(path)],
+      gates: [async (o) => {
+        const section = smbSection(o.text, name)
+        return section.code === 'absent' ? null : slotTakenRefusal(section, name)
+      }, sharePathGate(path)],
       locks: async () => [smbShareClaim(name)],
     }
   }
@@ -630,11 +670,12 @@ export async function smbShareRoutes(
     const name = nameParsed.data
 
     const text = await readSmbConf()
-    const share = getShare(text, name)
-    if (!share) {
+    const section = smbSection(text, name)
+    if (section.code !== 'share') {
       reply.code(404)
-      return { error: { code: 'NOT_FOUND', message: `SMB share '${name}' not found` } }
+      return { error: { code: 'NOT_FOUND', message: shareMissingRefusal(section, name).message } }
     }
+    const share = section.share
 
     const connections = await connectionsFor(share.name)
     const detail: SmbShareDetail = {
@@ -662,13 +703,13 @@ export async function smbShareRoutes(
       reply.send({ error: { code: 'VALIDATION_ERROR', message: `Invalid share name: ${nameParsed.error.issues[0]?.message}` } })
       return null
     }
-    const share = getShare(await readSmbConf(), nameParsed.data)
-    if (!share) {
+    const section = smbSection(await readSmbConf(), nameParsed.data)
+    if (section.code !== 'share') {
       reply.code(404)
-      reply.send({ error: { code: 'NOT_FOUND', message: `SMB share '${nameParsed.data}' not found` } })
+      reply.send({ error: { code: 'NOT_FOUND', message: shareMissingRefusal(section, nameParsed.data).message } })
       return null
     }
-    return { name: share.name, path: share.path }
+    return { name: section.share.name, path: section.share.path }
   }
 
   server.get<{ Params: { name: string } }>('/shares/smb/:name/access', async (request, reply) => {
@@ -748,11 +789,13 @@ export async function smbShareRoutes(
             req,
             (current, keys) => {
               // The last-moment backstop (the mounts pattern): between the
-              // reverify read and this transform's own read a [name] stanza
+              // reverify read and this transform's own read a [name] section
               // can still appear — the create refuses with the CONFLICT
-              // sentence and smb.conf keeps its bytes.
-              if (hasShare(current, req.name))
-                throw new GuardRefusalError(shareExists(req.name))
+              // sentence (own.5 c: a pathless section says its own) and
+              // smb.conf keeps its bytes.
+              const slot = smbSection(current, req.name)
+              if (slot.code !== 'absent')
+                throw new GuardRefusalError(slotTakenRefusal(slot, req.name))
               return addShare(current, req, keys)
             },
           )
@@ -805,7 +848,7 @@ export async function smbShareRoutes(
     // route's edit is bound to the stanza's revision — the job writes a merge
     // of THIS stanza or refuses (NOT_FOUND when it vanished, STATE_CHANGED
     // when a hand edit moved it under the request).
-    const spec = smbUpdateGuardSpec(name, req.path)
+    const spec = smbUpdateGuardSpec(name, req.path, req.validUsers)
     const pre = await guardCheck(spec)
     if ('refusal' in pre)
       return sendRefusal(reply, pre.refusal)
@@ -873,10 +916,17 @@ export async function smbShareRoutes(
             (current, keys) => {
               // The last-moment backstop (the mounts pattern): between the
               // reverify read and this transform's own read the stanza can
-              // still go — the edit then refuses with the 404 sentence and
-              // smb.conf keeps its bytes.
-              if (!hasShare(current, name))
-                throw new GuardRefusalError(shareNotFound(name))
+              // still go — the edit then refuses with the 404 sentence
+              // (own.5 c: one that lost its path says its own) and smb.conf
+              // keeps its bytes.
+              const stanza = smbSection(current, name)
+              if (stanza.code !== 'share')
+                throw new GuardRefusalError(shareMissingRefusal(stanza, name))
+              // The quoted-list gate's last-moment twin: a list hand-quoted
+              // after the job's recheck is refused here, on the text about to
+              // be rewritten, never overwritten by the request's list.
+              if (quotedValidUsersEditRefused(current, name, req.validUsers))
+                throw new GuardRefusalError(quotedListRefusal(name))
               const next = updateShare(current, name, req, keys)
               // live proof 0.4.3 F2, re-proof RF1: an edit that runs a grant
               // also writes `inherit acls`, `create mask` and `directory mask`,
@@ -927,9 +977,9 @@ export async function smbShareRoutes(
 
     // Story cr.43: the gate answers the 404 at the route; the job re-runs it
     // under the share's lock, so removing a share that vanished while the job
-    // waited fails NOT_FOUND instead of reporting success. (The gate is
-    // getShare, matching the route's historical 404 — a stanza without a
-    // shareable path is nothing to remove.)
+    // waited fails NOT_FOUND instead of reporting success. (The gate asks
+    // `smbSection`, own.5 c: a section with no path is unmanaged, nothing to
+    // remove, and says so in its own sentence.)
     const spec = smbRemoveGuardSpec(name)
     const pre = await guardCheck(spec)
     if ('refusal' in pre)
@@ -964,10 +1014,12 @@ export async function smbShareRoutes(
       guarded(spec, pre, async () => {
         try {
           await editSmbConf((current) => {
-            // Last-moment backstop: gone since the reverify read — refuse with
-            // the 404 sentence, the file keeps its bytes.
-            if (!getShare(current, name))
-              throw new GuardRefusalError(shareNotFound(name))
+            // Last-moment backstop: gone since the reverify read, or no
+            // longer a managed share (own.5 c) — refuse with the 404
+            // sentence, the file keeps its bytes.
+            const stanza = smbSection(current, name)
+            if (stanza.code !== 'share')
+              throw new GuardRefusalError(shareMissingRefusal(stanza, name))
             return removeShare(current, name)
           })
         }

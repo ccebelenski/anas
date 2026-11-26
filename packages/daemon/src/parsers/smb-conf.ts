@@ -900,6 +900,43 @@ export function customVfsRefusal(share: string): string {
 }
 
 /**
+ * Must an edit that sends `wanted` as the share's `valid users` be refused?
+ * True when the section's current `valid users` value contains a double quote
+ * AND `wanted` is not the list the read model shows for it (parseList of the
+ * current value, same entries in the same order). False when `wanted` is
+ * undefined (the request does not touch the list), when the section or the
+ * parameter is absent, and when the current value has no quote.
+ *
+ * WHY (own.5 c, operator decision 2026-11-26): Samba lets a list entry be
+ * double-quoted to keep a space (`valid users = "@DOMAIN\Domain Users",
+ * "vuser"` is two accounts); the read model splits on the separators and shows
+ * the fragments, and an edit that re-joins edited fragments writes a value
+ * Samba reads as DIFFERENT accounts — silently, with `testparm` satisfied
+ * (captured 4.22.11). An UNCHANGED list still writes back byte-identically
+ * (`sameValue` skips it), so only a changed list on a quoted value is refused;
+ * everything else about the share stays editable. Fail closed: in doubt
+ * whether the request changes the list, refuse.
+ */
+export function quotedValidUsersEditRefused(text: string, name: string, wanted: readonly string[] | undefined): boolean {
+  if (wanted === undefined)
+    return false
+  const doc = parseDoc(text)
+  const group = findGroup(doc, name)
+  if (!group)
+    return false
+  const current = paramValue(groupDefs(doc, group), PARAM.validUsers)
+  if (current === undefined || !current.includes('"'))
+    return false
+  const shown = parseList(current)
+  return shown.length !== wanted.length || shown.some((entry, i) => entry !== wanted[i])
+}
+
+/** The refusal's sentence (operator-approved; do not reword). */
+export function quotedValidUsersMessage(name: string): string {
+  return `The account list of share '${name}' uses quoted names, which ANAS does not edit. Change \`valid users\` in smb.conf directly; the other settings of this share can still be changed here.`
+}
+
+/**
  * Build an SmbShare from a section's definitions, or null if it has no path —
  * such sections (e.g. `[homes]`, `[printers]`) are not path-based file shares
  * ANAS manages, and would not satisfy the schema's AbsolutePath.
@@ -976,23 +1013,55 @@ export function parseSmbConf(text: string): SmbConfView {
   return { global, shares }
 }
 
-/** Return one share by name (case-insensitive), or null. */
-export function getShare(text: string, name: string): SmbShare | null {
+/**
+ * The three things a name-addressed door can find where it asked for a share
+ * (own.5 c): a managed share, a section Samba knows that ANAS does not
+ * manage, or nothing. ONE function answers; `getShare` and `hasShare` are
+ * views of it.
+ *
+ * Samba's naming addresses the slot: case folds and a whitespace RUN
+ * collapses to one, so `[PUB  LIC]` answers for `pub lic` — but the space is
+ * part of the name, and `public` is a service of its own. `[global]` under
+ * any spelling is `absent` here: the global service is not a share section.
+ */
+export type SmbSection
+  = | { code: 'share', share: SmbShare }
+    /** A section of this name is in the file and has no `path`: Samba knows it, ANAS does not manage it. `name` is the section name as written. */
+    | { code: 'no-path', name: string }
+    | { code: 'absent' }
+
+/** What the file holds under this section name (Samba's lookup). */
+export function smbSection(text: string, name: string): SmbSection {
   const doc = parseDoc(text)
   const group = findGroup(doc, name)
   if (!group || group.key === 'global')
-    return null
-  return toSmbShare(group.name, groupDefs(doc, group), findPurgeMarker(doc, group)?.value ?? null)
+    return { code: 'absent' }
+  const share = toSmbShare(group.name, groupDefs(doc, group), findPurgeMarker(doc, group)?.value ?? null)
+  return share ? { code: 'share', share } : { code: 'no-path', name: group.name }
+}
+
+/** Return one share by name (case-insensitive), or null. */
+export function getShare(text: string, name: string): SmbShare | null {
+  const section = smbSection(text, name)
+  return section.code === 'share' ? section.share : null
 }
 
 /**
- * Does a share section by this name exist? Samba's lookup: case- AND
- * whitespace-blind, so `[pub lic]` answers for `public` — a new `[public]`
- * beside it would be left unavailable by Samba.
+ * Does a share section by this name exist? True for a pathless section too:
+ * Samba knows the name, so a create there collides with it.
  */
 export function hasShare(text: string, name: string): boolean {
-  const group = findGroup(parseDoc(text), name)
-  return group !== null && group.key !== 'global'
+  return smbSection(text, name).code !== 'absent'
+}
+
+/** A door asked for a share by name and the file has a section of that name without a path. */
+export function smbSectionNoPathMessage(name: string): string {
+  return `smb.conf has a section '[${name}]' without a path; ANAS does not manage it. Edit the file to change it.`
+}
+
+/** A create asked for a name a pathless section already holds. */
+export function smbSectionNameTakenMessage(name: string): string {
+  return `smb.conf already has a section '[${name}]'. It has no path, so ANAS does not list it; choose another name.`
 }
 
 /**

@@ -1,4 +1,5 @@
 import type { SmbShare, UpdateSmbShareRequest } from '@anas/shared'
+import type { SmbSection } from '../smb-conf.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -19,11 +20,14 @@ import {
   parseMaxSize,
   parseShadowFormatBucket,
   parseSmbConf,
+  quotedValidUsersEditRefused,
+  quotedValidUsersMessage,
   recyclePurgeTargets,
   removeShare,
   serializeDoc,
   shadowFormatFor,
   smbOtherConfiguration,
+  smbSection,
   smbSectionKey,
   updateGlobal,
   updateShare,
@@ -132,6 +136,65 @@ describe('parseSmbConf typed model', () => {
     assert.equal(normalizeKey('read only'), 'readonly')
     assert.equal(normalizeKey('readonly'), 'readonly')
     assert.equal(normalizeKey('  Guest   OK '), 'guestok')
+  })
+})
+
+// own.5 c: one answer to "does a section of this name exist". The table runs
+// the OLD `getShare`/`hasShare` expectations over every shape beside the new
+// three-code answer — the views changed, the behaviour did not.
+describe('smbSection — a managed share, a pathless section, or absent (own.5 c)', () => {
+  // The own.5 c defect input: Debian's default smb.conf holds such sections.
+  const PATHLESS = '[global]\n\tworkgroup = W\n[printers]\n\tprintable = yes\n'
+
+  interface SectionCase {
+    name: string
+    ask: string
+    text: string
+    code: SmbSection['code']
+    /** The section name as written in the file (the first of a merged service). */
+    written: string | null
+    /** null: the door finds no path-based share — the old `getShare` null. */
+    path: string | null
+    /** The old `hasShare` answer. */
+    has: boolean
+  }
+
+  const cases: SectionCase[] = [
+    { name: 'a normal share', ask: 'media', text: FIXTURE, code: 'share', written: 'media', path: '/tank/media', has: true },
+    { name: 'a pathless section', ask: 'printers', text: PATHLESS, code: 'no-path', written: 'printers', path: null, has: true },
+    { name: 'an absent name', ask: 'nope', text: FIXTURE, code: 'absent', written: null, path: null, has: false },
+    { name: 'global is not a share', ask: 'global', text: FIXTURE, code: 'absent', written: null, path: null, has: false },
+    { name: '[ GLOBAL ] asked spelled loud', ask: 'GLOBAL', text: '[ GLOBAL ]\n\tworkgroup = W\n', code: 'absent', written: null, path: null, has: false },
+    { name: '[ GLOBAL ] asked with the spaces', ask: ' Global ', text: '[ GLOBAL ]\n\tworkgroup = W\n', code: 'absent', written: null, path: null, has: false },
+    // The fold is case- and whitespace-RUN-blind; a space is part of the
+    // name, so `public` is a service of its own beside `pub lic`.
+    { name: '[pub lic] asked as public is a different name', ask: 'public', text: '[global]\n\n[pub lic]\n\tpath = /tank/pub\n', code: 'absent', written: null, path: null, has: false },
+    { name: '[pub lic] asked as PUB  LIC (case and a whitespace run)', ask: 'PUB  LIC', text: '[pub lic]\n\tpath = /tank/pub\n', code: 'share', written: 'pub lic', path: '/tank/pub', has: true },
+    { name: 'a pathless [pub lic] names itself as written', ask: 'PUB LIC', text: '[pub lic]\n\tcomment = an operator keeps this\n', code: 'no-path', written: 'pub lic', path: null, has: true },
+    { name: 'one service written twice, the path in the second', ask: 'x', text: '[x]\n\tcomment = first\n[x]\n\tpath = /tank/x\n', code: 'share', written: 'x', path: '/tank/x', has: true },
+    { name: 'one service written twice, the path in the first', ask: 'Y', text: '[y]\n\tpath = /tank/y\n[Y]\n\tcomment = second\n', code: 'share', written: 'y', path: '/tank/y', has: true },
+  ]
+
+  for (const c of cases) {
+    it(c.name, () => {
+      const section = smbSection(c.text, c.ask)
+      assert.equal(section.code, c.code)
+      if (section.code === 'no-path')
+        assert.equal(section.name, c.written, 'the name as written in the file, not as asked')
+      const share = getShare(c.text, c.ask)
+      if (c.path === null) {
+        assert.equal(share, null, 'getShare: the old null for anything that is not a managed share')
+      }
+      else {
+        assert.equal(share!.name, c.written)
+        assert.equal(share!.path, c.path)
+      }
+      assert.equal(hasShare(c.text, c.ask), c.has)
+    })
+  }
+
+  it('a pathless section stays out of the share list (the list does not show it)', () => {
+    assert.deepEqual(parseSmbConf(PATHLESS).shares, [])
   })
 })
 
@@ -1784,5 +1847,76 @@ describe('smbOtherConfiguration — what the main file loads (own.5)', () => {
 
   it('a file with no directives answers nothing', () => {
     assert.deepEqual(smbOtherConfiguration('[global]\n\tworkgroup = WG\n[data]\n\tpath = /srv/data\n'), [])
+  })
+})
+
+// own.5 c part two: an account list written with quotes is not edited. The read
+// side is UNCHANGED (the fragments are what the panel shows); this is the one
+// refusal the parser owns, asked by both update gates.
+describe('quoted valid users — an edit of a quoted account list is refused (own.5 c)', () => {
+  const QUOTED = [
+    '[global]',
+    '\tworkgroup = WORKGROUP',
+    '',
+    '[domain]',
+    '\tpath = /tank/domain',
+    '\tvalid users = "@DOMAIN\\Domain Users", "vuser"',
+    '',
+    '[plain]',
+    '\tpath = /tank/plain',
+    '\tvalid users = alice bob',
+    '',
+  ].join('\n')
+  /** The three fragments the read model shows for the quoted value. */
+  const FRAGMENTS = getShare(QUOTED, 'domain')!.validUsers
+
+  it('the read model still shows the three fragments (the read side is untouched)', () => {
+    assert.deepEqual(FRAGMENTS, ['"@DOMAIN\\Domain', 'Users"', '"vuser"'])
+  })
+
+  it('a request that does not touch the list (undefined) is never refused', () => {
+    assert.equal(quotedValidUsersEditRefused(QUOTED, 'domain', undefined), false)
+  })
+
+  it('sending the fragments back unchanged is not an edit — not refused', () => {
+    assert.equal(quotedValidUsersEditRefused(QUOTED, 'domain', FRAGMENTS), false)
+  })
+
+  it('dropping one fragment is an edit of a quoted list — refused', () => {
+    assert.equal(quotedValidUsersEditRefused(QUOTED, 'domain', FRAGMENTS.slice(0, 2)), true)
+  })
+
+  it('reordering the fragments is an edit — refused (fail closed)', () => {
+    assert.equal(quotedValidUsersEditRefused(QUOTED, 'domain', [FRAGMENTS[1]!, FRAGMENTS[0]!, FRAGMENTS[2]!]), true)
+  })
+
+  it('clearing a quoted list is an edit — refused', () => {
+    assert.equal(quotedValidUsersEditRefused(QUOTED, 'domain', []), true)
+  })
+
+  it('an unquoted list edits whatever it is sent', () => {
+    assert.equal(quotedValidUsersEditRefused(QUOTED, 'plain', ['alice']), false)
+    assert.equal(quotedValidUsersEditRefused(QUOTED, 'plain', ['alice', 'bob']), false)
+    assert.equal(quotedValidUsersEditRefused(QUOTED, 'plain', []), false)
+  })
+
+  it('an absent share answers false — the existence gate owns that door', () => {
+    assert.equal(quotedValidUsersEditRefused(QUOTED, 'nope', ['x']), false)
+  })
+
+  it('a list with no valid users parameter at all answers false', () => {
+    assert.equal(quotedValidUsersEditRefused('[nopathlist]\n\tpath = /tank/x\n', 'nopathlist', ['x']), false)
+  })
+
+  it('`VALID USERS` written in capitals with a quoted value refuses a change', () => {
+    const caps = QUOTED.replace('valid users = "@DOMAIN', 'VALID USERS = "@DOMAIN')
+    assert.equal(quotedValidUsersEditRefused(caps, 'domain', ['someone']), true)
+    // and still waves the unchanged list through.
+    assert.equal(quotedValidUsersEditRefused(caps, 'domain', getShare(caps, 'domain')!.validUsers), false)
+  })
+
+  it('the sentence names the share and points at smb.conf (one function holds it)', () => {
+    const approved = 'The account list of share \'domain\' uses quoted names, which ANAS does not edit. Change `valid users` in smb.conf directly; the other settings of this share can still be changed here.'
+    assert.equal(quotedValidUsersMessage('domain'), approved)
   })
 })

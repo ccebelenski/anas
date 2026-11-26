@@ -46,6 +46,12 @@ Rules:
 
 Set aside 2026-11-26: a compound owner that edits a share in its own file, validates through a temporary copy of the include chain and lets the operator choose a file. The table above is why it is costly: the meaning of a line depends on what an included file opened before it. A separate candidate story (own.6, not authorized): show the entries of the included files ANAS can read, read-only under their file, and let the safety doors count them.
 
+### What ANAS does not edit in a stanza (own.5 (c), 2026-11-26)
+
+- **A section without a `path`** (Debian's default `[homes]` is one; a hand-written `[scanner]` with `printable = yes` is another) is not a share ANAS manages. It is not listed. Detail, access, update and delete answer 404: "smb.conf has a section '[scanner]' without a path; ANAS does not manage it. Edit the file to change it." A create of that name answers 409: "smb.conf already has a section '[scanner]'. It has no path, so ANAS does not list it; choose another name." The reserved names (`homes`, `printers`, `global`) are refused at the request before that.
+- **A `valid users` written with quoted names** (`"DOMAIN\Domain Users"`: names with a space come from a Windows domain; a local Linux name cannot hold one). The read model splits the value on blanks and commas, so the panel shows fragments; that split is what writes an untouched list back byte-identically. A changed list is refused with 400: "The account list of share 'eng' uses quoted names, which ANAS does not edit. Change `valid users` in smb.conf directly; the other settings of this share can still be changed here." Ground truth (Samba 4.22.11): `testparm -s` accepts a broken quoted list with exit 0 and reads it as different accounts, so nothing else would catch the edit.
+- Section names match the way Samba matches them: case folds and a run of blanks collapses to one, and a blank is part of the name (`[pub lic]` is not `public`).
+
 ## NFS Exports
 
 | Method | Path | Description | Response |

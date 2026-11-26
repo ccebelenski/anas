@@ -376,6 +376,91 @@ describe('SMB share routes', () => {
     })
   })
 
+  // --- own.5 c: a section without a path is unmanaged, not absent ---------
+  describe('a pathless section answers its doors (own.5 c)', () => {
+    // The defect input: Debian's default smb.conf holds `[homes]` and
+    // `[printers]` — sections Samba serves that ANAS must not manage.
+    const pathlessConf = (name: string): string => [
+      '[global]',
+      '\tworkgroup = W',
+      '',
+      `[${name}]`,
+      '\tprintable = yes',
+      '',
+    ].join('\n')
+    const noPath = (name: string): string =>
+      `smb.conf has a section '[${name}]' without a path; ANAS does not manage it. Edit the file to change it.`
+    const nameTaken = (name: string): string =>
+      `smb.conf already has a section '[${name}]'. It has no path, so ANAS does not list it; choose another name.`
+
+    const json = (payload: unknown): { headers: Record<string, string>, payload: string } => ({
+      headers: { ...IDENTITY_HEADERS, 'content-type': 'application/json' },
+      payload: JSON.stringify(payload),
+    })
+
+    // The create door is proven under `scanner`, not the brief's `printers`:
+    // `printers`/`homes`/`global` are reserved names and a POST of one is
+    // refused by the request schema (400) before any gate reads the file.
+    it('POST names the section as taken, in its own sentence', async () => {
+      const s = startServer(pathlessConf('scanner'))
+      const res = await s.inject({ method: 'POST', url: '/v1/shares/smb', ...json({ name: 'scanner', path: '/tank/scanner' }) })
+      assert.equal(res.statusCode, 409)
+      assert.equal(res.json().error.code, 'CONFLICT')
+      assert.equal(res.json().error.message, nameTaken('scanner'))
+    })
+
+    it('GET detail answers unmanaged, not not-found', async () => {
+      const s = startServer(pathlessConf('printers'))
+      const res = await s.inject({ method: 'GET', url: '/v1/shares/smb/printers' })
+      assert.equal(res.statusCode, 404)
+      assert.equal(res.json().error.code, 'NOT_FOUND')
+      assert.equal(res.json().error.message, noPath('printers'))
+    })
+
+    it('GET and PUT access answer unmanaged too', async () => {
+      const s = startServer(pathlessConf('printers'))
+      const get = await s.inject({ method: 'GET', url: '/v1/shares/smb/printers/access' })
+      assert.equal(get.statusCode, 404)
+      assert.equal(get.json().error.message, noPath('printers'))
+      const put = await s.inject({ method: 'PUT', url: '/v1/shares/smb/printers/access', ...json({}) })
+      assert.equal(put.statusCode, 404)
+      assert.equal(put.json().error.message, noPath('printers'))
+    })
+
+    it('PUT update and DELETE answer unmanaged', async () => {
+      const s = startServer(pathlessConf('printers'))
+      const put = await s.inject({ method: 'PUT', url: '/v1/shares/smb/printers', ...json({ readOnly: true }) })
+      assert.equal(put.statusCode, 404, 'an edit must not write into a section ANAS does not manage')
+      assert.equal(put.json().error.code, 'NOT_FOUND')
+      assert.equal(put.json().error.message, noPath('printers'))
+      const del = await s.inject({ method: 'DELETE', url: '/v1/shares/smb/printers', headers: IDENTITY_HEADERS })
+      assert.equal(del.statusCode, 404)
+      assert.equal(del.json().error.message, noPath('printers'))
+    })
+
+    it('a managed share and an absent name keep their sentences', async () => {
+      const s = startServer()
+      assert.equal((await s.inject({ method: 'GET', url: '/v1/shares/smb/media' })).statusCode, 200)
+      for (const method of ['GET', 'PUT', 'DELETE'] as const) {
+        const res = await s.inject({
+          method,
+          url: '/v1/shares/smb/nope',
+          ...(method === 'PUT' ? json({ readOnly: true }) : { headers: IDENTITY_HEADERS }),
+        })
+        assert.equal(res.statusCode, 404, `${method} /v1/shares/smb/nope`)
+        assert.equal(res.json().error.message, `SMB share 'nope' not found`, `${method} /v1/shares/smb/nope`)
+      }
+      const dup = await s.inject({ method: 'POST', url: '/v1/shares/smb', ...json({ name: 'media', path: '/tank/media2' }) })
+      assert.equal(dup.statusCode, 409)
+      assert.equal(dup.json().error.message, `SMB share 'media' already exists`)
+      // The reserved-name 400 still answers a POST of a name the schema
+      // refuses, whatever the file holds (audit #23, unchanged).
+      const reserved = await s.inject({ method: 'POST', url: '/v1/shares/smb', ...json({ name: 'printers', path: '/tank/printers' }) })
+      assert.equal(reserved.statusCode, 400)
+      assert.match(reserved.json().error.message, /reserved Samba section name/)
+    })
+  })
+
   // --- POST create -------------------------------------------------------
   describe('POST /v1/shares/smb', () => {
     it('202, appends the stanza, and leaves prior content byte-identical', async () => {
@@ -511,6 +596,102 @@ describe('SMB share routes', () => {
       assert.equal(res.statusCode, 202)
       await waitForJob(s, (res.json() as JobAccepted).job.id)
       assert.equal(readFileSync(confPath!, 'utf8'), SAMPLE_CONF)
+    })
+  })
+
+  // own.5 c part two (operator decision 2026-11-26): a `valid users` written
+  // with quotes (Samba's way to keep a space, e.g. a Windows domain group) is
+  // NOT edited by ANAS — the read model shows fragments, and re-joining edited
+  // fragments would silently change who the account list admits. One refusal,
+  // from the update guard; everything else on the share stays editable.
+  describe('PUT /v1/shares/smb/:name — a quoted account list is not edited (own.5 c)', () => {
+    const QUOTED_LINE = '\tvalid users = "@DOMAIN\\Domain Users", "vuser"'
+    const QUOTED_CONF = [
+      '[global]',
+      '\tworkgroup = WORKGROUP',
+      '',
+      '[domain]',
+      '\tpath = /tank/domain',
+      QUOTED_LINE,
+      '',
+      '[plain]',
+      '\tpath = /tank/plain',
+      '\tvalid users = alice bob',
+      '',
+    ].join('\n')
+    /** The three fragments the read model shows; what the panel sends back. */
+    const FRAGMENTS = ['"@DOMAIN\\Domain', 'Users"', '"vuser"']
+
+    /** The refusal's sentence — pinned as the operator approved it. */
+    function quotedListSentence(name: string): string {
+      return `The account list of share '${name}' uses quoted names, which ANAS does not edit. Change \`valid users\` in smb.conf directly; the other settings of this share can still be changed here.`
+    }
+
+    function put(name: string, body: unknown) {
+      const s = startServer(QUOTED_CONF)
+      return s.inject({
+        method: 'PUT',
+        url: `/v1/shares/smb/${name}`,
+        headers: { ...IDENTITY_HEADERS, 'content-type': 'application/json' },
+        payload: JSON.stringify(body),
+      })
+    }
+
+    it('today: the schema accepts quote-bearing fragments, and an unchanged send writes nothing', async () => {
+      // Owns TODAY's behaviour and keeps it: isSmbConfListEntry refuses spaces
+      // and separators, NOT double quotes, so the fragments parse; the writer
+      // skips a list whose parseList equals the file's, so smb.conf stands.
+      const s = startServer(QUOTED_CONF)
+      const res = await s.inject({
+        method: 'PUT',
+        url: '/v1/shares/smb/domain',
+        headers: { ...IDENTITY_HEADERS, 'content-type': 'application/json' },
+        payload: JSON.stringify({ validUsers: FRAGMENTS }),
+      })
+      assert.equal(res.statusCode, 202, res.body)
+      const job = await waitForJob(s, (res.json() as JobAccepted).job.id)
+      assert.equal(job.status, 'completed', JSON.stringify(job.error))
+      assert.equal(readFileSync(confPath!, 'utf8'), QUOTED_CONF, 'byte-identical')
+    })
+
+    it('a PUT that changes only the comment is accepted; the quoted valid users line stands byte-identical', async () => {
+      const s = startServer(QUOTED_CONF)
+      const res = await s.inject({
+        method: 'PUT',
+        url: '/v1/shares/smb/domain',
+        headers: { ...IDENTITY_HEADERS, 'content-type': 'application/json' },
+        payload: JSON.stringify({ comment: 'Fileserver home' }),
+      })
+      assert.equal(res.statusCode, 202, res.body)
+      const job = await waitForJob(s, (res.json() as JobAccepted).job.id)
+      assert.equal(job.status, 'completed', JSON.stringify(job.error))
+      const written = readFileSync(confPath!, 'utf8')
+      assert.ok(written.includes('\tcomment = Fileserver home'), written)
+      assert.ok(written.includes(QUOTED_LINE), 'the quoted list is untouched')
+    })
+
+    it('a PUT that changes the valid users of a quoted list is refused 400 VALIDATION_ERROR with the sentence, writing nothing', async () => {
+      const res = await put('domain', { validUsers: [...FRAGMENTS, 'intruder'] })
+      assert.equal(res.statusCode, 400, res.body)
+      assert.equal(res.json().error.code, 'VALIDATION_ERROR')
+      assert.equal(res.json().error.message, quotedListSentence('domain'))
+      assert.equal(readFileSync(confPath!, 'utf8'), QUOTED_CONF, 'the door refused before any job — smb.conf stands')
+    })
+
+    it('an unquoted list edits as before', async () => {
+      const s = startServer(QUOTED_CONF)
+      const res = await s.inject({
+        method: 'PUT',
+        url: '/v1/shares/smb/plain',
+        headers: { ...IDENTITY_HEADERS, 'content-type': 'application/json' },
+        payload: JSON.stringify({ validUsers: ['alice'] }),
+      })
+      assert.equal(res.statusCode, 202, res.body)
+      const job = await waitForJob(s, (res.json() as JobAccepted).job.id)
+      assert.equal(job.status, 'completed', JSON.stringify(job.error))
+      const written = readFileSync(confPath!, 'utf8')
+      assert.ok(written.includes('\tvalid users = alice'), written)
+      assert.ok(written.includes(QUOTED_LINE), 'the other share stands')
     })
   })
 

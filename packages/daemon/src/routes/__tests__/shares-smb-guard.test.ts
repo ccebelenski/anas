@@ -57,6 +57,14 @@ const ok = (stdout: string): ExecResult => ({ stdout, stderr: '', exitCode: 0 })
 const SMB = 'media'
 const SMB_NOT_FOUND = `SMB share '${SMB}' not found`
 
+/** The own.5 c sentences, naming the section as it is written in the file. */
+function noPathSentence(name: string): string {
+  return `smb.conf has a section '[${name}]' without a path; ANAS does not manage it. Edit the file to change it.`
+}
+function nameTakenSentence(name: string): string {
+  return `smb.conf already has a section '[${name}]'. It has no path, so ANAS does not list it; choose another name.`
+}
+
 const IDENTITY_HEADERS = {
   'x-anas-user': 'root@pam',
   'x-anas-user-uid': '0',
@@ -265,6 +273,31 @@ describe('cr.43 — SMB share verbs re-gate in the job (ruling (j))', () => {
   })
 
   // -------------------------------------------------------------------------
+  // own.5 c part two: the quoted-account-list gate rides this same gate list,
+  // so the job door runs it too. What the door answers FIRST for an in-flight
+  // file change is the stanza's revision — a hash of the very lines the gate
+  // reads, so ANY change to them (this rewrite included) refuses STATE_CHANGED
+  // before a gate is reached; the gate is the both-doors twin, its own
+  // sentence proven at the route door in shares-smb.test.ts and its decision
+  // in parsers/__tests__/smb-conf.test.ts.
+  // -------------------------------------------------------------------------
+
+  it('an edit of the account list whose value is rewritten with quotes while it waits fails — the quoted line keeps its bytes, nothing reloaded', async () => {
+    await serve()
+    const { id, release } = await acceptedBehindFullQueue(update(SMB, { validUsers: ['media', '@smbusers', 'newuser'] }))
+    // An operator quotes the list (the shape ANAS must never edit) while the
+    // job waits behind the held slots.
+    const quoted = rewrite(SMB_CONF, '\tvalid users = media @smbusers', '\tvalid users = "@DOMAIN\\Domain Users", "vuser"')
+    await writeFile(paths.smb, quoted)
+    release()
+    const job = await finished(id)
+    assert.equal(job.status, 'failed')
+    assert.equal(job.error?.code, 'STATE_CHANGED', JSON.stringify(job.error))
+    assert.deepEqual(calls.filter(isMutation), [], 'smbd never reloaded')
+    assert.equal(await readFile(paths.smb, 'utf8'), quoted, 'the operator\'s quoted list keeps its bytes')
+  })
+
+  // -------------------------------------------------------------------------
   // Item 1: the vanished share — the remove
   // -------------------------------------------------------------------------
 
@@ -303,6 +336,46 @@ describe('cr.43 — SMB share verbs re-gate in the job (ruling (j))', () => {
     assert.deepEqual(calls.filter(isMutation), [], 'smbd never reloaded')
     assert.equal(await readFile(paths.smb, 'utf8'), handAdded, 'smb.conf keeps the hand stanza as it was')
     assert.equal(handAdded.split('[photos]').length - 1, 1, 'the refused create added no second [photos]')
+  })
+
+  // -------------------------------------------------------------------------
+  // own.5 c: the same re-gate answers for a PATHLESS section with its own
+  // sentences — Samba knows the name, ANAS does not manage it
+  // -------------------------------------------------------------------------
+
+  // `scanner`, not `printers`: the reserved names are refused by the create
+  // schema before any gate reads the file — the job's gate matters for the
+  // shareable names.
+  it('a create whose name is taken by a pathless section while it waits fails CONFLICT with the name-taken sentence — the hand section stands', async () => {
+    await serve()
+    const { id, release } = await acceptedBehindFullQueue(create({ name: 'scanner', path: '/tank/scanner' }))
+    // An operator hand-writes a `[scanner]` section with no path (Samba
+    // knows it, ANAS must not manage it) while the create's job waits.
+    const handSection = `${SMB_CONF}\n[scanner]\n\tcomment = an operator keeps this\n`
+    await writeFile(paths.smb, handSection)
+    release()
+    const job = await finished(id)
+    assert.equal(job.status, 'failed')
+    assert.equal(job.error?.code, 'CONFLICT', JSON.stringify(job.error))
+    assert.equal(job.error?.message, nameTakenSentence('scanner'))
+    assert.deepEqual(calls.filter(isMutation), [], 'smbd never reloaded')
+    assert.equal(await readFile(paths.smb, 'utf8'), handSection, 'smb.conf keeps the hand section as it was')
+  })
+
+  it('a remove whose stanza loses its path line after the confirm fails NOT_FOUND with the unmanaged sentence — the section keeps its bytes', async () => {
+    await serve()
+    const { id, release } = await acceptedBehindFullQueue(remove(SMB))
+    // An operator strips `[media]`'s path line while the job waits: the
+    // section is now one ANAS does not manage, and the remove stands down.
+    const pathless = rewrite(SMB_CONF, '\tpath = /tank/media\n', '')
+    await writeFile(paths.smb, pathless)
+    release()
+    const job = await finished(id)
+    assert.equal(job.status, 'failed')
+    assert.equal(job.error?.code, 'NOT_FOUND', JSON.stringify(job.error))
+    assert.equal(job.error?.message, noPathSentence('media'))
+    assert.deepEqual(calls.filter(isMutation), [], 'smbd never reloaded')
+    assert.equal(await readFile(paths.smb, 'utf8'), pathless, 'the unmanaged section keeps its bytes')
   })
 
   // -------------------------------------------------------------------------

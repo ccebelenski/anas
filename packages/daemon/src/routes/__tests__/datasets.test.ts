@@ -74,6 +74,20 @@ const EXPORTS = [
   '',
 ].join('\n')
 
+// own.5 c: the same directory spelled with a trailing slash, and a share one
+// level BELOW the mountpoint — these two doors ask "exactly this path".
+const SMB_CONF_SPELLINGS = [
+  '[global]',
+  '\tworkgroup = WORKGROUP',
+  '',
+  '[slashy]',
+  `\tpath = ${MEDIA_MOUNTPOINT}/`,
+  '',
+  '[below]',
+  `\tpath = ${MEDIA_MOUNTPOINT}/sub`,
+  '',
+].join('\n')
+
 // A recursive name-only snapshot listing for the whole pool: testpool has one
 // root snapshot, testpool/media has two, and the zvol has none. This is what
 // the enriched flat feed tallies into `snapshotCount`.
@@ -104,6 +118,18 @@ describe('datasets routes', () => {
     writeFileSync(smbConfPath, SMB_CONF, 'utf8')
     writeFileSync(exportsPath, EXPORTS, 'utf8')
     process.env.ANAS_EXPORTS_PATH = exportsPath
+    server = createServer({ mock: true, logger: false, smbConfPath })
+    return server
+  }
+
+  /**
+   * A server with this smb.conf and no exports file of its own (the seeded
+   * mock exports share no testpool mountpoint).
+   */
+  function startServerWithSmbConf(smbConf: string): ReturnType<typeof createServer> {
+    shareDir = mkdtempSync(join(tmpdir(), 'anas-ds-shares-'))
+    const smbConfPath = join(shareDir, 'smb.conf')
+    writeFileSync(smbConfPath, smbConf, 'utf8')
     server = createServer({ mock: true, logger: false, smbConfPath })
     return server
   }
@@ -164,6 +190,22 @@ describe('datasets routes', () => {
       // Unshared datasets omit the field entirely.
       assert.equal(byName.testpool.sharedOver, undefined)
       assert.equal(byName['testpool/vm-100-disk-0'].sharedOver, undefined)
+    })
+
+    // own.5 c: the list asks "serves EXACTLY this path" through
+    // configPathKey — a trailing slash is spelling, not a second path, and a
+    // share BELOW the mountpoint belongs to no row.
+    it('lights sharedOver for a share written with a trailing slash, and a below share lights no row (own.5 c)', async () => {
+      server = startServerWithSmbConf(SMB_CONF_SPELLINGS)
+      const res = await server.inject({ method: 'GET', url: '/v1/pools/testpool/datasets' })
+      assert.equal(res.statusCode, 200)
+      const { data } = res.json() as { data: Dataset[] }
+      const byName = Object.fromEntries(data.map(d => [d.name, d]))
+      assert.deepEqual(byName['testpool/media'].sharedOver, ['smb'])
+      for (const d of data) {
+        if (d.name !== 'testpool/media')
+          assert.equal(d.sharedOver, undefined, `${d.name} shares nothing on these paths`)
+      }
     })
 
     it('omits enrichment fields when nothing matches (no snapshots, no shares on these paths)', async () => {
@@ -234,6 +276,17 @@ describe('datasets routes', () => {
         { protocol: 'smb', name: 'media' },
         { protocol: 'nfs', name: MEDIA_MOUNTPOINT },
       ])
+    })
+
+    // own.5 c: exact through sameConfigPath — `[slashy]` on
+    // `/testpool/media/` IS this dataset's share; `[below]` one level under
+    // it is not (this door asks "exactly"; the destroy door asks "at or under").
+    it('associates a share written with a trailing slash and not one below (own.5 c)', async () => {
+      server = startServerWithSmbConf(SMB_CONF_SPELLINGS)
+      const res = await server.inject({ method: 'GET', url: '/v1/pools/testpool/datasets/media' })
+      assert.equal(res.statusCode, 200)
+      const { data } = res.json() as { data: DatasetDetail }
+      assert.deepEqual(data.associatedShares, [{ protocol: 'smb', name: 'slashy' }])
     })
 
     it('answers 503 with the owner\'s sentence when smb.conf is there and unreadable', async () => {
