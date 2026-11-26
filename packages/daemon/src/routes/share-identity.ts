@@ -41,7 +41,7 @@ import {
   passdbOwnedByOther,
   passdbServes,
 } from '../parsers/pdbedit.js'
-import { findIdentityReferences } from '../parsers/smb-conf.js'
+import { findIdentityReferences, SMB_OTHER_CONFIG_WARNING, smbOtherConfiguration } from '../parsers/smb-conf.js'
 import { gidClaim, guardCheck, guardConfirm, guarded, GuardRefusalError, idnameClaim, sendRefusal, uidClaim } from '../safety/guard.js'
 import { readConfig } from '../services/config-writer.js'
 import { ID_PICK_TRIES, idHolder, idOwnership, otherKind, pickId } from '../services/identity-ids.js'
@@ -1004,11 +1004,18 @@ export async function shareIdentityRoutes(
     }
   }
 
-  /** The delete's one advisory: smb.conf could not be read, so the reference gate saw nothing. */
+  /**
+   * The delete's advisory: smb.conf could not be read, so the reference gate
+   * saw nothing; or the file was read but loads other configuration ANAS does
+   * not read (own.5), so a share defined there may depend on this account.
+   */
   async function smbConfAdvisories(reads: GuardReads, name: string, isGroup: boolean, whom?: string): Promise<Advisory[]> {
-    const { unknown } = await sharesReferencing(reads, name, isGroup)
-    return unknown
-      ? [{ key: 'unreadable:smb.conf', warning: `ANAS could not read smb.conf to check for share references. If this node has SMB shares, verify none of them names ${whom ?? `this ${isGroup ? 'group' : 'user'}`} before confirming.` }]
+    // The text is the SAME read sharesReferencing performed (`reads.once`).
+    const [{ unknown }, text] = await Promise.all([sharesReferencing(reads, name, isGroup), idReads.smbConf(reads)])
+    if (unknown)
+      return [{ key: 'unreadable:smb.conf', warning: `ANAS could not read smb.conf to check for share references. If this node has SMB shares, verify none of them names ${whom ?? `this ${isGroup ? 'group' : 'user'}`} before confirming.` }]
+    return text !== null && smbOtherConfiguration(text).length > 0
+      ? [{ key: 'unread:smb-other-config', warning: SMB_OTHER_CONFIG_WARNING }]
       : []
   }
 

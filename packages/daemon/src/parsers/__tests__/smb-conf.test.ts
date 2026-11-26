@@ -23,6 +23,7 @@ import {
   removeShare,
   serializeDoc,
   shadowFormatFor,
+  smbOtherConfiguration,
   smbSectionKey,
   updateGlobal,
   updateShare,
@@ -1718,5 +1719,70 @@ describe('a backslash followed by blanks continues the line (cr4.conf D-4)', () 
     // The folded `read only = no` is part of the comment value, never a
     // parameter of its own — the share keeps Samba's read-only default.
     assert.equal(share.readOnly, true)
+  })
+})
+
+// own.5 (b): the main smb.conf may load other configuration. ANAS detects the
+// directives and reports them; it never opens the file they name.
+describe('smbOtherConfiguration — what the main file loads (own.5)', () => {
+  it('a commented include loads nothing (Debian default, G5)', () => {
+    const text = '[global]\n\tworkgroup = WORKGROUP\n;   include = /home/samba/etc/smb.conf.%m\n'
+    assert.deepEqual(smbOtherConfiguration(text), [])
+  })
+
+  it('a parameter name ignores case and spaces (G2)', () => {
+    assert.deepEqual(smbOtherConfiguration('In Clude = /a.conf\n'), [
+      { kind: 'include', value: '/a.conf', line: 1 },
+    ])
+  })
+
+  it('an include is read in [global] and in a share, and before any header (G1)', () => {
+    const text = 'include = /early.conf\n[global]\n\tworkgroup = WORKGROUP\n[data]\n\tpath = /srv/data\n\tinclude = /share.conf\n'
+    assert.deepEqual(smbOtherConfiguration(text), [
+      { kind: 'include', value: '/early.conf', line: 1 },
+      { kind: 'include', value: '/share.conf', line: 6 },
+    ])
+  })
+
+  it('two includes come back in file order with their physical lines', () => {
+    const text = '[global]\ninclude = /b.conf\n[data]\n\tinclude = /a.conf\n'
+    assert.deepEqual(smbOtherConfiguration(text), [
+      { kind: 'include', value: '/b.conf', line: 2 },
+      { kind: 'include', value: '/a.conf', line: 4 },
+    ])
+  })
+
+  it('include = registry is registry shares, not a file (G3)', () => {
+    assert.deepEqual(smbOtherConfiguration('include = Registry\n'), [
+      { kind: 'registry', value: '', line: 1 },
+    ])
+  })
+
+  it('config file names another configuration file, either spelling (G4)', () => {
+    assert.deepEqual(smbOtherConfiguration('config file = /x.conf\nconfigfile = /y.conf\n'), [
+      { kind: 'config-file', value: '/x.conf', line: 1 },
+      { kind: 'config-file', value: '/y.conf', line: 2 },
+    ])
+  })
+
+  it('a %m include keeps its value verbatim', () => {
+    assert.deepEqual(smbOtherConfiguration('include = /srv/machines/%m.conf\n'), [
+      { kind: 'include', value: '/srv/machines/%m.conf', line: 1 },
+    ])
+  })
+
+  it('a continued include reports the joined value at its first line (G6)', () => {
+    const text = '[global]\n\tinclude = /srv/a.conf \\\n\t/b.conf\n'
+    assert.deepEqual(smbOtherConfiguration(text), [
+      { kind: 'include', value: '/srv/a.conf /b.conf', line: 2 },
+    ])
+  })
+
+  it('an empty include does nothing (G7)', () => {
+    assert.deepEqual(smbOtherConfiguration('include =\nconfig file =\n'), [])
+  })
+
+  it('a file with no directives answers nothing', () => {
+    assert.deepEqual(smbOtherConfiguration('[global]\n\tworkgroup = WG\n[data]\n\tpath = /srv/data\n'), [])
   })
 })

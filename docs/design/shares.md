@@ -16,7 +16,7 @@
 
 **Share-path grant (access.1, GitHub #75).** `POST`/`PUT /v1/shares/smb` take an optional `grantAccess: {applyToExisting?}`; present, the share job — after the `smb.conf` write and reload — runs the Permissions editor's writer on the share path with the form pre-filled: each `valid users` principal (`@`/`+`/`&` = group; `%` macros and names `getent` cannot resolve are skipped and listed) gets a named entry at Read-Write, Read on a read-only share; guest access gives Everyone the same level; owner/group untouched; every existing named entry kept and never lowered; access + default ACL. On an edit it runs only when the principal set, guest flag, read-only flag or path changed (or `applyToExisting` asks). `applyToExisting: true` is confirm-gated on the create/edit itself — `409` + `X-Anas-Confirm-Code` before anything is written, the same confirm the editor's recursive PUT carries (operator ruling 2026-10-11). The share is created or updated whatever the grant answers: its outcome (`ShareAccessGrantResult`: applied / refused with the gate's sentence / failed / nothing) rides on the job result as `grant`. Nothing is ever revoked — removing a principal or deleting the share leaves the path's ACL as it is (the filesystem carries no record of who wrote an entry).
 
-### smb.conf and the files it includes (own.5, design 2026-11-26; not built yet)
+### smb.conf and the files it includes (own.5 (b), built 2026-11-26)
 
 Samba loads `/etc/samba/smb.conf` and every file it includes. ANAS reads and manages the main file only. When the main file pulls in anything else, ANAS says so: it never presents the main file's shares as the whole configuration.
 
@@ -41,6 +41,8 @@ Rules:
 - When there is at least one, the share list carries a note naming each and saying that ANAS reads and manages only the main file.
 - A destructive confirm that asks which shares would break says that shares may be defined where ANAS does not read. It never answers "no references" for such a configuration.
 - ANAS does not edit, create, remove or rearrange included files.
+
+`GET /v1/shares/smb` answers `{ data, otherConfiguration: { file, entries } }`; each entry is `{ kind: include | registry | config-file, value, line }`, and `entries` is empty when the file loads nothing else. The screen's note: "This smb.conf loads other configuration (include = /etc/samba/extra.conf, line 12). ANAS reads and manages only /etc/samba/smb.conf; shares defined elsewhere are not shown here. Run testparm -s to see everything Samba serves." The confirms' sentence, one constant (`SMB_OTHER_CONFIG_WARNING`): "smb.conf loads other configuration that ANAS does not read. A share defined there may depend on this; check with `testparm -s`."
 
 Set aside 2026-11-26: a compound owner that edits a share in its own file, validates through a temporary copy of the include chain and lets the operator choose a file. The table above is why it is costly: the meaning of a line depends on what an included file opened before it. A separate candidate story (own.6, not authorized): show the entries of the included files ANAS can read, read-only under their file, and let the safety doors count them.
 

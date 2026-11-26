@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, it } from 'node:test'
+import { SMB_OTHER_CONFIG_WARNING } from '../../parsers/smb-conf.js'
 import { renderServiceUnit as renderBackupService } from '../backup-units.js'
 import { renderServiceUnit as renderCloudService } from '../cloud-units.js'
 import {
@@ -12,6 +13,7 @@ import {
   mountUnreadableWarning,
   poolReferenceWarning,
   poolReferenceWarnings,
+  poolUnreadableWarning,
   readMountReferences,
   readPoolReferences,
 } from '../pool-references.js'
@@ -469,5 +471,48 @@ describe('pool-references — warning sentences', () => {
       assert.match(sentence, new RegExp(c.word), `${c.kind} names its kind`)
       assert.match(sentence, /media-backup/, `${c.kind} names the reference`)
     }
+  })
+})
+
+// own.5 (b): when the main smb.conf loads other configuration (an `include`,
+// registry shares, `config file`), a share defined there may sit on the pool
+// unseen. The confirm discloses that IN ADDITION to the references the main
+// file holds — never instead of them, and never as "could not read smb.conf".
+describe('pool-references — an smb.conf that loads other configuration (own.5)', () => {
+  const OTHER_CONFIG_SMB = [
+    '[global]',
+    '\tworkgroup = WORKGROUP',
+    '\tinclude = /srv/global-extra.conf',
+    '',
+    '[media]',
+    '\tpath = /tank/media',
+    '\tread only = no',
+    '',
+  ].join('\n')
+
+  it('keeps the main file\'s share AND discloses the other configuration', async () => {
+    const f = await track(await makeFixtures({ smb: OTHER_CONFIG_SMB }))
+    const { refs, unreadableSources } = await readFor(f)
+    assert.deepEqual(refs.filter(r => r.kind === 'smb').map(r => [r.name, r.path]), [['media', '/tank/media']])
+    assert.deepEqual(unreadableSources, [{ kind: 'smb-other-config', unreadable: true }])
+  })
+
+  it('a plain smb.conf reports no such source', async () => {
+    const f = await track(await makeFixtures())
+    const { unreadableSources } = await readFor(f)
+    assert.deepEqual(unreadableSources, [])
+  })
+
+  it('an unreadable smb.conf reports `smb` only — never both', async () => {
+    const f = await track(await makeFixtures())
+    await rm(f.smbConfPath, { force: true })
+    await mkdir(f.smbConfPath)
+    const { unreadableSources } = await readFor(f)
+    assert.deepEqual(unreadableSources, [{ kind: 'smb', unreadable: true }])
+  })
+
+  it('the pool and the mount doors say the ONE sentence, verbatim', async () => {
+    assert.equal(poolUnreadableWarning({ kind: 'smb-other-config', unreadable: true }, 'tank'), SMB_OTHER_CONFIG_WARNING)
+    assert.equal(mountUnreadableWarning({ kind: 'smb-other-config', unreadable: true }, '/mnt/nas'), SMB_OTHER_CONFIG_WARNING)
   })
 })

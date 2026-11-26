@@ -1,4 +1,4 @@
-import type { Job, JobAccepted, SmbGlobalConfig, SmbShare, SmbShareDetail } from '@anas/shared'
+import type { Job, JobAccepted, SmbGlobalConfig, SmbOtherConfiguration, SmbShare, SmbShareDetail } from '@anas/shared'
 import type { MockExecutor } from '../../executor/mock.js'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -142,6 +142,53 @@ describe('SMB share routes', () => {
       // Every check went through the executor, under C locale.
       const probes = mock.calls.filter(c => c.command === '/usr/bin/timeout')
       assert.deepEqual(probes.map(c => c.args.at(-1)).sort(), [hungPath, livePath, missingPath].sort())
+    })
+
+    it('reports an smb.conf that loads nothing else as one file, no entries (own.5)', async () => {
+      const s = startServer()
+      const res = await s.inject({ method: 'GET', url: '/v1/shares/smb' })
+      assert.equal(res.statusCode, 200)
+      const { otherConfiguration } = res.json() as { otherConfiguration: SmbOtherConfiguration }
+      assert.deepEqual(otherConfiguration, { file: confPath, entries: [] })
+    })
+
+    it('reports each include in [global] and in a share, with its line (own.5)', async () => {
+      const s = startServer([
+        '[global]',
+        '\tworkgroup = WORKGROUP',
+        '\tinclude = /srv/extra.conf',
+        '',
+        '[media]',
+        '\tpath = /tank/media',
+        '\tinclude = /srv/media.conf',
+        '',
+      ].join('\n'))
+      const res = await s.inject({ method: 'GET', url: '/v1/shares/smb' })
+      assert.equal(res.statusCode, 200)
+      const { otherConfiguration } = res.json() as { otherConfiguration: SmbOtherConfiguration }
+      assert.equal(otherConfiguration.file, confPath)
+      assert.deepEqual(otherConfiguration.entries, [
+        { kind: 'include', value: '/srv/extra.conf', line: 3 },
+        { kind: 'include', value: '/srv/media.conf', line: 7 },
+      ])
+    })
+
+    it('leaves the share list itself unchanged when the file loads more (own.5)', async () => {
+      const plain = startServer()
+      const plainRes = await plain.inject({ method: 'GET', url: '/v1/shares/smb' })
+      const plainData = (plainRes.json() as { data: SmbShare[] }).data
+      await plain.close()
+      server = undefined
+      rmSync(dir!, { recursive: true, force: true })
+      dir = undefined
+      confPath = undefined
+
+      const withIncludes = SAMPLE_CONF.replace('\tlog level = 1\n', '\tlog level = 1\n\tinclude = /srv/extra.conf\n')
+      const s = startServer(withIncludes)
+      const res = await s.inject({ method: 'GET', url: '/v1/shares/smb' })
+      const body = res.json() as { data: SmbShare[], otherConfiguration: SmbOtherConfiguration }
+      assert.deepEqual(body.data, plainData)
+      assert.deepEqual(body.otherConfiguration.entries, [{ kind: 'include', value: '/srv/extra.conf', line: 9 }])
     })
 
     it('returns an empty list when smb.conf is missing', async () => {

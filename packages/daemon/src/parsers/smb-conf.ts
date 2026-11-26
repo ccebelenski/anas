@@ -20,7 +20,7 @@
  * edits; they never touch lines outside the section (and key) being changed.
  */
 
-import type { CreateSmbShareRequest, RecyclePurgeDays, SmbGlobalConfig, SmbShare, UpdateSmbGlobalConfigRequest, UpdateSmbShareRequest } from '@anas/shared'
+import type { CreateSmbShareRequest, RecyclePurgeDays, SmbGlobalConfig, SmbOtherConfigurationEntry, SmbShare, UpdateSmbGlobalConfigRequest, UpdateSmbShareRequest } from '@anas/shared'
 import { RetentionBucket } from '@anas/shared'
 import { sameIdentityName } from './pdbedit.js'
 
@@ -994,6 +994,47 @@ export function hasShare(text: string, name: string): boolean {
   const group = findGroup(parseDoc(text), name)
   return group !== null && group.key !== 'global'
 }
+
+/**
+ * The directives in this smb.conf that make Samba load configuration from
+ * somewhere ANAS does not read (own.5): `include = <file>`, `include = registry`
+ * (registry shares, not a file) and `config file = <file>`. Every logical
+ * parameter line of the whole file, in file order; a commented line is not a
+ * directive, an empty `include` does nothing, and a continued line reports the
+ * joined value at its first physical line. The named file is NEVER opened:
+ * ANAS reports what the main file says and nothing more.
+ */
+export function smbOtherConfiguration(text: string): SmbOtherConfigurationEntry[] {
+  const lines = text.split('\n')
+  const out: SmbOtherConfigurationEntry[] = []
+  for (const logical of logicalLines(lines, 0, lines.length)) {
+    if (logical.kind !== 'param')
+      continue
+    const parsed = parseKeyLine(logical.text)
+    if (!parsed)
+      continue
+    const line = logical.first + 1
+    if (parsed.key === 'include') {
+      if (parsed.value === '')
+        continue
+      if (parsed.value.toLowerCase() === 'registry')
+        out.push({ kind: 'registry', value: '', line })
+      else
+        out.push({ kind: 'include', value: parsed.value, line })
+    }
+    else if (parsed.key === 'configfile' && parsed.value !== '') {
+      out.push({ kind: 'config-file', value: parsed.value, line })
+    }
+  }
+  return out
+}
+
+/**
+ * The ONE sentence every destructive door says when the main smb.conf loads
+ * other configuration (own.5). Operator-approved text — do not reword. Plain
+ * ASCII apart from the backticks around the command the operator can run.
+ */
+export const SMB_OTHER_CONFIG_WARNING = 'smb.conf loads other configuration that ANAS does not read. A share defined there may depend on this; check with `testparm -s`.'
 
 /**
  * One stanza the recycle purge runner acts on (smbsvc.2): any share section

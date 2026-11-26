@@ -9,7 +9,7 @@ import type { AccessObject, AccessService, GrantShare } from '../services/access
 import { createHash } from 'node:crypto'
 import { rm, writeFile } from 'node:fs/promises'
 import { CreateSmbShareRequest, isSmbSharePath, ShareName, SMB_SHARE_PATH_MSG, UpdateSmbGlobalConfigRequest, UpdateSmbShareRequest } from '@anas/shared'
-import { addMissingGrantParams, addShare, customVfsRefusal, getShare, hasCustomVfsObjects, hasShare, parseSmbConf, removeShare, serviceLineRanges, smbSectionKey, updateGlobal, updateShare } from '../parsers/smb-conf.js'
+import { addMissingGrantParams, addShare, customVfsRefusal, getShare, hasCustomVfsObjects, hasShare, parseSmbConf, removeShare, serviceLineRanges, smbOtherConfiguration, smbSectionKey, updateGlobal, updateShare } from '../parsers/smb-conf.js'
 import { parseSmbStatusJson, parseSmbStatusText } from '../parsers/smbstatus.js'
 import { guardCheck, guardConfirm, guarded, GuardRefusalError, reverify, sendRefusal, smbShareClaim } from '../safety/guard.js'
 import { createAccessService, SET_ACCESS_PRESENTATION_ONLY, signedAccessRequest } from '../services/access.js'
@@ -525,7 +525,14 @@ export async function smbShareRoutes(
       // cr3.shares (review): a name ANAS cannot address is listed, not managed.
       ...(ShareName.safeParse(share.name).success ? {} : { unmanagedName: true }),
     }))
-    return { data: shares }
+    // own.5: what this smb.conf loads besides itself. A sibling field beside
+    // `data` (the datasets route carries `defaults` the same way), so a client
+    // that reads only `res.data` works as before. Never followed: the named
+    // files are not opened.
+    return {
+      data: shares,
+      otherConfiguration: { file: smbConfPath, entries: smbOtherConfiguration(text) },
+    }
   })
 
   // --- GET /shares/smb/global — SMB global config ---------------------------

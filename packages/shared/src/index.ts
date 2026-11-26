@@ -699,6 +699,8 @@ export {
   SharePathState,
   SmbConnection,
   SmbGlobalConfig,
+  SmbOtherConfiguration,
+  SmbOtherConfigurationEntry,
   SmbShare,
   SmbShareDetail,
   TimeMachineRequest,

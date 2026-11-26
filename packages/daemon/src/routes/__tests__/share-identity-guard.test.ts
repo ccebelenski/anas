@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url'
 import Fastify from 'fastify'
 import { MockExecutor } from '../../executor/mock.js'
 import { JobQueue } from '../../jobs/queue.js'
+import { SMB_OTHER_CONFIG_WARNING } from '../../parsers/smb-conf.js'
 import { ConfirmStore } from '../../safety/confirm.js'
 import { shareIdentityRoutes } from '../share-identity.js'
 
@@ -458,6 +459,20 @@ describe('cr.42 — identity verbs re-gate in the job (ruling (j))', () => {
       app = undefined
       await rm(smbConfPath, { recursive: true, force: true })
     }
+  })
+
+  it('an smb.conf that loads other configuration is disclosed at the delete confirm, and the gate still passes (own.5)', async () => {
+    await serve()
+    await writeFile(smbConfPath, `${SMB_CONF}\ninclude = /srv/extra.conf\n`)
+    const first = await send(DELETE_USER)
+    assert.equal(first.statusCode, 409)
+    assert.ok((first.json().error.warnings as string[]).includes(SMB_OTHER_CONFIG_WARNING))
+    // The reference gate itself is unchanged: no share in the main file names
+    // accuser, so the confirmed delete runs.
+    const res = await send(DELETE_USER, first.headers['x-anas-confirm-code'] as string)
+    assert.equal(res.statusCode, 202)
+    const job = await finished((res.json() as JobAccepted).job.id)
+    assert.equal(job.status, 'completed', JSON.stringify(job.error))
   })
 
   it('an smb.conf unreadable already at the confirm is disclosed there and the confirmed job runs', async () => {

@@ -180,6 +180,33 @@ export const SmbShareDetail = SmbShare.extend({
 })
 export type SmbShareDetail = z.infer<typeof SmbShareDetail>
 
+/**
+ * One directive in the main smb.conf that makes Samba load configuration from
+ * somewhere ANAS does not read (own.5). Detected, never followed: the file the
+ * directive names is never opened, so ANAS reports only what the main file says.
+ */
+export const SmbOtherConfigurationEntry = z.object({
+  /** `include = <file>`, `include = registry`, or `config file = <file>`. */
+  kind: z.enum(['include', 'registry', 'config-file']),
+  /** The directive's value exactly as the file writes it (trimmed). Empty for `registry`. */
+  value: z.string(),
+  /** 1-based physical line where the directive starts. */
+  line: z.number().int().positive(),
+})
+export type SmbOtherConfigurationEntry = z.infer<typeof SmbOtherConfigurationEntry>
+
+/**
+ * What the main smb.conf loads besides itself (own.5). On a node whose smb.conf
+ * is one file, `entries` is empty.
+ */
+export const SmbOtherConfiguration = z.object({
+  /** The file ANAS reads and manages. */
+  file: z.string(),
+  /** What that file loads besides itself. Empty on a node whose smb.conf is one file. */
+  entries: z.array(SmbOtherConfigurationEntry),
+})
+export type SmbOtherConfiguration = z.infer<typeof SmbOtherConfiguration>
+
 /** Samba `[global]` settings ANAS surfaces (GET/PUT /v1/shares/smb/global). */
 export const SmbGlobalConfig = z.object({
   /** `workgroup` — single-line (written verbatim as a `[global]` parameter). */

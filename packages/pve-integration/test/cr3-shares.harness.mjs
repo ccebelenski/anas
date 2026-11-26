@@ -306,6 +306,67 @@ function rec(fields) {
   check('shares: the valid-users tagfield encodes its list and its tags', userTags.length > 0 && userTags.every(n => n.listConfig && /htmlEncode/.test(n.listConfig.tpl) && (n.xtype !== 'tagfield' || /htmlEncode/.test(n.labelTpl))))
 }
 
+// ---- own.5: the main smb.conf loads other configuration ---------------------
+
+{
+  const ANAS = load(['70-shares.js'])
+  const notice = ANAS.shares.smbOtherConfigNotice
+  const FILE = '/etc/samba/smb.conf'
+
+  check('shares: undefined / no entries builds no notice', notice(undefined) === '' && notice({ file: FILE, entries: [] }) === '')
+
+  const one = notice({ file: FILE, entries: [{ kind: 'include', value: '/srv/a.conf', line: 3 }] })
+  check('shares: one include is named with its line, and the full sentence is there',
+    one.includes('This smb.conf loads other configuration (include = /srv/a.conf, line 3).')
+    && one.includes(`ANAS reads and manages only ${FILE};`)
+    && one.includes('shares defined elsewhere are not shown here. Run testparm -s to see everything Samba serves.'),
+    one)
+
+  const three = notice({ file: FILE, entries: [
+    { kind: 'include', value: '/srv/a.conf', line: 1 },
+    { kind: 'registry', value: '', line: 2 },
+    { kind: 'config-file', value: '/srv/x.conf', line: 3 },
+  ] })
+  check('shares: the three kinds are named in order',
+    three.includes('include = /srv/a.conf, line 1; include = registry, line 2; config file = /srv/x.conf, line 3'), three)
+
+  const hostile = notice({ file: HOSTILE, entries: [{ kind: 'include', value: HOSTILE, line: 1 }] })
+  check('shares: a value from the file is HTML-encoded, never raw markup',
+    hostile.includes(encode(HOSTILE)) && !hostile.includes('<img'), hostile)
+
+  // Shown on a load, and gone on the next one (a stale notice is a defect).
+  const shown = []
+  const hidden = []
+  const noticeStub = {
+    setHtml: h => shown.push(h),
+    setHidden: v => hidden.push(v),
+  }
+  const fakeGrid = {
+    destroyed: false,
+    destroying: false,
+    setLoading() {},
+    getStore: () => ({ loadData() {} }),
+    down: sel => (sel === '#smbOtherConfigNotice' ? noticeStub : null),
+    getSelection: () => [],
+  }
+  const realApi = ANAS.api
+  ANAS.api = {
+    get: (_node, path) => Promise.resolve(path === '/shares/smb'
+      ? { data: [], otherConfiguration: { file: FILE, entries: [{ kind: 'include', value: '/srv/a.conf', line: 3 }] } }
+      : { data: [] }),
+  }
+  ANAS.shares.reload(fakeGrid, 'pve')
+  await new Promise(r => setImmediate(r))
+  ANAS.api = { get: () => Promise.resolve({ data: [], otherConfiguration: { file: FILE, entries: [] } }) }
+  ANAS.shares.reload(fakeGrid, 'pve')
+  await new Promise(r => setImmediate(r))
+  ANAS.api = realApi
+  check('shares: the notice appears on a load and clears on the next',
+    shown.length === 2 && /include = \/srv\/a.conf, line 3/.test(shown[0]) && hidden[0] === false
+    && shown[1] === '' && hidden[1] === true,
+    JSON.stringify({ shown, hidden }))
+}
+
 // ---- 1, 3: 80-users ---------------------------------------------------------
 
 {

@@ -321,6 +321,51 @@
         };
     }
 
+    // own.5: the main smb.conf may load other configuration (an `include`, a
+    // registry include, a `config file`). ANAS reads and manages only the main
+    // file, so the panel says which other files that file names — every value
+    // from the file HTML-encoded. Empty when there is nothing to say.
+    function smbOtherConfigNotice(otherConfiguration) {
+        if (!otherConfiguration || !otherConfiguration.entries || !otherConfiguration.entries.length) {
+            return '';
+        }
+        var listed = [];
+        var i;
+        for (i = 0; i < otherConfiguration.entries.length; i++) {
+            var entry = otherConfiguration.entries[i];
+            var label;
+            if (entry.kind === 'registry') {
+                label = 'include = registry';
+            } else if (entry.kind === 'config-file') {
+                label = 'config file = ' + entry.value;
+            } else {
+                label = 'include = ' + entry.value;
+            }
+            listed.push(enc(label) + t(', line ') + enc(entry.line));
+        }
+        return '<span style="color:var(--anas-warn,#b06a12);">'
+            + '<i class="fa fa-exclamation-triangle" style="margin-right:5px;"></i>'
+            + enc(t('This smb.conf loads other configuration')) + ' (' + listed.join('; ') + '). '
+            + enc(t('ANAS reads and manages only')) + ' ' + enc(otherConfiguration.file) + '; '
+            + enc(t('shares defined elsewhere are not shown here. Run testparm -s to see everything Samba serves.'))
+            + '</span>';
+    }
+
+    // Show the notice above the grid on every load, and hide it when the file
+    // loads nothing else (a notice left after the include is removed is wrong).
+    function updateSmbOtherConfigNotice(grid, otherConfiguration) {
+        try {
+            var notice = grid.down('#smbOtherConfigNotice');
+            if (notice) {
+                var html = smbOtherConfigNotice(otherConfiguration);
+                notice.setHtml(html);
+                notice.setHidden(!html);
+            }
+        } catch (e) {
+            // non-fatal
+        }
+    }
+
     function readErrorOf(rec) {
         var raw = rec ? rec.get('raw') : null;
         return raw && raw.readError !== undefined ? raw.readError : null;
@@ -522,7 +567,10 @@
         // cr3.shares (second review): a list that could not be read is never
         // an empty list — that half of the grid says it could not be read.
         var smbCall = ANAS.api.get(node, '/shares/smb').then(function (res) {
-            return (res && res.data) || [];
+            return {
+                rows: (res && res.data) || [],
+                otherConfiguration: (res && res.otherConfiguration) || null,
+            };
         }, function (err) {
             ANAS.warn('smb shares load failed: ' + ANAS.errText(err));
             return { readError: ANAS.errText(err) };
@@ -543,16 +591,19 @@
                 // non-fatal
             }
             var rows = [];
-            var smb = results[0] || [];
+            var smb = results[0] || {};
             var nfs = results[1] || [];
             var i;
             if (smb.readError !== undefined) {
                 rows.push(readErrorRow('smb', smb.readError));
             } else {
-                for (i = 0; i < smb.length; i++) {
-                    rows.push(normSmb(smb[i]));
+                for (i = 0; i < smb.rows.length; i++) {
+                    rows.push(normSmb(smb.rows[i]));
                 }
             }
+            // own.5: what the main smb.conf loads, said above the grid. A read
+            // that failed is not "loads nothing": the rows already say so.
+            updateSmbOtherConfigNotice(grid, smb.readError !== undefined ? null : smb.otherConfiguration);
             if (nfs.readError !== undefined) {
                 rows.push(readErrorRow('nfs', nfs.readError));
             } else {
@@ -2115,6 +2166,17 @@
                 store: store,
                 selModel: { mode: 'SINGLE' },
                 emptyText: t('No shares defined'),
+                // own.5: shown by loadShares when the main smb.conf loads other
+                // configuration (the mounts-table notice's pattern).
+                dockedItems: [{
+                    xtype: 'component',
+                    dock: 'top',
+                    itemId: 'smbOtherConfigNotice',
+                    cls: 'anas-shares-other-config-notice',
+                    hidden: true,
+                    padding: '6 10',
+                    html: '',
+                }],
                 columns: [
                     {
                         text: t('Protocol'),
@@ -2261,6 +2323,7 @@
 
     ANAS.shares = ANAS.shares || {};
     ANAS.shares.reload = loadShares;
+    ANAS.shares.smbOtherConfigNotice = smbOtherConfigNotice;
     ANAS.shares.openSmbCreate = function (node, preset, onDone) {
         openSmbShareWindow(node, null, preset || {}, onDone);
     };

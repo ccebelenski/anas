@@ -2,7 +2,7 @@ import type { CommandExecutor } from '../executor/types.js'
 import { effectiveArchiveKind, isPathWithin, zvolDatasetFromPath } from '@anas/shared'
 import { parseExports } from '../parsers/exports.js'
 import { parseFstab } from '../parsers/fstab.js'
-import { parseSmbConf } from '../parsers/smb-conf.js'
+import { parseSmbConf, SMB_OTHER_CONFIG_WARNING, smbOtherConfiguration } from '../parsers/smb-conf.js'
 import { BACKUP_UNIT_KIND, readAllTasks as readAllBackupTasks } from './backup-units.js'
 import { CLOUD_UNIT_KIND, readAllTasks as readAllCloudTasks } from './cloud-units.js'
 import { readConfig } from './config-writer.js'
@@ -70,7 +70,14 @@ export interface PoolReference {
  * LIST itself (`pool-paths`, cr.57 / review L25) — without it no path-based
  * kind can be judged, so it is disclosed rather than read as "nothing".
  */
-export type PoolReferenceSource = PoolReferenceKind | 'pool-paths'
+export type PoolReferenceSource
+  = | PoolReferenceKind
+    | 'pool-paths'
+    /**
+     * The main smb.conf was read, but it loads other configuration ANAS does
+     * not read (own.5): a share defined there may sit on the pool unseen.
+     */
+    | 'smb-other-config'
 
 /** A source that could not be read — the caller discloses it at the confirm door. */
 export interface UnreadablePoolSource {
@@ -215,6 +222,10 @@ export async function readPoolReferences(ctx: PoolReferenceContext): Promise<Poo
         if (onPoolPath(share.path))
           refs.push({ kind: 'smb', name: share.name, path: share.path })
       }
+      // own.5: the file itself was read, but it loads other configuration;
+      // disclosed IN ADDITION to the references found in the main file.
+      if (smbRead.code === 'ok' && smbOtherConfiguration(smbRead.text).length > 0)
+        unreadableSources.push({ kind: 'smb-other-config', unreadable: true })
     }
   }
 
@@ -383,6 +394,8 @@ export function poolUnreadableWarning(source: UnreadablePoolSource, pool: string
       return `ANAS could not read every path on '${pool}' (its datasets' mountpoints and the filesystems mounted from it), so it could not fully check whether a share, export, backup or cloud-sync task, or mount uses a path on it. Verify them before confirming.`
     case 'smb':
       return `ANAS could not read smb.conf, so it could not check whether an SMB share references '${pool}'. If this node has SMB shares, verify their paths before confirming.`
+    case 'smb-other-config':
+      return SMB_OTHER_CONFIG_WARNING
     case 'nfs':
       return `ANAS could not read /etc/exports, so it could not check whether an NFS export references '${pool}'. If this node exports NFS, verify the exports before confirming.`
     case 'backup':
@@ -483,6 +496,8 @@ export function mountUnreadableWarning(source: UnreadablePoolSource, mountpoint:
   switch (source.kind) {
     case 'smb':
       return `ANAS could not read smb.conf, so it could not check whether an SMB share serves a path on '${mountpoint}'. If this node has SMB shares, verify their paths before confirming.`
+    case 'smb-other-config':
+      return SMB_OTHER_CONFIG_WARNING
     case 'nfs':
       return `ANAS could not read /etc/exports, so it could not check whether an NFS export serves a path on '${mountpoint}'. If this node exports NFS, verify the exports before confirming.`
     case 'backup':
