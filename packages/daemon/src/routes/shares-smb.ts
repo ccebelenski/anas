@@ -7,7 +7,6 @@ import type { ConfirmStore } from '../safety/confirm.js'
 import type { GuardPass, GuardSpec, ObjectView, Refusal } from '../safety/guard.js'
 import type { AccessObject, AccessService, GrantShare } from '../services/access.js'
 import { createHash } from 'node:crypto'
-import { rm, writeFile } from 'node:fs/promises'
 import { CreateSmbShareRequest, isSmbSharePath, ShareName, SMB_SHARE_PATH_MSG, UpdateSmbGlobalConfigRequest, UpdateSmbShareRequest } from '@anas/shared'
 import { addMissingGrantParams, addShare, customVfsRefusal, getShare, hasCustomVfsObjects, parseSmbConf, quotedValidUsersEditRefused, quotedValidUsersMessage, removeShare, serviceLineRanges, smbOtherConfiguration, smbSection, smbSectionKey, smbSectionNameTakenMessage, smbSectionNoPathMessage, updateGlobal, updateShare } from '../parsers/smb-conf.js'
 import { parseSmbStatusJson, parseSmbStatusText } from '../parsers/smbstatus.js'
@@ -17,13 +16,12 @@ import { ConfigConflictError, editConfig } from '../services/config-writer.js'
 import { loadPveFootprint } from '../services/pve-footprint.js'
 import { isSambaTemplatedPath, probeSharePath, probeSharePaths, sharePathFields, sharePathVerdictRefusal } from '../services/share-path.js'
 import { enablingSelfService, ensureAhrSnapshotsMount, resolveSelfService, shareAvailableBytes, touchesSelfService } from '../services/share-selfservice.js'
-import { readSmbConfAbsentAsEmpty } from '../services/smb-conf-file.js'
+import { assertSmbConfLoads, readSmbConfAbsentAsEmpty } from '../services/smb-conf-file.js'
 import { requireIdentity } from './identity.js'
 import { shareAccessHandlers } from './share-access.js'
 
 const SMBSTATUS = '/usr/bin/smbstatus'
 const SYSTEMCTL = '/usr/bin/systemctl'
-const TESTPARM = '/usr/bin/testparm'
 
 export interface SmbShareRouteOptions {
   executor: CommandExecutor
@@ -302,33 +300,16 @@ export async function smbShareRoutes(
   }
 
   /**
-   * The testparm gate (smbsvc.1): every smb.conf write this route makes is
-   * validated with `testparm -s` BEFORE the file is touched — the candidate
-   * text is parsed from a temp copy, and a failure throws inside
-   * `editConfig`'s transform, so nothing is ever written and the previous
-   * bytes stand (byte-identical rollback by construction, not by restore).
-   * Runs inside the per-file lock.
+   * Edit smb.conf under the lock, testparm-validating the candidate first
+   * (smbsvc.1: the gate is the smb.conf owner's — assertSmbConfLoads; a
+   * failure throws inside editConfig's transform, so nothing is ever written
+   * and the previous bytes stand). Resolves whether a write happened
+   * (own.5 d: an edit that changes nothing reloads nothing).
    */
-  async function testparmGate(candidate: string): Promise<void> {
-    const tmp = `${smbConfPath}.anas-testparm.tmp`
-    await writeFile(tmp, candidate, 'utf8')
-    try {
-      const r = await executor.exec(TESTPARM, ['-s', tmp])
-      if (r.exitCode !== 0) {
-        throw new Error(`smb.conf failed testparm validation — the change was not applied: `
-          + `${r.stderr.trim() || `testparm exited with code ${r.exitCode}`}`)
-      }
-    }
-    finally {
-      await rm(tmp, { force: true })
-    }
-  }
-
-  /** Edit smb.conf under the lock, testparm-validating the candidate first. */
-  async function editSmbConf(transform: (current: string) => string): Promise<void> {
-    await editConfig(smbConfPath, async (current) => {
+  async function editSmbConf(transform: (current: string) => string): Promise<boolean> {
+    return editConfig(smbConfPath, async (current) => {
       const next = transform(current)
-      await testparmGate(next)
+      await assertSmbConfLoads(executor, smbConfPath, next)
       return next
     })
   }
@@ -490,22 +471,22 @@ export async function smbShareRoutes(
    * against fresh state (a refusal here FAILS the job with the same
    * sentence), ensure the AHR `@snapshots` mount BEFORE the stanza lands
    * (a mount failure must not leave a stanza pointing at nothing), and edit
-   * smb.conf through the composer with the resolved keys.
+   * smb.conf through the composer with the resolved keys. Resolves whether
+   * the smb.conf edit wrote (own.5 d — exactly one editSmbConf runs per
+   * call, on one of the two branches).
    */
   async function applySelfServiceAndEdit(
     name: string,
     path: string,
     req: CreateSmbShareRequest | UpdateSmbShareRequest,
     edit: (current: string, keys: SelfServiceKeys | undefined) => string,
-  ): Promise<void> {
-    if (!touchesSelfService(req)) {
-      await editSmbConf(current => edit(current, undefined))
-      return
-    }
+  ): Promise<boolean> {
+    if (!touchesSelfService(req))
+      return editSmbConf(current => edit(current, undefined))
     const resolution = await resolveSelfService(executor, path, req, { systemdDir })
     if (resolution?.ahrPool)
       await ensureAhrSnapshotsMount(executor, fstabPath, resolution.ahrPool)
-    await editSmbConf(current => edit(current, resolution?.keys))
+    return editSmbConf(current => edit(current, resolution?.keys))
   }
 
   /**
@@ -644,13 +625,16 @@ export async function smbShareRoutes(
             })
           }
         }
+        let wrote: boolean
         try {
-          await editSmbConf(current => updateGlobal(current, req))
+          wrote = await editSmbConf(current => updateGlobal(current, req))
         }
         catch (err) {
           throw asJobError(err)
         }
-        await reloadSmbd()
+        // own.5 d: an edit that changed nothing reloads nothing.
+        if (wrote)
+          await reloadSmbd()
         return { updated: 'global' }
       }),
       { locks: pre.locks },
@@ -803,6 +787,9 @@ export async function smbShareRoutes(
         catch (err) {
           throw asJobError(err)
         }
+        // A create always writes (the transform refused CONFLICT unless the
+        // slot was absent, and addShare always adds a stanza), so — unlike
+        // the update jobs (own.5 d) — the reload always runs.
         await reloadSmbd()
         // access.1: the share exists now; the grant (when asked for) runs on
         // the stanza as written and reports its own outcome.
@@ -907,8 +894,9 @@ export async function smbShareRoutes(
         // access.1: the stanza BEFORE the edit, so the grant runs only when
         // something it answers to actually changed.
         const before = req.grantAccess ? getShare(await readSmbConf(), name) : null
+        let wrote: boolean
         try {
-          await applySelfServiceAndEdit(
+          wrote = await applySelfServiceAndEdit(
             name,
             // The effective path AGAIN, resolved in the job from fresh state.
             req.path ?? getShare(await readSmbConf(), name)?.path ?? '',
@@ -941,7 +929,10 @@ export async function smbShareRoutes(
         catch (err) {
           throw asJobError(err)
         }
-        await reloadSmbd()
+        // own.5 d: an edit that changed nothing (the panel re-sent the
+        // current values) reloads nothing.
+        if (wrote)
+          await reloadSmbd()
         if (req.grantAccess) {
           const after = getShare(await readSmbConf(), name)
           if (!after)
@@ -1026,6 +1017,9 @@ export async function smbShareRoutes(
         catch (err) {
           throw asJobError(err)
         }
+        // A delete always writes (the transform refused 404 unless the
+        // stanza was there, and removeShare always drops it), so — unlike
+        // the update jobs (own.5 d) — the reload always runs.
         await reloadSmbd()
         return { removed: name }
       }),

@@ -1,9 +1,11 @@
+import type { CommandExecutor, ExecResult } from '../../executor/types.js'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import {
+  assertSmbConfLoads,
   configuredSmbConfPath,
   readSmbConf,
   readSmbConfAbsentAsEmpty,
@@ -16,7 +18,9 @@ import {
  * The contract of the /etc/samba/smb.conf file owner: one read of a file says
  * its text, that the file is absent (ENOENT, ENOTDIR), or that it is there and
  * could not be read (path + reason); a missing file reads as an empty one;
- * and the path is SMB_CONF_PATH when set, else /etc/samba/smb.conf.
+ * and the path is SMB_CONF_PATH when set, else /etc/samba/smb.conf. Since
+ * own.5 d it also owns the load gate: is a candidate text safe for Samba to
+ * read (assertSmbConfLoads).
  */
 
 let dir: string
@@ -140,6 +144,90 @@ describe('resolvedSmbConfPath', () => {
       else
         process.env.SMB_CONF_PATH = saved
     }
+  })
+})
+
+describe('assertSmbConfLoads', () => {
+  /**
+   * A recording executor double: when testparm is called it first reads the
+   * candidate temp it was handed, so the test sees what the file held and
+   * with which mode AT the moment testparm ran.
+   */
+  function gateDouble(result: ExecResult): {
+    executor: CommandExecutor
+    calls: Array<{ command: string, args: string[] }>
+    temps: Array<{ path: string, text: string, mode: number }>
+  } {
+    const calls: Array<{ command: string, args: string[] }> = []
+    const temps: Array<{ path: string, text: string, mode: number }> = []
+    const executor = {
+      exec: async (command: string, args: string[]) => {
+        calls.push({ command, args })
+        const tmp = args[1] ?? ''
+        temps.push({ path: tmp, text: await readFile(tmp, 'utf8'), mode: (await stat(tmp)).mode & 0o777 })
+        return result
+      },
+    } as unknown as CommandExecutor
+    return { executor, calls, temps }
+  }
+
+  const OK = { stdout: 'Loaded services file OK.', stderr: '', exitCode: 0 }
+  const CANDIDATE = '[global]\n\tworkgroup = WORKGROUP\n\n[media]\n\tpath = /tank/media\n'
+
+  it('testparm reads the candidate from a private temp in the config\'s own directory', async () => {
+    const sub = join(dir, 'gate1')
+    await mkdir(sub)
+    const path = join(sub, 'smb.conf')
+    await writeFile(path, CANDIDATE)
+    const { executor, calls, temps } = gateDouble(OK)
+    await assertSmbConfLoads(executor, path, CANDIDATE)
+    assert.deepEqual(calls.map(c => [c.command, c.args[0]]), [['/usr/bin/testparm', '-s']], 'one testparm -s call')
+    assert.equal(temps.length, 1)
+    const tmp = temps[0]!
+    assert.equal(tmp.text, CANDIDATE, 'the temp holds the candidate text when testparm runs')
+    assert.equal(dirname(tmp.path), dirname(path), 'the temp sits in the config\'s own directory')
+    assert.ok(!tmp.path.endsWith('.anas-testparm.tmp'), 'not the old fixed name')
+    assert.match(basename(tmp.path), /^\.smb\.conf\.tmp-\d+-[0-9a-f]+$/, 'the config writer\'s unpredictable temp name')
+    assert.equal(tmp.mode, 0o600, 'private from the first byte (mode 0600)')
+  })
+
+  it('two calls use two different temp names', async () => {
+    const path = join(dir, 'gate-two-smb.conf')
+    const { executor, temps } = gateDouble(OK)
+    await assertSmbConfLoads(executor, path, CANDIDATE)
+    await assertSmbConfLoads(executor, path, CANDIDATE)
+    assert.equal(temps.length, 2)
+    assert.notEqual(temps[0]!.path, temps[1]!.path, 'never the same temp twice')
+  })
+
+  it('the temp is gone after a success', async () => {
+    const path = join(dir, 'gate-ok-smb.conf')
+    const { executor, temps } = gateDouble(OK)
+    await assertSmbConfLoads(executor, path, CANDIDATE)
+    await assert.rejects(stat(temps[0]!.path))
+  })
+
+  it('a non-zero exit throws the sentence with testparm\'s stderr, and the temp is gone', async () => {
+    const path = join(dir, 'gate-bad-smb.conf')
+    const { executor, temps } = gateDouble({ stdout: '', stderr: '  Unknown parameter encountered at line 4  ', exitCode: 1 })
+    await assert.rejects(
+      assertSmbConfLoads(executor, path, CANDIDATE),
+      (err: unknown) => {
+        assert.ok(err instanceof Error)
+        assert.equal(err.message, 'smb.conf failed testparm validation — the change was not applied: Unknown parameter encountered at line 4')
+        return true
+      },
+    )
+    await assert.rejects(stat(temps[0]!.path), 'the temp is removed after a failing testparm too')
+  })
+
+  it('an empty stderr names the exit code in the sentence', async () => {
+    const path = join(dir, 'gate-bare-smb.conf')
+    const { executor } = gateDouble({ stdout: '', stderr: '', exitCode: 2 })
+    await assert.rejects(
+      assertSmbConfLoads(executor, path, CANDIDATE),
+      /smb\.conf failed testparm validation — the change was not applied: testparm exited with code 2$/,
+    )
   })
 })
 

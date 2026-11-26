@@ -733,6 +733,70 @@ describe('SMB share routes', () => {
       assert.equal(res.statusCode, 404)
     })
   })
+
+  // own.5 d: an edit that changes nothing reloads nothing. The reload is the
+  // side effect of a WRITE; the recorded exec calls answer whether smbd was
+  // reloaded at all.
+  describe('an edit that changes nothing reloads nothing (own.5 d)', () => {
+    /** How many `systemctl reload smbd` calls the recorded executor saw. */
+    function reloadCount(s: ReturnType<typeof createServer>): number {
+      const mock = (s as unknown as { executor: MockExecutor }).executor
+      return mock.calls.filter(c => c.command === '/usr/bin/systemctl' && c.args.join(' ') === 'reload smbd').length
+    }
+
+    it('a PUT of a share that sends its current values completes without a reload', async () => {
+      const s = startServer()
+      const res = await s.inject({
+        method: 'PUT',
+        url: '/v1/shares/smb/media',
+        headers: { ...IDENTITY_HEADERS, 'content-type': 'application/json' },
+        // [media]'s own comment, sent back — the byte-identical panel save.
+        payload: JSON.stringify({ comment: 'Media library' }),
+      })
+      assert.equal(res.statusCode, 202)
+      const job = await waitForJob(s, (res.json() as JobAccepted).job.id)
+      assert.equal(job.status, 'completed', JSON.stringify(job.error))
+      assert.equal(readFileSync(confPath!, 'utf8'), SAMPLE_CONF, 'smb.conf is byte-identical')
+      assert.equal(reloadCount(s), 0, 'smbd was never reloaded for a no-op edit')
+    })
+
+    it('a PUT that changes the comment reloads smbd exactly once', async () => {
+      const s = startServer()
+      const res = await s.inject({
+        method: 'PUT',
+        url: '/v1/shares/smb/media',
+        headers: { ...IDENTITY_HEADERS, 'content-type': 'application/json' },
+        payload: JSON.stringify({ comment: 'Renamed library' }),
+      })
+      assert.equal(res.statusCode, 202)
+      const job = await waitForJob(s, (res.json() as JobAccepted).job.id)
+      assert.equal(job.status, 'completed', JSON.stringify(job.error))
+      assert.ok(readFileSync(confPath!, 'utf8').includes('\tcomment = Renamed library'))
+      assert.equal(reloadCount(s), 1, 'one reload for one write')
+    })
+
+    it('a global-settings PUT with the current values does not reload', async () => {
+      const s = startServer()
+      const res = await s.inject({
+        method: 'PUT',
+        url: '/v1/shares/smb/global',
+        headers: { ...IDENTITY_HEADERS, 'content-type': 'application/json' },
+        // The four fields as SAMPLE_CONF's [global] holds them (the dialog
+        // always sends all four).
+        payload: JSON.stringify({
+          workgroup: 'WORKGROUP',
+          serverString: 'ANAS Storage',
+          interfaces: ['lo', 'eth0'],
+          bindInterfacesOnly: true,
+        }),
+      })
+      assert.equal(res.statusCode, 202)
+      const job = await waitForJob(s, (res.json() as JobAccepted).job.id)
+      assert.equal(job.status, 'completed', JSON.stringify(job.error))
+      assert.equal(readFileSync(confPath!, 'utf8'), SAMPLE_CONF, 'smb.conf is byte-identical')
+      assert.equal(reloadCount(s), 0, 'smbd was never reloaded for a no-op save')
+    })
+  })
 })
 
 // --- pvepool.1 review fixes: the share-path backstop -----------------------
@@ -1713,10 +1777,12 @@ describe('SMB self-service (smbsvc.1 slice 1)', () => {
     const s = startSelfService(ZFS_SHARE_CONF, { zfsTable: 'testpool\t/testpool\ntestpool/media\t/testpool/media\n' })
     const mock = (s as unknown as { executor: MockExecutor }).executor
     // The gate runs BEFORE the candidate /usr/bin/testparm fixture: register a
-    // failure for the candidate temp file specifically.
+    // failure for the candidate temp file specifically. The temp is the config
+    // writer's private name (own.5 d): match it by its directory (the config's
+    // own) and the writer's temp pattern, not by a fixed name.
     const orig = mock.exec.bind(mock)
     mock.exec = async (command: string, args: string[]) => {
-      if (command === TESTPARM && args[0] === '-s' && args[1]?.endsWith('.anas-testparm.tmp'))
+      if (command === TESTPARM && args[0] === '-s' && args[1]?.startsWith(join(dir!, '.smb.conf.tmp-')))
         return { stdout: '', stderr: 'Unknown parameter encountered: "vfs objects"', exitCode: 1 }
       return orig(command, args)
     }

@@ -1,9 +1,13 @@
-import { readFile } from 'node:fs/promises'
-import { backupPath } from './config-writer.js'
+import type { CommandExecutor } from '../executor/types.js'
+import { readFile, rm, writeFile } from 'node:fs/promises'
+import { atomicTmpPath, backupPath } from './config-writer.js'
 import { errorWord } from './error-word.js'
 
 /** The node's own smb.conf — the default when neither an option nor the env names one. */
 const SMB_CONF_DEFAULT = '/etc/samba/smb.conf'
+
+/** The validator every smb.conf write is gated with (smbsvc.1) — named here, once. */
+const TESTPARM = '/usr/bin/testparm'
 
 /**
  * The smb.conf path this daemon is configured with: SMB_CONF_PATH when set, else
@@ -81,4 +85,30 @@ export async function readSmbConfAbsentAsEmpty(path: string): Promise<string> {
   if (read.code === 'absent')
     return ''
   throw new SmbConfUnreadableError(read.path, read.reason)
+}
+
+/**
+ * Is this candidate text safe for Samba to load (smbsvc.1)? The ONE gate:
+ * `testparm -s` parses the candidate from a temp copy, and a non-zero exit
+ * throws with testparm's sentence — the change must not be applied. The temp
+ * is the config writer's own private name (atomicTmpPath: same directory as
+ * the config, unpredictable, so testparm resolves relatives exactly as it
+ * will after the rename), created exclusively at mode 0600 the way
+ * writeFileAtomic does, and removed in `finally` — after success AND after
+ * failure alike. The caller runs this inside editConfig's transform, so a
+ * throw leaves the file's bytes untouched.
+ */
+export async function assertSmbConfLoads(executor: CommandExecutor, path: string, candidate: string): Promise<void> {
+  const tmp = atomicTmpPath(path)
+  await writeFile(tmp, candidate, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+  try {
+    const r = await executor.exec(TESTPARM, ['-s', tmp])
+    if (r.exitCode !== 0) {
+      throw new Error(`smb.conf failed testparm validation — the change was not applied: `
+        + `${r.stderr.trim() || `testparm exited with code ${r.exitCode}`}`)
+    }
+  }
+  finally {
+    await rm(tmp, { force: true })
+  }
 }

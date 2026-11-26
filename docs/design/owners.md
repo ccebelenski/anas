@@ -25,6 +25,8 @@ Rules for everything else in the daemon:
 
 Enforced by `fstab-owners.test.ts`, which fails the suite when code outside an owner reads the file, picks its path, scans it for a line, or rewrites it. It also fails on a write that does not go through the config writer. It cannot see a question composed on the parser's result outside the parser, or the file reached through a variable whose name does not say fstab; those are found by review.
 
+The config writer, for every file it writes: `editConfig` backs the existing file up to `backupPath(path)` before it replaces it, and refuses the edit with `ConfigBackupError` when that copy cannot be written (only a file that does not exist yet is written without one). It answers whether it wrote; a caller that reloads a service does so only on a write.
+
 ### /etc/samba/smb.conf
 
 | Question | Who answers it |
@@ -32,6 +34,9 @@ Enforced by `fstab-owners.test.ts`, which fails the suite when code outside an o
 | Which file is it, and what does it mean when it is missing or cannot be read? | `services/smb-conf-file.ts` (`resolvedSmbConfPath`, `configuredSmbConfPath`, `readSmbConf`: the text, absent, or unreadable with the path and the reason) |
 | Where is the writer's backup of the file? | `smbConfBackupPath` in `services/smb-conf-file.ts` (the suffix is the writer's `backupPath`) |
 | What does the text say, and how is the text changed? | `parsers/smb-conf.ts` |
+| Is a candidate text safe for Samba to load? | `assertSmbConfLoads` in `services/smb-conf-file.ts` (`testparm -s` on a private temp beside the file) |
+| What does the file load besides itself? | `smbOtherConfiguration` in `parsers/smb-conf.ts` (reported, never followed) |
+| What is a section name: a managed share, a section without a path, or nothing? | `smbSection` in `parsers/smb-conf.ts` |
 | How is a config file written safely? | `editConfig` in `services/config-writer.ts` |
 
 Rules for everything else in the daemon:

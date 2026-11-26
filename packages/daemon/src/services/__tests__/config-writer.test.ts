@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
-import { ConfigConflictError, editConfig, readConfig } from '../config-writer.js'
+import { ConfigBackupError, ConfigConflictError, editConfig, readConfig } from '../config-writer.js'
 
 describe('config-writer', () => {
   let dir: string
@@ -53,6 +53,42 @@ describe('config-writer', () => {
     )
     // Our change was NOT applied — the external edit stands.
     assert.equal(await readFile(file, 'utf8'), 'external-edit\n')
+  })
+
+  it('refuses the edit with ConfigBackupError when a directory sits at the .bak path — bytes unchanged, no temp left', async () => {
+    // own.5 d: the backup is written or the edit is refused. A DIRECTORY at
+    // `<path>.bak` blocks the copy (chmod would not, tests may run as root).
+    await writeFile(file, 'ORIGINAL\n')
+    await mkdir(`${file}.bak`)
+    await assert.rejects(
+      editConfig(file, () => 'NEW\n'),
+      (err: unknown) => {
+        assert.ok(err instanceof ConfigBackupError)
+        assert.equal(err.name, 'ConfigBackupError')
+        assert.equal(err.path, file)
+        assert.equal(err.backup, `${file}.bak`)
+        assert.equal(err.reason, 'EISDIR')
+        assert.equal(err.message, `Could not write the backup ${file}.bak of ${file} (EISDIR). Nothing was changed.`)
+        return true
+      },
+    )
+    assert.equal(await readFile(file, 'utf8'), 'ORIGINAL\n', 'the config file keeps its bytes')
+    const names = await readdir(dir)
+    assert.deepEqual(names.filter(n => n.includes('.tmp-')), [], 'no .tmp- file left in the directory')
+  })
+
+  it('a first write to a missing file proceeds with no backup (nothing to back up)', async () => {
+    await assert.doesNotReject(editConfig(file, () => 'NEW\n'))
+    assert.equal(await readFile(file, 'utf8'), 'NEW\n')
+    await assert.rejects(readFile(`${file}.bak`, 'utf8')) // no backup created
+    const names = await readdir(dir)
+    assert.deepEqual(names, ['smb.conf'], 'only the file itself was left behind')
+  })
+
+  it('returns false for a no-op and true after a write (own.5 d)', async () => {
+    await writeFile(file, 'SAME\n')
+    assert.equal(await editConfig(file, cur => cur), false, 'a no-op says it wrote nothing')
+    assert.equal(await editConfig(file, () => 'CHANGED\n'), true, 'a real write says so')
   })
 
   it('serializes concurrent edits — no lost update', async () => {
