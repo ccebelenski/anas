@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { apiContext, expect, test } from './fixtures/auth'
 import { NODE_NAME, PVE_URL } from './fixtures/pve-ui'
-import { sshExec } from './fixtures/stunt-node'
+import { notificationsSince, sshExec } from './fixtures/stunt-node'
 
 const execFileAsync = promisify(execFile)
 
@@ -200,20 +200,6 @@ async function anasdCursor(): Promise<string> {
   const cursor = out.split('-- cursor:').pop()?.trim() ?? ''
   expect(cursor, 'journalctl printed a cursor').not.toBe('')
   return cursor
-}
-
-/**
- * How many PVE notifications the daemon emitted since `cursor` (the
- * "notified via target" line the perl child files under anasd.service), and
- * whether any template failed to render.
- */
-async function notificationsSince(cursor: string): Promise<{ sent: number, renderFailures: number }> {
-  const journal = await sshExec(`journalctl -u anasd --after-cursor='${cursor}' --no-pager -o short-iso`)
-  const lines = journal.split('\n')
-  return {
-    sent: lines.filter(l => l.includes('notified via target')).length,
-    renderFailures: lines.filter(l => l.includes('could not notify')).length,
-  }
 }
 
 /** Poll a predicate against the live API. Returns the first value that passes. */

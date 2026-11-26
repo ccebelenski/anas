@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import { promisify } from 'node:util'
 import { apiContext, expect, test } from './fixtures/auth'
 import { loginToPve, NODE_NAME, openAnasItem, PVE_URL } from './fixtures/pve-ui'
-import { sshExec } from './fixtures/stunt-node'
+import { notificationsSince, sshExec } from './fixtures/stunt-node'
 
 const execFileAsync = promisify(execFile)
 
@@ -229,24 +229,6 @@ async function anasdCursor(): Promise<string> {
   const cursor = out.split('-- cursor:').pop()?.trim() ?? ''
   expect(cursor, 'journalctl printed a cursor').not.toBe('')
   return cursor
-}
-
-/**
- * How many PVE notifications the daemon emitted since `cursor`.
- *
- * Ground truth from rclone.2's proof: `PVE::Notify` logs only
- * "notified via target <t>" and returns 0 even when the template pair is
- * missing — a missing pair logs "could not notify … failed to render" instead.
- * So an emission with ZERO render failures is what proves `anas-backup`'s own
- * template pair rendered.
- */
-async function notificationsSince(cursor: string): Promise<{ sent: number, renderFailures: number }> {
-  const journal = await sshExec(`journalctl -u anasd --after-cursor='${cursor}' --no-pager -o short-iso`)
-  const lines = journal.split('\n')
-  return {
-    sent: lines.filter(l => l.includes('notified via target')).length,
-    renderFailures: lines.filter(l => l.includes('could not notify')).length,
-  }
 }
 
 test.describe.configure({ mode: 'serial' })

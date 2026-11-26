@@ -454,6 +454,7 @@ test.describe.serial('backup cancel live proof — the rclone.5 backup half', ()
       // The settle's one journald line (0.4.1): the unit left the failed list.
       expect(journal).toContain(`${UNIT} left systemd's failed list`)
       expect(journal).not.toContain('notified via target')
+      expect(journal).not.toContain('submitted notification') // PVE 9.3 queues; 9.2 delivered in the child
       expect(journal).not.toContain('could not notify')
       expect(journal).not.toContain('pve-notify')
       expect(journal.split('\n').filter(l => l.includes('prune')), 'no prune line in the window').toEqual([])

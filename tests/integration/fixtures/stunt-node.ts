@@ -29,6 +29,85 @@ export async function sshExec(command: string): Promise<string> {
   return stdout.trim()
 }
 
+/** One journal entry of the two units a notification's outcome is logged under. */
+interface NotifyJournalEntry { unit: string, message: string }
+
+const NOTIFY_SUBMITTED_RE = /submitted notification (\S+) to notification queue/
+const NOTIFY_HANDLING_RE = /^handling notification (\S+)/
+const NOTIFY_SENT = 'notified via target'
+const NOTIFY_FAILED = 'could not notify'
+
+async function notifyJournalSince(cursor: string): Promise<NotifyJournalEntry[]> {
+  const out = await sshExec(`journalctl -u anasd -u pve-notify-worker --after-cursor='${cursor}' --no-pager -o json --output-fields=MESSAGE,_SYSTEMD_UNIT`)
+  return out.split('\n').filter(Boolean).map((line) => {
+    const entry = JSON.parse(line) as { MESSAGE?: unknown, _SYSTEMD_UNIT?: unknown }
+    return {
+      unit: typeof entry._SYSTEMD_UNIT === 'string' ? entry._SYSTEMD_UNIT : '',
+      message: typeof entry.MESSAGE === 'string' ? entry.MESSAGE : '',
+    }
+  })
+}
+
+/**
+ * The PVE notifications anasd emitted since `cursor`: how many reached a
+ * target and how many failed (a missing template pair fails to render).
+ *
+ * Ground truth for the two shapes PVE logs the outcome in:
+ *  - PVE 9.2 (captured 2026-09-24): `PVE::Notify` delivers inside the perl
+ *    child, which runs in anasd's cgroup, so "notified via target `<t>`" or
+ *    "could not notify via target ..." is filed under `anasd.service`.
+ *  - PVE 9.3 (captured 2026-11-25): the perl child only queues, logging
+ *    "submitted notification <id> to notification queue" under `anasd.service`;
+ *    `pve-notify-worker.service` then logs "handling notification <id>"
+ *    followed by the same outcome lines. Delivery is asynchronous, so this
+ *    waits until every notification anasd queued has its outcome.
+ *
+ * Only anasd's own notifications count: the worker also handles other
+ * senders' (the mail forwarder re-queues every mail to root), and those are
+ * left out by the id.
+ */
+export async function notificationsSince(cursor: string): Promise<{ sent: number, renderFailures: number }> {
+  const deadline = Date.now() + 30_000
+  for (;;) {
+    const entries = await notifyJournalSince(cursor)
+    const queued = new Set<string>()
+    const outcomes = new Map<string, string[]>()
+    let sent = 0
+    let renderFailures = 0
+    let handling = ''
+    for (const { unit, message } of entries) {
+      if (unit === 'anasd.service') {
+        const id = NOTIFY_SUBMITTED_RE.exec(message)?.[1]
+        if (id)
+          queued.add(id)
+        if (message.includes(NOTIFY_SENT))
+          sent++
+        if (message.includes(NOTIFY_FAILED))
+          renderFailures++
+        continue
+      }
+      handling = NOTIFY_HANDLING_RE.exec(message)?.[1] ?? handling
+      if (message.includes(NOTIFY_SENT) || message.includes(NOTIFY_FAILED))
+        outcomes.set(handling, [...(outcomes.get(handling) ?? []), message])
+    }
+    const pending = [...queued].filter(id => !outcomes.has(id))
+    if (pending.length === 0) {
+      for (const id of queued) {
+        for (const message of outcomes.get(id) ?? []) {
+          if (message.includes(NOTIFY_FAILED))
+            renderFailures++
+          else
+            sent++
+        }
+      }
+      return { sent, renderFailures }
+    }
+    if (Date.now() > deadline)
+      throw new Error(`pve-notify-worker logged no outcome for queued notification(s) ${pending.join(', ')} within 30 s`)
+    await new Promise(resolve => setTimeout(resolve, 1000))
+  }
+}
+
 /**
  * Is this a proof run, where a missing fixture must FAIL rather than skip?
  * `test/stunt-node/run-tests.sh` sets `ANAS_REQUIRE_FIXTURES=1`.
