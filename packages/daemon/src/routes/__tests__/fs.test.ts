@@ -413,7 +413,7 @@ describe('cr3 fs browse: a path that does not answer, and the reader bound as on
 
   it('readerPathGate: null for Sys.Modify and for the daemon\'s own work; a reader only inside a root that is not /', async () => {
     const log = { warn: () => {} } as unknown as FastifyBaseLogger
-    const roots = { executor: probeExecutor(0), managedRoots: async () => [join(dir, 'share'), '/'] }
+    const roots = { executor: probeExecutor(0), smbConfPath: join(dir, 'smb.conf'), managedRoots: async () => [join(dir, 'share'), '/'] }
     await mkdir(join(dir, 'share', 'in'), { recursive: true })
     const reader = { user: 'audit@pve', privileges: ['Sys.Audit'] as const, problem: null }
     const modifier = { user: 'root@pam', privileges: ['Sys.Audit', 'Sys.Modify'] as const, problem: null }
@@ -441,19 +441,19 @@ describe('cr3 fs browse: a path that does not answer, and the reader bound as on
       return [join(dir, 'share')]
     }
     // Dead: 503, and the bound (the managed roots, the in-process realpath) is never reached.
-    const dead = await runAsRequest(reader, () => readerPathGate('/mnt/dead/x', { executor: answering(124), managedRoots: roots }, log))
+    const dead = await runAsRequest(reader, () => readerPathGate('/mnt/dead/x', { executor: answering(124), smbConfPath: join(dir, 'smb.conf'), managedRoots: roots }, log))
     assert.equal(dead?.status, 503)
     assert.equal(dead?.error.code, 'UNAVAILABLE')
     assert.deepEqual(order, ['exec /usr/bin/timeout /mnt/dead/x'])
     // Answering: the probe, THEN the bound.
     order.length = 0
-    const outside = await runAsRequest(reader, () => readerPathGate('/etc/pve/priv', { executor: answering(0), managedRoots: roots }, log))
+    const outside = await runAsRequest(reader, () => readerPathGate('/etc/pve/priv', { executor: answering(0), smbConfPath: join(dir, 'smb.conf'), managedRoots: roots }, log))
     assert.equal(outside?.status, 403)
     assert.deepEqual(order, ['exec /usr/bin/timeout /etc/pve/priv', 'roots', `exec /usr/bin/timeout ${join(dir, 'share')}`])
     // Sys.Modify still gets the probe (a dead mount pins a thread for anyone).
     order.length = 0
     const modifier = { user: 'root@pam', privileges: ['Sys.Audit', 'Sys.Modify'] as const, problem: null }
-    assert.equal((await runAsRequest(modifier, () => readerPathGate('/mnt/dead/x', { executor: answering(124), managedRoots: roots }, log)))?.status, 503)
+    assert.equal((await runAsRequest(modifier, () => readerPathGate('/mnt/dead/x', { executor: answering(124), smbConfPath: join(dir, 'smb.conf'), managedRoots: roots }, log)))?.status, 503)
   })
 
   it('cr3 review 3: every managed root goes through the bounded probe; a root that does not answer is skipped, never resolved in process', async () => {
@@ -465,7 +465,7 @@ describe('cr3 fs browse: a path that does not answer, and the reader bound as on
     await mkdir(join(live, 'in'), { recursive: true })
     const order: string[] = []
     const ex = probeExecutor(p => (p === dead || p.startsWith(`${dead}/`) ? 124 : 0), order)
-    const opts = { executor: ex, managedRoots: async () => [dead, live] }
+    const opts = { executor: ex, smbConfPath: join(dir, 'smb.conf'), managedRoots: async () => [dead, live] }
     // Inside the live root: allowed, and both roots were probed (the dead one skipped and logged).
     assert.equal(await runAsRequest(reader, () => readerPathGate(join(live, 'in'), opts, log)), null)
     assert.ok(order.includes(`exec /usr/bin/timeout ${dead}`) && order.includes(`exec /usr/bin/timeout ${live}`))
@@ -473,7 +473,7 @@ describe('cr3 fs browse: a path that does not answer, and the reader bound as on
     // A path the dead root would have covered is outside the bound for this request (the
     // path itself answers here; the root does not).
     const ex2 = probeExecutor(p => (p === dead ? 124 : 0))
-    const refused = await runAsRequest(reader, () => readerPathGate(join(dead, 'sub'), { executor: ex2, managedRoots: async () => [dead] }, log))
+    const refused = await runAsRequest(reader, () => readerPathGate(join(dead, 'sub'), { executor: ex2, smbConfPath: join(dir, 'smb.conf'), managedRoots: async () => [dead] }, log))
     assert.equal(refused?.status, 403)
   })
 })

@@ -4,7 +4,7 @@ import type { ExecResult } from '../../executor/types.js'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
@@ -180,6 +180,18 @@ describe('datasets routes', () => {
         assert.equal(d.sharedOver, undefined)
       }
     })
+
+    it('leaves the share enrichment off the whole list when smb.conf is unreadable (an omitted field means unknown)', async () => {
+      const s = startServerWithShares()
+      // A directory where the file was: EISDIR. The list is fail-open, never a 503.
+      await rm(join(shareDir!, 'smb.conf'))
+      await mkdir(join(shareDir!, 'smb.conf'))
+      const res = await s.inject({ method: 'GET', url: '/v1/pools/testpool/datasets' })
+      assert.equal(res.statusCode, 200)
+      const { data } = res.json() as { data: Dataset[] }
+      for (const d of data)
+        assert.equal(d.sharedOver, undefined, d.name)
+    })
   })
 
   // --- GET detail --------------------------------------------------------
@@ -222,6 +234,18 @@ describe('datasets routes', () => {
         { protocol: 'smb', name: 'media' },
         { protocol: 'nfs', name: MEDIA_MOUNTPOINT },
       ])
+    })
+
+    it('answers 503 with the owner\'s sentence when smb.conf is there and unreadable', async () => {
+      const s = startServerWithShares()
+      // A directory where the file was: EISDIR. The detail's share list cannot guess.
+      await rm(join(shareDir!, 'smb.conf'))
+      await mkdir(join(shareDir!, 'smb.conf'))
+      const res = await s.inject({ method: 'GET', url: '/v1/pools/testpool/datasets/media' })
+      assert.equal(res.statusCode, 503)
+      const body = res.json() as { error: { code: string, message: string } }
+      assert.equal(body.error.code, 'UNAVAILABLE')
+      assert.match(body.error.message, /smb\.conf could not be read \(EISDIR\)\. Check the file, then try again\.$/)
     })
   })
 

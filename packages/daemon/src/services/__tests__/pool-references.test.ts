@@ -1,9 +1,9 @@
 import type { BackupTask, CloudSyncTask, ReplicationTask, SnapshotSchedule } from '@anas/shared'
 import type { PoolReferenceKind } from '../pool-references.js'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { renderServiceUnit as renderBackupService } from '../backup-units.js'
 import { renderServiceUnit as renderCloudService } from '../cloud-units.js'
@@ -307,6 +307,20 @@ describe('pool-references — unreadable sources are disclosed, never skipped', 
     assert.deepEqual(refs.filter(r => r.kind === 'smb'), [], 'no smb refs from an unreadable file')
     assert.deepEqual(refs.map(r => r.kind).sort(), ['mount', 'nfs'], 'the readable sources still answer')
     assert.deepEqual(unreadableSources, [{ kind: 'smb', unreadable: true }])
+  })
+
+  it('an smb.conf path under a regular file (ENOTDIR) is ABSENT, not unreadable', async () => {
+    const f = await track(await makeFixtures())
+    // The file is not there (a node without samba has no shares), not a failed
+    // read: the path resolves through a regular file, which the owner reads as
+    // absent — so it contributes no smb refs and no unreadable source.
+    await rm(f.smbConfPath, { force: true })
+    await writeFile(join(dirname(f.smbConfPath), 'plain'), 'not a directory\n')
+    await symlink(join(dirname(f.smbConfPath), 'plain', 'smb.conf'), f.smbConfPath)
+
+    const { refs, unreadableSources } = await readFor(f)
+    assert.deepEqual(refs.filter(r => r.kind === 'smb'), [], 'no smb refs from an absent file')
+    assert.deepEqual(unreadableSources, [], 'an absent file is not an unreadable source')
   })
 
   it('an unreadable unit-store is reported per kind with its own sentence', async () => {

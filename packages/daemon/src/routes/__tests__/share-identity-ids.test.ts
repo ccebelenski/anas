@@ -4,7 +4,7 @@ import type { ExecOptions, ExecResult } from '../../executor/types.js'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
@@ -590,6 +590,17 @@ describe('cr.29 — create passes an explicit uid / gid', () => {
     assert.equal(res.statusCode, 409)
     assert.match(res.json().error.message, /it could not read smb\.conf \(the SMB share paths\)/)
     assert.deepEqual(argvOf(USERADD), [])
+  })
+
+  it('an smb.conf path under a regular file (ENOTDIR) is ABSENT, not unreadable: the create proceeds with no share roots', async () => {
+    // The file is NOT THERE (a node without samba configures no shares), not a
+    // failed read: the path resolves through a regular file, which the owner
+    // reads as absent — never as "the share roots are unknown".
+    await rm(join(dir, 'smb.conf'))
+    await writeFile(join(dir, 'plain'), 'not a directory\n')
+    await symlink(join(dir, 'plain', 'smb.conf'), join(dir, 'smb.conf'))
+    const res = await post('/v1/identity/users', { name: 'alice' })
+    assert.equal(res.statusCode, 202, res.body)
   })
 
   // --- Races -------------------------------------------------------------------

@@ -3,11 +3,12 @@ import type { FileHandle } from 'node:fs/promises'
 import type { CommandExecutor } from './executor/types.js'
 import type { SharePathProbe } from './services/share-path.js'
 import { constants } from 'node:fs'
-import { lstat, open, readdir, readFile, rmdir, unlink } from 'node:fs/promises'
+import { lstat, open, readdir, rmdir, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { ProdExecutor } from './executor/prod.js'
 import { recyclePurgeTargets } from './parsers/smb-conf.js'
 import { probeSharePath } from './services/share-path.js'
+import { configuredSmbConfPath, readSmbConf, SmbConfUnreadableError } from './services/smb-conf-file.js'
 
 /**
  * Recycle-bin PURGE RUNNER (smbsvc.2) — the entrypoint the static
@@ -42,9 +43,6 @@ import { probeSharePath } from './services/share-path.js'
  * when every share either purged or skipped, 1 if any share's sweep FAILED, so
  * systemd's last-result stays truthful.
  */
-
-/** Default smb.conf — overridable per run (the unit can pass --smbconf). */
-export const DEFAULT_SMB_CONF = '/etc/samba/smb.conf'
 
 const DAY_MS = 86_400_000
 
@@ -319,8 +317,19 @@ export interface RecyclePurgeResult {
  */
 export async function runRecyclePurge(opts: RecyclePurgeOptions = {}): Promise<RecyclePurgeResult> {
   const log = opts.log ?? ((line: string) => process.stdout.write(`${line}\n`))
-  const text = await readFile(opts.smbConfPath ?? DEFAULT_SMB_CONF, 'utf8')
+  const path = opts.smbConfPath ?? configuredSmbConfPath()
   const result: RecyclePurgeResult = { purged: 0, skipped: 0, failed: 0 }
+  // The owner's three answers: an ABSENT file is a node without samba (nothing
+  // to purge, not a failure); a file that is there and unreadable is a failed
+  // run, so the timer's unit result stays truthful.
+  const read = await readSmbConf(path)
+  if (read.code === 'unreadable')
+    throw new SmbConfUnreadableError(read.path, read.reason)
+  if (read.code === 'absent') {
+    log(`anas-recycle: ${path} does not exist, nothing to purge`)
+    return result
+  }
+  const text = read.text
 
   for (const target of recyclePurgeTargets(text)) {
     if (target.days === null) {
@@ -405,7 +414,7 @@ export async function runRecyclePurge(opts: RecyclePurgeOptions = {}): Promise<R
 
 /** Parse the runner's argv (already sliced past `node script`). */
 export function parseRunnerArgs(argv: string[]): { smbConfPath: string } {
-  const opts = { smbConfPath: DEFAULT_SMB_CONF }
+  const opts = { smbConfPath: configuredSmbConfPath() }
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i]
     const value = argv[++i]

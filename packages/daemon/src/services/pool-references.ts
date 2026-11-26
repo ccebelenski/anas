@@ -9,6 +9,7 @@ import { readConfig } from './config-writer.js'
 import { readFstab } from './fstab-file.js'
 import { readAllTasksChecked as readAllReplicationTasks } from './replication-units.js'
 import { readScrubSchedule, SCRUB_SERVICE_NAME } from './scrub-schedule-units.js'
+import { readSmbConf } from './smb-conf-file.js'
 import { readScheduleList } from './snapshot-schedule-units.js'
 import { listServiceUnitsChecked } from './systemd-unit-store.js'
 
@@ -201,19 +202,19 @@ export async function readPoolReferences(ctx: PoolReferenceContext): Promise<Poo
     unreadableSources.push({ kind: 'pool-paths', unreadable: true })
 
   // --- SMB shares (smb.conf) + NFS exports (/etc/exports) -------------------
-  // readConfig throws on anything but ENOENT; an ABSENT file genuinely has no
-  // shares/exports (the "samba removed" case in share-identity.ts is this exact
-  // reading), so only a real read failure is an unreadable source.
+  // The owner answers absent separately: an ABSENT file genuinely has no shares
+  // (the "samba removed" case in share-identity.ts is this exact reading), so
+  // only a file that is there and unreadable is an unreadable source.
   if (ctx.smbConfPath && wanted('smb')) {
-    const smbText = await readConfigOr(ctx.smbConfPath)
-    if (smbText.readable) {
-      for (const share of parseSmbConf(smbText.text).shares) {
+    const smbRead = await readSmbConf(ctx.smbConfPath)
+    if (smbRead.code === 'unreadable') {
+      unreadableSources.push({ kind: 'smb', unreadable: true })
+    }
+    else {
+      for (const share of parseSmbConf(smbRead.code === 'ok' ? smbRead.text : '').shares) {
         if (onPoolPath(share.path))
           refs.push({ kind: 'smb', name: share.name, path: share.path })
       }
-    }
-    else {
-      unreadableSources.push({ kind: 'smb', unreadable: true })
     }
   }
 

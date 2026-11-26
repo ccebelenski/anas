@@ -29,6 +29,7 @@ import { mountTargetGate, swapStageGate } from '../services/mounts.js'
 import { loadPveFootprint, ownershipRefusal, pveDescendantsUnlistedMessage, pveManagedRefusal, pveNamingGuardMessage, pveRecursiveRefusalMessage } from '../services/pve-footprint.js'
 import { describeHolds, isReplicationHoldTag, readLocalHoldsChecked, readReplicaTarget } from '../services/replication-holds.js'
 import { defaultMembersFile, readMembers } from '../services/replication-transport.js'
+import { readSmbConfAbsentAsEmpty } from '../services/smb-conf-file.js'
 import { createZfsSnapshot, destroyZfsSnapshot } from '../services/zfs-snapshot.js'
 import { requireIdentity } from './identity.js'
 import { createReplicationHandlers } from './replication.js'
@@ -1539,7 +1540,7 @@ export async function datasetRoutes(
   async function associatedShares(mountpoint: string): Promise<AssociatedShare[]> {
     const shares: AssociatedShare[] = []
     if (opts.smbConfPath) {
-      const text = await readConfig(opts.smbConfPath)
+      const text = await readSmbConfAbsentAsEmpty(opts.smbConfPath)
       for (const share of parseSmbConf(text).shares) {
         if (share.path === mountpoint)
           shares.push({ protocol: 'smb', name: share.name })
@@ -1572,7 +1573,7 @@ export async function datasetRoutes(
       map.set(path, set)
     }
     if (opts.smbConfPath) {
-      const text = await readConfig(opts.smbConfPath)
+      const text = await readSmbConfAbsentAsEmpty(opts.smbConfPath)
       for (const share of parseSmbConf(text).shares)
         add(share.path, 'smb')
     }

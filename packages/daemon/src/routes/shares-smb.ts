@@ -13,10 +13,11 @@ import { addMissingGrantParams, addShare, customVfsRefusal, getShare, hasCustomV
 import { parseSmbStatusJson, parseSmbStatusText } from '../parsers/smbstatus.js'
 import { guardCheck, guardConfirm, guarded, GuardRefusalError, reverify, sendRefusal, smbShareClaim } from '../safety/guard.js'
 import { createAccessService, SET_ACCESS_PRESENTATION_ONLY, signedAccessRequest } from '../services/access.js'
-import { ConfigConflictError, editConfig, readConfig } from '../services/config-writer.js'
+import { ConfigConflictError, editConfig } from '../services/config-writer.js'
 import { loadPveFootprint } from '../services/pve-footprint.js'
 import { isSambaTemplatedPath, probeSharePath, probeSharePaths, sharePathFields, sharePathVerdictRefusal } from '../services/share-path.js'
 import { enablingSelfService, ensureAhrSnapshotsMount, resolveSelfService, shareAvailableBytes, touchesSelfService } from '../services/share-selfservice.js'
+import { readSmbConfAbsentAsEmpty } from '../services/smb-conf-file.js'
 import { requireIdentity } from './identity.js'
 import { shareAccessHandlers } from './share-access.js'
 
@@ -149,9 +150,9 @@ export async function smbShareRoutes(
     return { bound: { spec, pass, recursive: prepared.plan.recursive } }
   }
 
-  /** Read smb.conf fresh every time — the file is the source of truth (P.11). */
+  /** Read smb.conf fresh every time (P.11); the owner decides absent vs unreadable. */
   async function readSmbConf(): Promise<string> {
-    return readConfig(smbConfPath)
+    return readSmbConfAbsentAsEmpty(smbConfPath)
   }
 
   // --- The share guard specs (story cr.43, WAVE3-DESIGN §2.5/§3.3, ruling (j))

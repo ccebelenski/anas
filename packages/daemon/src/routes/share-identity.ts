@@ -45,6 +45,7 @@ import { findIdentityReferences } from '../parsers/smb-conf.js'
 import { gidClaim, guardCheck, guardConfirm, guarded, GuardRefusalError, idnameClaim, sendRefusal, uidClaim } from '../safety/guard.js'
 import { readConfig } from '../services/config-writer.js'
 import { ID_PICK_TRIES, idHolder, idOwnership, otherKind, pickId } from '../services/identity-ids.js'
+import { readSmbConf } from '../services/smb-conf-file.js'
 import { requireIdentity } from './identity.js'
 
 // Command whitelist (Principle 5). Debian/PVE paths: user/group admin tools
@@ -583,12 +584,10 @@ export async function shareIdentityRoutes(
     passdb: (reads: GuardReads) => reads.once('passdb', () => passdbForGuard()),
     /** smb.conf's text; null when it could not be read (an ABSENT file reads as ''). */
     smbConf: (reads: GuardReads) => reads.once('smb.conf', async (): Promise<string | null> => {
-      try {
-        return await readConfig(smbConfPath)
-      }
-      catch {
-        return null
-      }
+      const read = await readSmbConf(smbConfPath)
+      if (read.code === 'ok')
+        return read.text
+      return read.code === 'absent' ? '' : null
     }),
     /** /etc/exports' text; null when it could not be read (an ABSENT file reads as ''). */
     exports: (reads: GuardReads) => reads.once('exports', async (): Promise<string | null> => {

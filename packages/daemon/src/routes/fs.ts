@@ -9,6 +9,7 @@ import { parseExports } from '../parsers/exports.js'
 import { readZfsMountpoints } from '../parsers/pve-storage.js'
 import { parseSmbConf } from '../parsers/smb-conf.js'
 import { probeSharePath, probeSharePaths } from '../services/share-path.js'
+import { readSmbConf } from '../services/smb-conf-file.js'
 
 // GET /v1/fs/browse?path=<abs> — read-only directory listing for the UI's
 // directory picker and gentle path validation (Epic 16.9). It lists, it never
@@ -51,8 +52,8 @@ export interface FsRouteOptions {
    * mountpoints). A caller that could omit it got the bound without the probe.
    */
   executor: CommandExecutor
-  /** smb.conf location (default /etc/samba/smb.conf). */
-  smbConfPath?: string
+  /** smb.conf location (REQUIRED — the daemon resolves it once, services/smb-conf-file.ts). */
+  smbConfPath: string
   /** /etc/exports location (default /etc/exports). */
   exportsPath?: string
   /** Test seam: the managed roots, replacing the three reads. */
@@ -79,14 +80,11 @@ async function realOrNearest(p: string): Promise<string> {
  */
 async function readManagedRoots(opts: FsRouteOptions, log: FastifyBaseLogger): Promise<string[]> {
   const roots: string[] = []
-  const smbConf = opts.smbConfPath ?? process.env.SMB_CONF_PATH ?? '/etc/samba/smb.conf'
-  try {
-    roots.push(...parseSmbConf(await readFile(smbConf, 'utf8')).shares.map(sh => sh.path))
-  }
-  catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
-      log.warn(`fs.browse: ${smbConf} unreadable — no SMB share roots (${err instanceof Error ? err.message : String(err)})`)
-  }
+  const smb = await readSmbConf(opts.smbConfPath)
+  if (smb.code === 'ok')
+    roots.push(...parseSmbConf(smb.text).shares.map(sh => sh.path))
+  else if (smb.code === 'unreadable')
+    log.warn(`fs.browse: ${smb.path} unreadable — no SMB share roots (${smb.reason})`)
   const exportsFile = opts.exportsPath ?? '/etc/exports'
   try {
     roots.push(...parseExports(await readFile(exportsFile, 'utf8')).map(e => e.path))

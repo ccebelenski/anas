@@ -59,6 +59,7 @@ import { defaultRcloneConfigPaths, RCLONE, rcloneBaseArgs } from './services/rcl
 import { defaultRemotesPaths } from './services/replication-remotes.js'
 import { createTransport, defaultMembersFile } from './services/replication-transport.js'
 import { imageRestorePin } from './services/restore-mark.js'
+import { resolvedSmbConfPath, SmbConfUnreadableError } from './services/smb-conf-file.js'
 import { TaskUnitUnreadableError } from './services/task-units.js'
 
 /** Methods that change state — the cr.26 JSON-only rule applies to these. */
@@ -268,6 +269,15 @@ export function createServer(opts?: ServerOptions) {
     // FstabUnreadableError (services/fstab-file.ts); the door answers 503 with its sentence.
     if (error instanceof FstabUnreadableError) {
       request.log.warn(`fstab unreadable on ${request.method} ${request.url}: ${error.message}`)
+      return reply.code(503).send({
+        error: { code: 'UNAVAILABLE', message: error.message },
+      })
+    }
+    // A read of smb.conf that found a file it could not read throws
+    // SmbConfUnreadableError (services/smb-conf-file.ts); the door answers 503
+    // with its sentence.
+    if (error instanceof SmbConfUnreadableError) {
+      request.log.warn(`smb.conf unreadable on ${request.method} ${request.url}: ${error.message}`)
       return reply.code(503).send({
         error: { code: 'UNAVAILABLE', message: error.message },
       })
@@ -885,9 +895,11 @@ export function createServer(opts?: ServerOptions) {
 
   // Resolve the smb.conf path: explicit option > env > (mock: throwaway temp
   // copy of the dev fixture so mock writes never clobber the repo) > default.
-  const smbConfPath = opts?.smbConfPath
-    ?? process.env.SMB_CONF_PATH
-    ?? (opts?.mock ? createMockSmbConf() : '/etc/samba/smb.conf')
+  // The order and the env name are the owner's (services/smb-conf-file.ts).
+  const smbConfPath = resolvedSmbConfPath({
+    explicit: opts?.smbConfPath,
+    mockPath: opts?.mock ? createMockSmbConf : undefined,
+  })
 
   server.register(healthRoutes, { prefix: '/v1' })
   // Read-only filesystem browse (Epic 16.9) — backs the directory picker and

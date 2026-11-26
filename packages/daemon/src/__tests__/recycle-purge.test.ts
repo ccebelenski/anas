@@ -352,10 +352,36 @@ describe('runRecyclePurge — the sweep over smb.conf', () => {
     assert.equal(r.removed, 1, 'only the real aged file inside the bin')
   })
 
-  it('an unreadable smb.conf fails the run (the timer\'s unit result stays truthful)', async () => {
+  it('an ABSENT smb.conf purges nothing and succeeds (a node without samba is not a failure)', async () => {
     setup('')
-    const code = await main(['--smbconf', join(dir, 'does-not-exist.conf')])
+    const missing = join(dir, 'does-not-exist.conf')
+    const lines: string[] = []
+    const result = await runRecyclePurge({ smbConfPath: missing, log: l => lines.push(l) })
+    assert.deepEqual(result, { purged: 0, skipped: 0, failed: 0 })
+    assert.deepEqual(lines, [`anas-recycle: ${missing} does not exist, nothing to purge`])
+    assert.equal(await main(['--smbconf', missing]), 0)
+  })
+
+  it('an unreadable smb.conf fails the run with the owner\'s sentence (the timer\'s unit result stays truthful)', async () => {
+    setup('')
+    // A directory where the file was: EISDIR, a failed read — never "nothing to purge".
+    rmSync(confPath)
+    mkdirSync(confPath)
+    const saved = process.stderr.write
+    let err = ''
+    process.stderr.write = ((chunk: string) => {
+      err += chunk
+      return true
+    }) as typeof process.stderr.write
+    let code: number
+    try {
+      code = await main(['--smbconf', confPath])
+    }
+    finally {
+      process.stderr.write = saved
+    }
     assert.equal(code, 1)
+    assert.match(err, /could not be read \(EISDIR\)\. Check the file, then try again\./)
   })
 
   it('a purge that cannot walk the bin reports the share as failed and keeps sweeping', async () => {

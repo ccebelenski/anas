@@ -52,6 +52,7 @@ import { collectMountWarnings } from '../services/mounts.js'
 import { buildReplicationWarnings, deriveTaskStatus, driftUnreadTasks, readAllTasksChecked } from '../services/replication-units.js'
 import { restoreJobsOf } from '../services/restore-mark.js'
 import { probeSharePaths } from '../services/share-path.js'
+import { readSmbConfAbsentAsEmpty, SmbConfUnreadableError } from '../services/smb-conf-file.js'
 import { collectScheduleWarnings } from '../services/snapshot-schedule-units.js'
 import { collectDiskInventory } from './disks.js'
 
@@ -374,19 +375,21 @@ export async function dashboardRoutes(
    */
   async function collectShareStatus(exec: CommandExecutor, incomplete: (reason: string) => void): Promise<{ brief: ShareStatusBrief, warnings: DashboardWarning[] }> {
     // cr3: a config that could not be read is a null count and an incomplete
-    // section, never "0 shares" (a missing file is the honest 0: readConfig
-    // answers '' for ENOENT and throws for everything else).
+    // section, never "0 shares" (a missing file is the honest 0: the owner
+    // answers '' for absent and throws for everything else).
     const brief: ShareStatusBrief = { smbCount: null, nfsCount: null }
     const warnings: DashboardWarning[] = []
     try {
-      const smbShares = parseSmbConf(await readConfig(smbConfPath)).shares
+      const smbShares = parseSmbConf(await readSmbConfAbsentAsEmpty(smbConfPath)).shares
       brief.smbCount = smbShares.length
       const probes = await probeSharePaths(exec, smbShares.map(s => s.path))
       for (const share of smbShares)
         warnings.push(...sharePathWarnings('smb', share.name, share.path, probes.get(share.path)!))
     }
     catch (err: unknown) {
-      incomplete(`${smbConfPath} or its share paths could not be read (${err instanceof Error ? err.message : String(err)})`)
+      // The owner's reason alone: its whole sentence would repeat "could not be read" inside this one.
+      const why = err instanceof SmbConfUnreadableError ? err.reason : err instanceof Error ? err.message : String(err)
+      incomplete(`${smbConfPath} or its share paths could not be read (${why})`)
     }
     try {
       const exports = parseExports(await readConfig(exportsPath))

@@ -89,6 +89,18 @@ describe('SMB share routes', () => {
       assert.deepEqual(media.validUsers, ['media', '@smbusers'])
     })
 
+    it('answers 503 with the owner\'s sentence when smb.conf is there and unreadable', async () => {
+      const s = startServer()
+      // A directory where the file was: EISDIR, an unreadable file — never zero shares.
+      rmSync(confPath!)
+      mkdirSync(confPath!)
+      const res = await s.inject({ method: 'GET', url: '/v1/shares/smb' })
+      assert.equal(res.statusCode, 503)
+      const body = res.json() as { error: { code: string, message: string } }
+      assert.equal(body.error.code, 'UNAVAILABLE')
+      assert.equal(body.error.message, `${confPath} could not be read (EISDIR). Check the file, then try again.`)
+    })
+
     it('reports each share\'s path check: exists, missing (stale), not answering (a hung mount) — through the executor', async () => {
       // cr.35: the check is `timeout -k 1 2 stat -f` through the executor (a
       // statSync on a dead hard NFS mount froze the daemon's event loop). The

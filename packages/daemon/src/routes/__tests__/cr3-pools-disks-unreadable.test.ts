@@ -168,6 +168,11 @@ describe('cr3 — GET /v1/status: a collector whose read failed makes its sectio
       assert.equal(data.shares.smbCount, null)
       assert.equal(data.shares.nfsCount, 0, 'a missing /etc/exports is the honest zero')
       assert.ok(data.unavailable?.includes('shares'))
+      // The note carries the owner's reason once: its whole sentence nested here
+      // would say "could not be read" twice.
+      const said = JSON.stringify(data)
+      assert.ok(said.includes(`${join(dir, 'smb.conf')} or its share paths could not be read (EISDIR)`), said)
+      assert.ok(!said.includes('Check the file, then try again'), said)
       // The replication task store (the unit dir is absent here) could not be
       // listed: its section is unavailable, never "no failed tasks".
       assert.ok(data.unavailable?.includes('replication'))

@@ -24,3 +24,22 @@ Rules for everything else in the daemon:
 - A caller keeps its own sentences, and may keep its own answer for a missing file. AHR does: it treats a missing fstab as unreadable, so a pool is never remounted on defaults.
 
 Enforced by `fstab-owners.test.ts`, which fails the suite when code outside an owner reads the file, picks its path, scans it for a line, or rewrites it. It also fails on a write that does not go through the config writer. It cannot see a question composed on the parser's result outside the parser, or the file reached through a variable whose name does not say fstab; those are found by review.
+
+### /etc/samba/smb.conf
+
+| Question | Who answers it |
+|---|---|
+| Which file is it, and what does it mean when it is missing or cannot be read? | `services/smb-conf-file.ts` (`resolvedSmbConfPath`, `configuredSmbConfPath`, `readSmbConf`: the text, absent, or unreadable with the path and the reason) |
+| Where is the writer's backup of the file? | `smbConfBackupPath` in `services/smb-conf-file.ts` (the suffix is the writer's `backupPath`) |
+| What does the text say, and how is the text changed? | `parsers/smb-conf.ts` |
+| How is a config file written safely? | `editConfig` in `services/config-writer.ts` |
+
+Rules for everything else in the daemon:
+
+- Read the file through `readSmbConf` (three answers) or `readSmbConfAbsentAsEmpty` (an absent file reads as empty; an unreadable one throws `SmbConfUnreadableError`, which a door answers as 503 with its sentence).
+- Pick its path only through the owner's resolver. The daemon and the recycle timer share it.
+- An absent file is an empty one: a node without Samba configures no shares. Only a file that is there and cannot be read is a failed read. The recycle timer purges nothing and succeeds on an absent file, and fails on an unreadable one.
+- Write only through `editConfig`. The writer's own read of the file before it writes is the writer's question and does not go through the file owner.
+- The owner reads the main file only. What Samba loads through `include` is not read (own.5 (b) says so on the screen; `docs/design/shares.md`).
+
+Enforced by `smb-conf-owners.test.ts`, which fails the suite when production code outside the owner names the node's path, reads `SMB_CONF_PATH`, or hands a variable named for the smb.conf path to a bare `readFile`, `readFileSync` or `readConfig`. It cannot see the file reached through a differently named variable, a read call split across lines, a path built by joining pieces, or a question composed on the parser's result; those are found by review.
