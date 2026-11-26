@@ -2124,7 +2124,7 @@
         var s = '' + (v == null ? '' : v);
         if (s === 'zvol') {
             return pill('anas-lun-kind anas-lun-kind-zvol', t('ZFS volume'), 'var(--anas-series-3,#147d68)',
-                t('A zvol. Grows live — the initiator rescans and sees the bigger disk.'));
+                t('A zvol. Grows live; the initiator sees the bigger disk after a rescan.'));
         }
         if (s === 'file') {
             return pill('anas-lun-kind anas-lun-kind-file', t('Image file'), 'var(--anas-series-5,#2f6f8f)',
@@ -2681,7 +2681,7 @@
         var kindOk = has && kind !== 'foreign' && !unresolved;
 
         // A ZVOL grows live under a session — the volume resizes, the initiator
-        // rescans and sees the new size (story iscsi.3, live-proof F13). The
+        // sees the new size after a rescan (story iscsi.3, live-proof F13). The
         // Datasets door has always allowed it on the same held volume; this one
         // used to refuse, and two doors disagreeing about one safe operation
         // reads as "it cannot be done". A FILE-backed LUN is still refused: its

@@ -849,13 +849,13 @@ export function lunUpdateSpec(
     // refusal that ends in "…and by the way this is allowed" reads as an
     // afterthought, and it is the half the operator most needs.
     const zvolNote = lun.kind === 'zvol'
-      ? ' (GROWING a zvol-backed LUN is allowed under a live session: it is live end to end and the initiator rescans.)'
+      ? ' (GROWING a zvol-backed LUN is allowed under a live session: it is live end to end; the initiator sees the new size after a rescan.)'
       : ''
     const why = req.writeBack !== undefined
-      ? `Changing the write cache under a live session is refused`
+      ? `ANAS refuses to change the write cache under a live session`
       : lun.kind === 'zvol'
-        ? `Resizing a LUN under a live session is refused`
-        : `A file-backed LUN is resized by recreating its backstore (its size is fixed at creation), so it is refused under a live session`
+        ? `ANAS refuses this resize under a live session`
+        : `ANAS resizes a file-backed LUN by recreating its backstore (its size is fixed at creation), so it refuses that under a live session`
     const n = lun.connectedInitiators.length
     return conflict({
       reason: 'session-open',

@@ -1363,6 +1363,9 @@ describe('the iSCSI mutation routes — every gate before the job', () => {
       assert.equal(res.statusCode, 409)
       assert.equal(res.body.error!.reason, 'session-open')
       assert.match(res.body.error!.message, /write cache/i)
+      // The zvol clause says WHEN the new size is seen, never WHO rescans: a
+      // PVE 9.3 initiator no longer rescans an existing LUN by itself.
+      assert.ok(res.body.error!.message.endsWith(' (GROWING a zvol-backed LUN is allowed under a live session: it is live end to end; the initiator sees the new size after a rescan.)'), res.body.error!.message)
     })
 
     /**
@@ -1703,7 +1706,7 @@ describe('the iSCSI mutation routes — every gate before the job', () => {
       await writeFile(join(aclDir(), 'info'), SESSION_ON)
       lock.release()
       await lock.held
-      await refusedJob(id, /Changing the write cache under a live session is refused/)
+      await refusedJob(id, /ANAS refuses to change the write cache under a live session/)
     })
 
     it('the session state becomes unreadable while the job waits — refused fail closed with the request\'s sentence', async () => {

@@ -276,7 +276,7 @@ export const UpdateDatasetPropertiesRequest = z.object({
       dedup: z.string().optional(),
       /**
        * VOLUMES only (story iscsi.3): GROW the volume. `zfs set volsize=` is
-       * live under a LUN — the initiator rescans and sees the new size. The
+       * live under a LUN — the initiator sees the new size after a rescan. The
        * schema can only enforce the floor and the byte-count shape; whether a
        * given value is a grow or a SHRINK depends on the current size, so the
        * shrink refusal lives at the daemon boundary (assertVolumeMutable).

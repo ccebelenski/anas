@@ -61,12 +61,12 @@ const ANAS = {
   },
 }
 
-// The panel keeps repairableHoles and servedStubs private; publish both on the
-// test copy only, so the cases below call the real functions. (SRC itself stays
+// The panel keeps repairableHoles, servedStubs and renderLunKind private;
+// publish them on the test copy only, so the cases below call the real functions. (SRC itself stays
 // verbatim for the source sweeps.)
 const TEST_SRC = SRC.replace(
   'ANAS.iscsi.applyHealth = applyHealth;',
-  'ANAS.iscsi.applyHealth = applyHealth; ANAS.iscsi.repairableHoles = repairableHoles; ANAS.iscsi.servedStubs = servedStubs;',
+  'ANAS.iscsi.applyHealth = applyHealth; ANAS.iscsi.repairableHoles = repairableHoles; ANAS.iscsi.servedStubs = servedStubs; ANAS.iscsi.renderLunKind = renderLunKind;',
 )
 if (TEST_SRC === SRC)
   throw new Error('cr3-iscsi harness: the export seam did not match 75-iscsi.js')
@@ -112,6 +112,17 @@ async function settle() {
   ok('in-place restore: refused on an unreadable session', verdict.allowed === false, verdict)
   const fine = iscsi.lunInPlace({ kind: 'zvol', connectedInitiators: [], backingExists: true, size: 1024 })
   ok('in-place restore: allowed when every session read', fine.allowed === true, fine)
+}
+
+// --- the zvol kind pill: the new size is seen after a rescan ----------------
+//
+// It says WHEN the initiator sees the bigger disk, never WHO rescans: a PVE 9.3
+// initiator no longer rescans an existing LUN by itself.
+
+{
+  const zvol = iscsi.renderLunKind('zvol')
+  ok('LUN kind: the zvol tip says the bigger disk is seen after a rescan',
+    zvol.includes('title="A zvol. Grows live; the initiator sees the bigger disk after a rescan."'), zvol)
 }
 
 // --- the LUN window's backup menu ------------------------------------------

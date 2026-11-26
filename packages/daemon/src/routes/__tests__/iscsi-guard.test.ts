@@ -540,7 +540,7 @@ describe('cr.40 — the iSCSI verbs re-gate in the job (ruling (j))', () => {
     assert.equal(job.error?.code, 'CONFLICT')
     // own.4 (f): the job fails with the ROUTE's sentence and reason, not a
     // second one written for the job.
-    assert.match(job.error!.message, /^LUN 0 of '.+' has 1 live session \(iqn\.1993-08\.org\.debian:01:ae3d2ec18ad\)\. Changing the write cache under a live session is refused/)
+    assert.match(job.error!.message, /^LUN 0 of '.+' has 1 live session \(iqn\.1993-08\.org\.debian:01:ae3d2ec18ad\)\. ANAS refuses to change the write cache under a live session/)
     assert.deepEqual(calls.filter(isMutation), [])
   })
 

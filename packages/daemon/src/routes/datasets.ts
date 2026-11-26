@@ -292,7 +292,7 @@ export interface VolumeRefusal {
  * things the operator needs before deciding what to do.
  *
  * A GROW of a held volume is deliberately ALLOWED — it is the supported live
- * path (`iscsi.3`: the zvol grows, the initiator rescans and sees the new size),
+ * path (`iscsi.3`: the zvol grows, the initiator sees the new size after a rescan),
  * and refusing it would take away the only safe resize there is.
  *
  * `current` is the volume's dataset row (null when the caller could not read it,

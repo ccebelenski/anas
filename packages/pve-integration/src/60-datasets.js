@@ -2454,7 +2454,7 @@
     // ---- Resize Volume (story iscsi.3) ------------------------------------
     //
     // GROW only. `zfs set volsize=` is live — under an iSCSI LUN the initiator
-    // simply rescans and sees the bigger disk — but ZFS will just as happily
+    // sees the bigger disk after a rescan — but ZFS will just as happily
     // SHRINK a volume, truncating it silently, with a live session and a
     // mounted filesystem on the other end. So the daemon refuses a shrink with
     // a Level 1 409 and this dialog refuses it first, saying why.

@@ -75,7 +75,7 @@ every node.
 - **Datasets** — tree view, quotas, compression/dedup/sync/trim, and a
   POSIX-ACL permissions editor with a layered access view.
 - **ZFS volumes (zvols)** — listed with size, `volblocksize` and usage; create,
-  grow while in use (the initiator rescans and sees the new size), snapshot and
+  grow while in use (the initiator sees the new size after a rescan), snapshot and
   destroy. PVE guest volumes stay read-only.
 - **Snapshots** — create, rename, rollback (gated), clone, destroy on ZFS; the
   same verbs on AHR over btrfs `@data`/`@snapshots` subvolumes, where rollback
