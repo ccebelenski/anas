@@ -20,7 +20,7 @@ import { diagnoseBusyPath, enrichBusyError, formatHolders, runFuser, toolNotFoun
 import { duplicateKeyRefusal } from '../services/config-duplicates.js'
 import { editConfig, writeFileAtomic } from '../services/config-writer.js'
 import { withFileLock } from '../services/file-lock.js'
-import { fstabBackupPath, readFstabAbsentAsEmpty } from '../services/fstab-file.js'
+import { fstabFile } from '../services/fstab-file.js'
 import { createIscsiClaimCache, heldByLun, heldByLunRefusal } from '../services/iscsi-held.js'
 import { describeLive, liveAtTarget, specMatchesLive } from '../services/mount-match.js'
 import {
@@ -189,7 +189,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
     // unreadable (a findmnt that failed, exited non-zero or answered in an
     // unknown shape), never "nothing mounted".
     findmnt: (reads: GuardReads) => reads.once('findmnt', () => readFindmntTable(executor)),
-    fstab: (reads: GuardReads) => reads.once('fstab', () => readFstabAbsentAsEmpty(fstabPath)),
+    fstab: (reads: GuardReads) => reads.once('fstab', () => fstabFile.readAbsentAsEmpty(fstabPath)),
     // cr.60 (from cr.54's report): the STRICT reader — an unreadable
     // storage.cfg refuses, never an empty map. cr.60r (review possible 3):
     // the claims also cover every path a zfspool dataset is LIVE at, derived
@@ -554,7 +554,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
    * spelling of the line), the job says so with the one command that clears it.
    */
   async function scrubFstabBackup(oldRaw: string, newRaw: string | null, entry: MountEntry): Promise<string | undefined> {
-    const bak = fstabBackupPath(fstabPath)
+    const bak = fstabFile.backupPath(fstabPath)
     const secrets = [entry.inlineCredentials?.password, entry.inlineCredentials?.password2, ...(entry.secretOptions ?? [])].filter((v): v is string => typeof v === 'string' && v !== '')
     const clear = `/etc/fstab's backup ${bak} still holds the password this edit took off the line — clear it on the node: cp ${fstabPath} ${bak}`
     // The backup is the writer's copy of this fstab, so the scrub holds the
@@ -888,7 +888,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
     // additive), because a mount that is not in fstab cannot be listed.
     const [findmntText, fstabText, pveMountPaths, ahrSpecs] = await Promise.all([
       readFindmntTable(executor),
-      readFstabAbsentAsEmpty(fstabPath),
+      fstabFile.readAbsentAsEmpty(fstabPath),
       // cr3.mounts follow-up (4): strict — an unreadable storage.cfg is null,
       // and every row says PVE ownership is unknown.
       readPveMountPathsStrict(storagePath ?? PVE_STORAGE_CFG),
@@ -1403,7 +1403,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
         // file as it was before this edit) still holds the secret this Save
         // moved out of the line — scrubbed (the migrated line takes its place).
         if (migrating && oldRaw !== undefined) {
-          const newRaw = mountLine(await readFstabAbsentAsEmpty(fstabPath), mp)?.raw ?? null
+          const newRaw = mountLine(await fstabFile.readAbsentAsEmpty(fstabPath), mp)?.raw ?? null
           const left = await scrubFstabBackup(oldRaw, newRaw, existing)
           if (left)
             editWarnings.push(left)
@@ -1412,7 +1412,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
         // named before (a pre-ident.4 flattened name) goes once nothing
         // references it — and only from the ANAS creds directory.
         if (existing.credentialsFile && merged.credentialsFile && existing.credentialsFile !== merged.credentialsFile) {
-          const left = await removeCredentialsFileIfUnreferenced(credsDir, existing.credentialsFile, await readFstabAbsentAsEmpty(fstabPath))
+          const left = await removeCredentialsFileIfUnreferenced(credsDir, existing.credentialsFile, await fstabFile.readAbsentAsEmpty(fstabPath))
           if (left)
             editWarnings.push(left)
         }
@@ -1665,7 +1665,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
         // the one); removed only from the creds dir and only when no other line
         // references it — decided on the fstab as it is after the line is gone.
         const file = credentialsFileOf(o)
-        const fstabAfter = await readFstabAbsentAsEmpty(fstabPath)
+        const fstabAfter = await fstabFile.readAbsentAsEmpty(fstabPath)
         if (file) {
           updateProgress('Removing credentials file')
           const kept = await removeCredentialsFileIfUnreferenced(credsDir, file, fstabAfter)
@@ -1740,7 +1740,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
     let stored: StoredProbeCredentials = {}
     if (parsed.data.mountpoint !== undefined && parsed.data.type === 'cifs' && !parsed.data.credentials) {
       const mp = parsed.data.mountpoint
-      const fstabText = await readFstabAbsentAsEmpty(fstabPath)
+      const fstabText = await fstabFile.readAbsentAsEmpty(fstabPath)
       const entry = getMount(fstabText, mp)
       if (!entry || !isCifs(entry.fstype)) {
         reply.code(404)

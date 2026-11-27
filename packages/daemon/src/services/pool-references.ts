@@ -5,11 +5,11 @@ import { parseFstab } from '../parsers/fstab.js'
 import { parseSmbConf, SMB_OTHER_CONFIG_WARNING, smbOtherConfiguration } from '../parsers/smb-conf.js'
 import { BACKUP_UNIT_KIND, readAllTasks as readAllBackupTasks } from './backup-units.js'
 import { CLOUD_UNIT_KIND, readAllTasks as readAllCloudTasks } from './cloud-units.js'
-import { readConfig } from './config-writer.js'
-import { readFstab } from './fstab-file.js'
+import { exportsFile } from './exports-file.js'
+import { fstabFile } from './fstab-file.js'
 import { readAllTasksChecked as readAllReplicationTasks } from './replication-units.js'
 import { readScrubSchedule, SCRUB_SERVICE_NAME } from './scrub-schedule-units.js'
-import { readSmbConf } from './smb-conf-file.js'
+import { smbConfFile } from './smb-conf-file.js'
 import { readScheduleList } from './snapshot-schedule-units.js'
 import { listServiceUnitsChecked } from './systemd-unit-store.js'
 
@@ -213,7 +213,7 @@ export async function readPoolReferences(ctx: PoolReferenceContext): Promise<Poo
   // (the "samba removed" case in share-identity.ts is this exact reading), so
   // only a file that is there and unreadable is an unreadable source.
   if (ctx.smbConfPath && wanted('smb')) {
-    const smbRead = await readSmbConf(ctx.smbConfPath)
+    const smbRead = await smbConfFile.read(ctx.smbConfPath)
     if (smbRead.code === 'unreadable') {
       unreadableSources.push({ kind: 'smb', unreadable: true })
     }
@@ -230,15 +230,15 @@ export async function readPoolReferences(ctx: PoolReferenceContext): Promise<Poo
   }
 
   if (ctx.exportsPath && wanted('nfs')) {
-    const exportsText = await readConfigOr(ctx.exportsPath)
-    if (exportsText.readable) {
-      for (const exp of parseExports(exportsText.text)) {
+    const exportsRead = await exportsFile.read(ctx.exportsPath)
+    if (exportsRead.code === 'unreadable') {
+      unreadableSources.push({ kind: 'nfs', unreadable: true })
+    }
+    else {
+      for (const exp of parseExports(exportsRead.code === 'ok' ? exportsRead.text : '')) {
         if (onPoolPath(exp.path))
           refs.push({ kind: 'nfs', name: exp.path, path: exp.path })
       }
-    }
-    else {
-      unreadableSources.push({ kind: 'nfs', unreadable: true })
     }
   }
 
@@ -328,32 +328,20 @@ export async function readPoolReferences(ctx: PoolReferenceContext): Promise<Poo
   // --- ANAS mounts (fstab) whose mountpoint is under the pool — never the
   // pool's own filesystem (cr.31 D3) ------------------------------------------
   if (ctx.fstabPath && wanted('mount')) {
-    const fstab = await readFstab(ctx.fstabPath)
-    if (fstab.state === 'read') {
+    const fstab = await fstabFile.read(ctx.fstabPath)
+    if (fstab.code === 'ok') {
       for (const entry of parseFstab(fstab.text)) {
         if (onPoolPath(entry.mountpoint) && !isOwnMount(entry, ctx))
           refs.push({ kind: 'mount', name: entry.mountpoint, path: entry.mountpoint })
       }
     }
-    else if (fstab.state === 'unreadable') {
+    else if (fstab.code === 'unreadable') {
       unreadableSources.push({ kind: 'mount', unreadable: true })
     }
     // An absent fstab configures no mounts.
   }
 
   return { refs, unreadableSources }
-}
-
-/** The readable/unreadable split of one config file through `readConfig`. */
-async function readConfigOr(
-  path: string,
-): Promise<{ readable: true, text: string } | { readable: false }> {
-  try {
-    return { readable: true, text: await readConfig(path) }
-  }
-  catch {
-    return { readable: false }
-  }
 }
 
 /**

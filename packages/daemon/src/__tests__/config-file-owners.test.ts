@@ -1,0 +1,284 @@
+import type { AllowEntry, OwnerRule } from './owner-scan.js'
+import assert from 'node:assert/strict'
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { scanOwners } from './owner-scan.js'
+
+/**
+ * The config-file owners, enforced on the source itself: services/fstab-file.ts,
+ * services/smb-conf-file.ts and services/exports-file.ts each own which file
+ * theirs is (path, env override, default) and what a failed read means (the
+ * three answers of services/config-file-owner.ts); parsers/fstab.ts owns what
+ * an fstab text means. No other production file may re-derive an owned fact,
+ * even while its derivation agrees: a second path to the same fact drifts the
+ * moment the owner changes, so each rule below fails the suite when a line
+ * outside the owner asks the owner's question, and every failure names the
+ * owner to ask instead.
+ *
+ * One table row per owner carries that owner's home file, its default path,
+ * its env name, every variable its path travels under, its rules, its allow
+ * entries and its planted cases. The table also proves, for each owner, that
+ * the default literal, the env name and a bare read of each of its names all
+ * still trip; and that the sanctioned readers (`<owner>.read(`,
+ * `<owner>.readAbsentAsEmpty(`) do not.
+ *
+ * No survivor is allowed today beyond the allow entries below. The config
+ * writer reads whatever path it is handed (`readFile(path)` / `readConfig(path)`)
+ * and names no config fact; server.ts's mock copies name the dev fixtures, not
+ * the node's defaults, so they trip no rule (the two fstab seeding lines are
+ * allow entries because they do).
+ *
+ * The scanner is shared (`./owner-scan.js`); the docblock there states what it
+ * cannot see. The allow-list is the whole record of survivors: an entry that no
+ * longer matches anything fails the test too, so the list cannot rot.
+ */
+
+const SRC = fileURLToPath(new URL('..', import.meta.url))
+
+interface Planted {
+  file: string
+  text: string
+}
+
+interface OwnerCase {
+  label: string
+  /** The owner instance every sanctioned reader hangs off. */
+  instance: string
+  /** The file allowed to derive this owner's facts. */
+  home: string
+  /** The node's default path, proven to trip when used to decide a path. */
+  defaultPath: string
+  /** The env variable naming another file, proven to trip when read outside the owner. */
+  env: string
+  /** Every variable the path travels under, each proven to be caught by the read rule. */
+  vars: string[]
+  rules: OwnerRule[]
+  allows: AllowEntry[]
+  /** Every planted case the owner's own tripwire had, plus its commented fence. */
+  planted: Planted[]
+  /** What those planted cases report, sorted (`file rule`). */
+  hits: string[]
+  /** One hit whose sentence is asserted whole. */
+  probe: { file: string, expected: RegExp }
+}
+
+const OWNERS: OwnerCase[] = [
+  {
+    label: 'fstab',
+    instance: 'fstabFile',
+    home: 'services/fstab-file.ts',
+    defaultPath: '/etc/fstab',
+    env: 'ANAS_FSTAB_PATH',
+    vars: ['fstabPath'],
+    rules: [
+      { name: 'read', re: /(readFile|readFileSync|readConfig|readConfigOr|open|createReadStream)\([^)]*fstab/i, home: 'services/fstab-file.ts', message: 'reads the fstab itself: use fstabFile.read (three answers) or fstabFile.readAbsentAsEmpty (services/fstab-file.ts)' },
+      { name: 'handle-read', re: /\.readFile\(/, home: 'services/fstab-file.ts', message: 'reads a file through a handle: the fstab is read by fstabFile.read / fstabFile.readAbsentAsEmpty (services/fstab-file.ts)' },
+      { name: 'path', re: /(\?\?|\|\||=) ["']\/etc\/fstab["']|process\.env\.ANAS_FSTAB_PATH|join\([^)]*["']fstab["']/, home: 'services/fstab-file.ts', message: 'decides the fstab path: use fstabFile.configuredPath() / fstabFile.resolvedPath() (services/fstab-file.ts)' },
+      { name: 'text', re: /serializeFstabDoc/, home: 'parsers/fstab.ts', message: 'edits the fstab document by hand: add or use a text-in, text-out function in parsers/fstab.ts' },
+      { name: 'line', re: /parseFstabDoc\(/, home: 'parsers/fstab.ts', message: 'scans the fstab document for a line: use mountLine / linesFor (parsers/fstab.ts)' },
+      { name: 'handscan', re: /[A-Za-z_$]*[fF]stab[A-Za-z_$]*\.split\(/, home: 'parsers/fstab.ts', message: 'scans the fstab text line by line: use the line queries in parsers/fstab.ts (mountLine / linesFor / hasExactLine / replaceExactLine)' },
+      { name: 'write', re: /(writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream|copyFile|copyFileSync|rename|renameSync|writeFileAtomic)\([^)]*fstab/i, home: 'services/config-writer.ts', message: 'writes the fstab or its backup outside the config writer: edit through editConfig(fstabPath, edit), and a backup scrub through writeFileAtomic under withFileLock(fstabPath) (services/config-writer.ts)' },
+    ],
+    allows: [
+      { rule: 'path', file: 'server.ts', pattern: /const envFstabPath = process\.env\.ANAS_FSTAB_PATH/, max: 1, reason: 'server.ts asks whether the operator set a path, for mock seeding' },
+      { rule: 'write', file: 'server.ts', pattern: /copyFileSync\(join\(mountsFixtures, 'fstab-anas-managed'\), fstabPath\)/, max: 1, reason: 'server.ts seeds the mock-mode copy of the fstab once at startup — not an edit of the node\'s file' },
+      { rule: 'line', file: 'services/mounts.ts', max: 1, reason: 'fstabLineFor returns the display line, the first that is not a `#` comment line — a different question from `mountLine`' },
+    ],
+    planted: [
+      { file: 'breaks-read.ts', text: 'const text = await readFile(fstabPath, \'utf8\')\n' },
+      { file: 'breaks-open.ts', text: 'const fh = await open(fstabPath, \'r\')\n' },
+      { file: 'breaks-handle.ts', text: 'const text = await fh.readFile(\'utf8\')\n' },
+      { file: 'breaks-path.ts', text: 'const fallback = opts.path ?? \'/etc/fstab\'\n' },
+      { file: 'breaks-join.ts', text: 'const p = join(\'/etc\', \'fstab\')\n' },
+      { file: 'breaks-quote.ts', text: 'const p = "/etc/fstab"\n' },
+      { file: 'breaks-text.ts', text: 'const out = serializeFstabDoc(doc)\n' },
+      { file: 'breaks-line.ts', text: 'const doc = parseFstabDoc(text)\n' },
+      { file: 'breaks-scan.ts', text: 'const lines = fstabText.split(\'\\n\')\n' },
+      { file: 'breaks-write.ts', text: 'await writeFileAtomic(opts.fstabPath, next)\n' },
+      { file: 'commented.ts', text: [
+        '// const text = await readFile(fstabPath, \'utf8\')',
+        '// const fh = await open(fstabPath, \'r\')',
+        '// const text = await fh.readFile(\'utf8\')',
+        '// const fallback = opts.path ?? \'/etc/fstab\'',
+        '// const p = join(\'/etc\', \'fstab\')',
+        '// const p = "/etc/fstab"',
+        '// const out = serializeFstabDoc(doc)',
+        '/* const doc = parseFstabDoc(text) */',
+        '// const lines = fstabText.split(\'\\n\')',
+        '// await writeFileAtomic(opts.fstabPath, next)',
+        'const nothing = 1',
+        '',
+      ].join('\n') },
+    ],
+    hits: [
+      'breaks-handle.ts handle-read',
+      'breaks-join.ts path',
+      'breaks-line.ts line',
+      'breaks-open.ts read',
+      'breaks-path.ts path',
+      'breaks-quote.ts path',
+      'breaks-read.ts read',
+      'breaks-scan.ts handscan',
+      'breaks-text.ts text',
+      'breaks-write.ts write',
+    ],
+    probe: { file: 'breaks-text.ts', expected: /^breaks-text\.ts:1: .*edits the fstab document by hand: add or use a text-in, text-out function in parsers\/fstab\.ts$/ },
+  },
+  {
+    label: 'smb.conf',
+    instance: 'smbConfFile',
+    home: 'services/smb-conf-file.ts',
+    defaultPath: '/etc/samba/smb.conf',
+    env: 'SMB_CONF_PATH',
+    vars: ['smbConfPath'],
+    rules: [
+      { name: 'literal', re: /\/etc\/samba\/smb\.conf/, home: 'services/smb-conf-file.ts', message: 'names the node\'s smb.conf path: use smbConfFile.configuredPath() / smbConfFile.resolvedPath() (services/smb-conf-file.ts)' },
+      { name: 'env', re: /process\.env(?:\.SMB_CONF_PATH|\[['"`]SMB_CONF_PATH['"`]\])/, home: 'services/smb-conf-file.ts', message: 'reads SMB_CONF_PATH itself: use smbConfFile.configuredPath() / smbConfFile.resolvedPath() (services/smb-conf-file.ts)' },
+      { name: 'read', re: /(readFile|readFileSync|readConfig)\([^)]*\bsmbConf(?:Path)?\b/, home: 'services/smb-conf-file.ts', message: 'reads the smb.conf itself: use smbConfFile.read (three answers) or smbConfFile.readAbsentAsEmpty (services/smb-conf-file.ts)' },
+    ],
+    allows: [],
+    planted: [
+      { file: 'breaks-literal.ts', text: 'const fallback = \'/etc/samba/smb.conf\'\n' },
+      { file: 'breaks-env.ts', text: 'const p = process.env.SMB_CONF_PATH\n' },
+      { file: 'breaks-env-bracket.ts', text: 'const p = process.env[\'SMB_CONF_PATH\']\n' },
+      { file: 'breaks-read.ts', text: 'const text = await readFile(smbConfPath, \'utf8\')\n' },
+      { file: 'breaks-read-config.ts', text: 'const text = await readConfig(opts.smbConfPath)\n' },
+      { file: 'commented.ts', text: [
+        '// const fallback = \'/etc/samba/smb.conf\'',
+        '// const p = process.env.SMB_CONF_PATH',
+        '// const text = await readFile(smbConfPath, \'utf8\')',
+        '/* const text = await readConfig(opts.smbConfPath) */',
+        'const nothing = 1',
+        '',
+      ].join('\n') },
+    ],
+    hits: [
+      'breaks-env-bracket.ts env',
+      'breaks-env.ts env',
+      'breaks-literal.ts literal',
+      'breaks-read-config.ts read',
+      'breaks-read.ts read',
+    ],
+    probe: { file: 'breaks-env.ts', expected: /^breaks-env\.ts:1: .*reads SMB_CONF_PATH itself: use smbConfFile\.configuredPath\(\) \/ smbConfFile\.resolvedPath\(\) \(services\/smb-conf-file\.ts\)$/ },
+  },
+  {
+    label: 'exports',
+    instance: 'exportsFile',
+    home: 'services/exports-file.ts',
+    defaultPath: '/etc/exports',
+    env: 'ANAS_EXPORTS_PATH',
+    vars: ['exportsPath', 'exportsFile'],
+    rules: [
+      { name: 'literal', re: /(\?\?|\|\||=) ["']\/etc\/exports["']/, home: 'services/exports-file.ts', message: 'names the node\'s exports path: use exportsFile.configuredPath() / exportsFile.resolvedPath() (services/exports-file.ts)' },
+      { name: 'env', re: /process\.env(?:\.ANAS_EXPORTS_PATH|\[['"`]ANAS_EXPORTS_PATH['"`]\])/, home: 'services/exports-file.ts', message: 'reads ANAS_EXPORTS_PATH itself: use exportsFile.configuredPath() / exportsFile.resolvedPath() (services/exports-file.ts)' },
+      { name: 'read', re: /(readFile|readFileSync|readConfig|readConfigOr)\([^)]*(?:\b(?:exportsPath|exportsFile)\b|["'`]\/etc\/exports["'`])/, home: 'services/exports-file.ts', message: 'reads the exports file itself: use exportsFile.read (three answers) or exportsFile.readAbsentAsEmpty (services/exports-file.ts)' },
+    ],
+    allows: [
+      { rule: 'literal', file: 'routes/shares-nfs.ts', pattern: /const EXPORTS_FILE = '\/etc\/exports'/, max: 1, reason: 'the file `exportfs -ra` itself re-reads, so its own name can be dropped from exportfs error lines — a different fact from the path ANAS was configured with' },
+    ],
+    planted: [
+      { file: 'breaks-literal-qq.ts', text: 'const fallback = opts.path ?? \'/etc/exports\'\n' },
+      { file: 'breaks-literal-or.ts', text: 'const p = fromEnv || \'/etc/exports\'\n' },
+      { file: 'breaks-literal-eq.ts', text: 'const EXPORTS_FILE = \'/etc/exports\'\n' },
+      { file: 'breaks-env.ts', text: 'const p = process.env.ANAS_EXPORTS_PATH\n' },
+      { file: 'breaks-env-bracket.ts', text: 'const p = process.env[\'ANAS_EXPORTS_PATH\']\n' },
+      { file: 'breaks-read.ts', text: 'const text = await readFile(exportsPath, \'utf8\')\n' },
+      { file: 'breaks-read-file.ts', text: 'const text = readFileSync(exportsFile, \'utf8\')\n' },
+      { file: 'breaks-read-config.ts', text: 'const text = await readConfig(opts.exportsPath)\n' },
+      { file: 'breaks-read-config-or.ts', text: 'const t = await readConfigOr(ctx.exportsPath)\n' },
+      { file: 'breaks-read-literal.ts', text: 'const t = await readFile(\'/etc/exports\', \'utf8\')\n' },
+      { file: 'commented.ts', text: [
+        '// const fallback = opts.path ?? \'/etc/exports\'',
+        '// const p = fromEnv || \'/etc/exports\'',
+        '// const EXPORTS_FILE = \'/etc/exports\'',
+        '// const p = process.env.ANAS_EXPORTS_PATH',
+        '// const text = await readFile(exportsPath, \'utf8\')',
+        '// const text = readFileSync(exportsFile, \'utf8\')',
+        '// const text = await readConfig(opts.exportsPath)',
+        '/* const t = await readConfigOr(ctx.exportsPath) */',
+        'const nothing = 1',
+        '',
+      ].join('\n') },
+    ],
+    hits: [
+      'breaks-env-bracket.ts env',
+      'breaks-env.ts env',
+      'breaks-literal-eq.ts literal',
+      'breaks-literal-or.ts literal',
+      'breaks-literal-qq.ts literal',
+      'breaks-read-config-or.ts read',
+      'breaks-read-config.ts read',
+      'breaks-read-file.ts read',
+      'breaks-read-literal.ts read',
+      'breaks-read.ts read',
+    ],
+    probe: { file: 'breaks-read-config.ts', expected: /^breaks-read-config\.ts:1: .*reads the exports file itself: use exportsFile\.read \(three answers\) or exportsFile\.readAbsentAsEmpty \(services\/exports-file\.ts\)$/ },
+  },
+]
+
+/**
+ * The lines the table's own facts are proved with: the default literal used to
+ * decide a path, the env name read outside the owner, a bare read of every
+ * variable the path travels under, and the sanctioned readers — which must not
+ * trip a rule.
+ */
+function standardPlanted(o: OwnerCase): Planted[] {
+  return [
+    { file: 'standard-default.ts', text: `const fallback = opts.path ?? '${o.defaultPath}'\n` },
+    { file: 'standard-env.ts', text: `const p = process.env.${o.env}\n` },
+    ...o.vars.map(v => ({ file: `standard-read-${v}.ts`, text: `const text = await readFile(${v}, 'utf8')\n` })),
+    { file: 'standard-allowed.ts', text: `await ${o.instance}.read(${o.vars[0]})\nawait ${o.instance}.readAbsentAsEmpty(${o.vars[0]})\n` },
+  ]
+}
+
+for (const owner of OWNERS) {
+  describe(`the ${owner.label} owners: no owned fact derived outside its owner`, () => {
+    const scan = scanOwners(SRC, owner.rules, owner.allows)
+
+    it(`the daemon tree holds no second path to a ${owner.label} fact`, () => {
+      assert.deepEqual(scan.hits.map(scan.describeHit), [])
+    })
+
+    it('every allow entry still allows something real', () => {
+      assert.deepEqual(scan.gone.map(scan.describeGone), [])
+    })
+  })
+
+  describe(`the ${owner.label} scan proves each rule (and the comment fence) on planted files`, () => {
+    const root = mkdtempSync(join(tmpdir(), `config-file-owners-${owner.label.replace(/\./g, '-')}-`))
+    for (const planted of owner.planted)
+      writeFileSync(join(root, planted.file), planted.text)
+    const standard = standardPlanted(owner)
+    for (const planted of standard)
+      writeFileSync(join(root, planted.file), planted.text)
+
+    const scan = scanOwners(root, owner.rules, [])
+    const reported = scan.hits.filter(h => !h.file.startsWith('standard-'))
+
+    it('each planted file is reported once, under its own rule; the commented file is not reported', () => {
+      assert.deepEqual(reported.map(h => `${h.file} ${h.rule}`).sort(), owner.hits)
+    })
+
+    it('the default literal, the env name and a bare read of every variable all trip', () => {
+      for (const planted of standard.filter(p => p.file !== 'standard-allowed.ts')) {
+        assert.ok(
+          scan.hits.some(h => h.file === planted.file),
+          `${owner.label}: ${planted.file} (${planted.text.trim()}) trips no rule`,
+        )
+      }
+    })
+
+    it('the sanctioned readers do not trip any rule', () => {
+      assert.deepEqual(scan.hits.filter(h => h.file === 'standard-allowed.ts').map(scan.describeHit), [])
+    })
+
+    it('a hit names the file and line and says which owner to ask', () => {
+      const hit = scan.hits.find(h => h.file === owner.probe.file)!
+      assert.equal(hit.line, 1)
+      assert.match(scan.describeHit(hit), owner.probe.expected)
+    })
+  })
+}

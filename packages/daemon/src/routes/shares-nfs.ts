@@ -10,7 +10,8 @@ import { addExport, exportsOnLines, hasExport, linesFor, parseExportsByPath, par
 import { guardCheck, guardConfirm, guarded, GuardRefusalError, nfsShareClaim, sendRefusal } from '../safety/guard.js'
 import { createAccessService } from '../services/access.js'
 import { duplicateKeyRefusal, duplicateKeyWarning, EXPORT_DUPLICATE } from '../services/config-duplicates.js'
-import { editConfig, readConfig } from '../services/config-writer.js'
+import { editConfig } from '../services/config-writer.js'
+import { exportsFile } from '../services/exports-file.js'
 import { normalizeMountpointPath } from '../services/mounts.js'
 import { loadPveFootprint } from '../services/pve-footprint.js'
 import { probeSharePath, probeSharePaths, sharePathFields, sharePathVerdictRefusal } from '../services/share-path.js'
@@ -157,7 +158,7 @@ export async function nfsExportRoutes(
   function nfsExportView(path: string): ObjectView<NfsExportObject> {
     return {
       what: `NFS export ${path}`,
-      read: async reads => ({ path, text: await reads.once('exports', () => readConfig(exportsPath)) }),
+      read: async reads => ({ path, text: await reads.once('exports', () => exportsFile.readAbsentAsEmpty(exportsPath)) }),
       id: async () => ({ path }),
       unbound: part => part === 'revision'
         ? `Could not read the /etc/exports line of '${path}' — refusing an edit that cannot be bound to it`
@@ -291,7 +292,7 @@ export async function nfsExportRoutes(
         await editConfig(exportsPath, current => (current === writtenBytes ? previous : current))
         // cr4.conf D-3b: believe the bytes, not the call — the read-back is
         // what decides whether the file is back.
-        const now = await readConfig(exportsPath)
+        const now = await exportsFile.readAbsentAsEmpty(exportsPath)
         restored = now === previous
         if (!restored)
           progress(notUndoneSentence(now, changedPath, writtenBytes))
@@ -304,9 +305,10 @@ export async function nfsExportRoutes(
         // kernel's export table; reload the restored file so the kernel
         // matches it again. Best-effort: the error below is what the job reports.
         // A non-zero exit with no stderr names no export, so it says its note
-        // too (cr4.conf D-3a).
-        const again = await runExportfs().catch(() => null)
-        if (again && !again.ok && (again.errors.length === 0 || again.errors.some(line => !predatesChange(line))))
+        // too (cr4.conf D-3a). A reload that could not RUN at all is the same
+        // fact with its own reason: it is said, never dropped.
+        const again = await runExportfs().catch((err: unknown) => ({ ok: false, errors: [] as string[], message: why(err) }))
+        if (!again.ok && (again.errors.length === 0 || again.errors.some(line => !predatesChange(line))))
           progress(`/etc/exports was restored, but reloading it failed — the kernel's export table may not match the file: ${again.message}`)
       }
     }
@@ -317,7 +319,7 @@ export async function nfsExportRoutes(
   server.get('/shares/nfs', async () => {
     // Check each export's path at read time: missing = a stale line, not
     // answering = a hung mount under it (cr.35, through the executor).
-    const text = await readConfig(exportsPath)
+    const text = await exportsFile.readAbsentAsEmpty(exportsPath)
     // cr4.conf D-2: one row per path, carrying the clients of every line for
     // it — /etc/exports allows the same path on several lines for different
     // clients. A path on more than one line cannot be edited, so its row says
@@ -341,7 +343,7 @@ export async function nfsExportRoutes(
     }
     const path = pathParsed.data
 
-    const text = await readConfig(exportsPath)
+    const text = await exportsFile.readAbsentAsEmpty(exportsPath)
     const exp = parseExportsByPath(text).find(e => sameConfigPath(e.path, path))
     if (!exp) {
       reply.code(404)
@@ -438,7 +440,7 @@ export async function nfsExportRoutes(
       reply.send({ error: { code: 'VALIDATION_ERROR', message: `Invalid export path: ${pathParsed.error.issues[0]?.message}` } })
       return null
     }
-    if (!hasExport(await readConfig(exportsPath), pathParsed.data)) {
+    if (!hasExport(await exportsFile.readAbsentAsEmpty(exportsPath), pathParsed.data)) {
       reply.code(404)
       reply.send({ error: { code: 'NOT_FOUND', message: `Export '${pathParsed.data}' not found` } })
       return null

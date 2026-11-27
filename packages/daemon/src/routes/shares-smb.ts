@@ -16,7 +16,7 @@ import { ConfigConflictError, editConfig } from '../services/config-writer.js'
 import { loadPveFootprint } from '../services/pve-footprint.js'
 import { isSambaTemplatedPath, probeSharePath, probeSharePaths, sharePathFields, sharePathVerdictRefusal } from '../services/share-path.js'
 import { enablingSelfService, ensureAhrSnapshotsMount, resolveSelfService, shareAvailableBytes, touchesSelfService } from '../services/share-selfservice.js'
-import { assertSmbConfLoads, readSmbConfAbsentAsEmpty } from '../services/smb-conf-file.js'
+import { assertSmbConfLoads, smbConfFile } from '../services/smb-conf-file.js'
 import { requireIdentity } from './identity.js'
 import { shareAccessHandlers } from './share-access.js'
 
@@ -149,8 +149,8 @@ export async function smbShareRoutes(
   }
 
   /** Read smb.conf fresh every time (P.11); the owner decides absent vs unreadable. */
-  async function readSmbConf(): Promise<string> {
-    return readSmbConfAbsentAsEmpty(smbConfPath)
+  async function smbConfText(): Promise<string> {
+    return smbConfFile.readAbsentAsEmpty(smbConfPath)
   }
 
   // --- The share guard specs (story cr.43, WAVE3-DESIGN §2.5/§3.3, ruling (j))
@@ -200,7 +200,7 @@ export async function smbShareRoutes(
   function smbShareView(name: string): ObjectView<SmbShareObject> {
     return {
       what: `SMB share '${name}'`,
-      read: async reads => ({ name, text: await reads.once('smbConf', () => readSmbConf()) }),
+      read: async reads => ({ name, text: await reads.once('smbConf', () => smbConfText()) }),
       id: async () => ({ share: name }),
       unbound: part => part === 'revision'
         ? `Could not read SMB share '${name}' from smb.conf — refusing an edit that cannot be bound to it`
@@ -448,7 +448,7 @@ export async function smbShareRoutes(
     if (!touchesSelfService(req))
       return false
     if (enablingSelfService(req)) {
-      const share = getShare(await readSmbConf(), name)
+      const share = getShare(await smbConfText(), name)
       if (share && hasCustomVfsObjects(share)) {
         reply.code(400)
         reply.send({ error: { code: 'VALIDATION_ERROR', message: customVfsRefusal(name) } })
@@ -525,7 +525,7 @@ export async function smbShareRoutes(
 
   // --- GET /shares/smb — ALL shares (incl. admin-created, Principle 11) -----
   server.get('/shares/smb', async () => {
-    const text = await readSmbConf()
+    const text = await smbConfText()
     // Check each share's path at read time (Principle 7 — nothing is cached):
     // a missing path is a stale definition, a path that does not answer is a
     // hung mount under the share (cr.35: through the executor, never a stat
@@ -559,7 +559,7 @@ export async function smbShareRoutes(
   // --- GET /shares/smb/global — SMB global config ---------------------------
   // Registered before the `:name` route; Fastify prioritises static paths anyway.
   server.get('/shares/smb/global', async () => {
-    const text = await readSmbConf()
+    const text = await smbConfText()
     return { data: parseSmbConf(text).global }
   })
 
@@ -653,7 +653,7 @@ export async function smbShareRoutes(
     }
     const name = nameParsed.data
 
-    const text = await readSmbConf()
+    const text = await smbConfText()
     const section = smbSection(text, name)
     if (section.code !== 'share') {
       reply.code(404)
@@ -687,7 +687,7 @@ export async function smbShareRoutes(
       reply.send({ error: { code: 'VALIDATION_ERROR', message: `Invalid share name: ${nameParsed.error.issues[0]?.message}` } })
       return null
     }
-    const section = smbSection(await readSmbConf(), nameParsed.data)
+    const section = smbSection(await smbConfText(), nameParsed.data)
     if (section.code !== 'share') {
       reply.code(404)
       reply.send({ error: { code: 'NOT_FOUND', message: shareMissingRefusal(section, nameParsed.data).message } })
@@ -794,7 +794,7 @@ export async function smbShareRoutes(
         // access.1: the share exists now; the grant (when asked for) runs on
         // the stanza as written and reports its own outcome.
         if (req.grantAccess) {
-          const created = getShare(await readSmbConf(), req.name)
+          const created = getShare(await smbConfText(), req.name)
           const grant = created
             ? await grantFor(created, req.grantAccess, updateProgress, grantBinding?.recursive === true, ctx)
             : { status: 'failed' as const, message: `SMB share '${req.name}' could not be read back after the write`, path: req.path, granted: [], skipped: [], applyToExisting: req.grantAccess.applyToExisting === true }
@@ -893,13 +893,13 @@ export async function smbShareRoutes(
           await reverify(grantBinding.spec, grantBinding.pass.bound)
         // access.1: the stanza BEFORE the edit, so the grant runs only when
         // something it answers to actually changed.
-        const before = req.grantAccess ? getShare(await readSmbConf(), name) : null
+        const before = req.grantAccess ? getShare(await smbConfText(), name) : null
         let wrote: boolean
         try {
           wrote = await applySelfServiceAndEdit(
             name,
             // The effective path AGAIN, resolved in the job from fresh state.
-            req.path ?? getShare(await readSmbConf(), name)?.path ?? '',
+            req.path ?? getShare(await smbConfText(), name)?.path ?? '',
             req,
             (current, keys) => {
               // The last-moment backstop (the mounts pattern): between the
@@ -934,7 +934,7 @@ export async function smbShareRoutes(
         if (wrote)
           await reloadSmbd()
         if (req.grantAccess) {
-          const after = getShare(await readSmbConf(), name)
+          const after = getShare(await smbConfText(), name)
           if (!after)
             return { updated: name, grant: { status: 'failed' as const, message: `SMB share '${name}' could not be read back after the write`, path: req.path ?? before?.path ?? '', granted: [], skipped: [], applyToExisting: req.grantAccess.applyToExisting === true } }
           // An explicit "apply to existing files" is its own reason to run.

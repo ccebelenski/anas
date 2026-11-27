@@ -44,8 +44,9 @@ import {
 import { findIdentityReferences, SMB_OTHER_CONFIG_WARNING, smbOtherConfiguration } from '../parsers/smb-conf.js'
 import { gidClaim, guardCheck, guardConfirm, guarded, GuardRefusalError, idnameClaim, sendRefusal, uidClaim } from '../safety/guard.js'
 import { readConfig } from '../services/config-writer.js'
+import { exportsFile } from '../services/exports-file.js'
 import { ID_PICK_TRIES, idHolder, idOwnership, otherKind, pickId } from '../services/identity-ids.js'
-import { readSmbConf } from '../services/smb-conf-file.js'
+import { smbConfFile } from '../services/smb-conf-file.js'
 import { requireIdentity } from './identity.js'
 
 // Command whitelist (Principle 5). Debian/PVE paths: user/group admin tools
@@ -582,22 +583,10 @@ export async function shareIdentityRoutes(
     }),
     /** The Samba passdb, STRICT (cr.58, {@link passdbForGuard}): a gate never reads the fail-open list. */
     passdb: (reads: GuardReads) => reads.once('passdb', () => passdbForGuard()),
-    /** smb.conf's text; null when it could not be read (an ABSENT file reads as ''). */
-    smbConf: (reads: GuardReads) => reads.once('smb.conf', async (): Promise<string | null> => {
-      const read = await readSmbConf(smbConfPath)
-      if (read.code === 'ok')
-        return read.text
-      return read.code === 'absent' ? '' : null
-    }),
-    /** /etc/exports' text; null when it could not be read (an ABSENT file reads as ''). */
-    exports: (reads: GuardReads) => reads.once('exports', async (): Promise<string | null> => {
-      try {
-        return await readConfig(exportsPath)
-      }
-      catch {
-        return null
-      }
-    }),
+    /** One read of smb.conf per guard run, with the owner's three answers. */
+    smbConf: (reads: GuardReads) => reads.once('smb.conf', () => smbConfFile.read(smbConfPath)),
+    /** One read of /etc/exports per guard run, with the owner's three answers. */
+    exports: (reads: GuardReads) => reads.once('exports', () => exportsFile.read(exportsPath)),
     /** cr.58 (L2): the `@pam` PVE logins; null when user.cfg could not be read (an ABSENT file holds none). */
     pveLogins: (reads: GuardReads) => reads.once('user.cfg', async (): Promise<Set<string> | null> => {
       try {
@@ -708,10 +697,10 @@ export async function shareIdentityRoutes(
     name: string,
     isGroup: boolean,
   ): Promise<{ refs: IdentityRefHit[], unknown: boolean }> {
-    const text = await idReads.smbConf(reads)
-    if (text === null)
+    const read = await idReads.smbConf(reads)
+    if (read.code === 'unreadable')
       return { refs: [], unknown: true }
-    return { refs: findIdentityReferences(text, name, isGroup), unknown: false }
+    return { refs: read.code === 'ok' ? findIdentityReferences(read.text, name, isGroup) : [], unknown: false }
   }
 
   /** The hard-409 refusal for a referenced identity — ONE shape for both verbs and both doors. */
@@ -1011,10 +1000,10 @@ export async function shareIdentityRoutes(
    */
   async function smbConfAdvisories(reads: GuardReads, name: string, isGroup: boolean, whom?: string): Promise<Advisory[]> {
     // The text is the SAME read sharesReferencing performed (`reads.once`).
-    const [{ unknown }, text] = await Promise.all([sharesReferencing(reads, name, isGroup), idReads.smbConf(reads)])
+    const [{ unknown }, read] = await Promise.all([sharesReferencing(reads, name, isGroup), idReads.smbConf(reads)])
     if (unknown)
       return [{ key: 'unreadable:smb.conf', warning: `ANAS could not read smb.conf to check for share references. If this node has SMB shares, verify none of them names ${whom ?? `this ${isGroup ? 'group' : 'user'}`} before confirming.` }]
-    return text !== null && smbOtherConfiguration(text).length > 0
+    return read.code === 'ok' && smbOtherConfiguration(read.text).length > 0
       ? [{ key: 'unread:smb-other-config', warning: SMB_OTHER_CONFIG_WARNING }]
       : []
   }

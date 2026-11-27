@@ -300,6 +300,18 @@ describe('datasets routes', () => {
       assert.equal(body.error.code, 'UNAVAILABLE')
       assert.match(body.error.message, /smb\.conf could not be read \(EISDIR\)\. Check the file, then try again\.$/)
     })
+
+    it('answers 503 with the owner\'s sentence when /etc/exports is there and unreadable', async () => {
+      const s = startServerWithShares()
+      // A directory where the file was: EISDIR. The detail's share list cannot guess.
+      await rm(join(shareDir!, 'exports'))
+      await mkdir(join(shareDir!, 'exports'))
+      const res = await s.inject({ method: 'GET', url: '/v1/pools/testpool/datasets/media' })
+      assert.equal(res.statusCode, 503)
+      const body = res.json() as { error: { code: string, message: string } }
+      assert.equal(body.error.code, 'UNAVAILABLE')
+      assert.match(body.error.message, /\/exports could not be read \(EISDIR\)\. Check the file, then try again\.$/)
+    })
   })
 
   // --- POST create -------------------------------------------------------

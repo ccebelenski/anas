@@ -2,6 +2,7 @@ import type { CommandExecutor } from '../executor/types.js'
 import type { FindmntNode } from '../parsers/findmnt.js'
 import type { GuardReads } from '../safety/guard.js'
 import type { WalkRoot } from './access-walk.js'
+import type { ConfigFileRead } from './config-file-owner.js'
 import type { PveFootprint } from './pve-footprint.js'
 import { isPathWithin, SHARE_ID_MAX, SHARE_ID_MIN } from '@anas/shared'
 import { CommandTimeoutError } from '../executor/deadline.js'
@@ -120,10 +121,10 @@ export interface OwnershipSources {
 export interface OwnershipReadOpts {
   executor: CommandExecutor
   reads: GuardReads
-  /** smb.conf's text; null when it could not be read (an absent file reads as ''). */
-  smbConf: () => Promise<string | null>
-  /** /etc/exports' text; null when it could not be read (an absent file reads as ''). */
-  exports: () => Promise<string | null>
+  /** One read of smb.conf, with its owner's three answers. */
+  smbConf: () => Promise<ConfigFileRead>
+  /** One read of /etc/exports, with its owner's three answers. */
+  exports: () => Promise<ConfigFileRead>
   /**
    * cr.59: the AHR pools (the access editor's AHR targets are their mounts);
    * `readAhrPools` over the executor when absent — a test serves its own.
@@ -329,12 +330,16 @@ export function readOwnershipSources(o: OwnershipReadOpts): Promise<OwnershipSou
 function readSharePaths(o: OwnershipReadOpts): Promise<string[] | { unreadable: string }> {
   return o.reads.once('idcheck:paths', async () => {
     const smbConf = await o.smbConf()
-    if (smbConf === null)
+    if (smbConf.code === 'unreadable')
       return { unreadable: 'smb.conf (the SMB share paths)' }
-    const exportsText = await o.exports()
-    if (exportsText === null)
+    const exportsRead = await o.exports()
+    if (exportsRead.code === 'unreadable')
       return { unreadable: '/etc/exports (the NFS export paths)' }
-    return [...parseSmbConf(smbConf).shares.map(s => s.path), ...parseExports(exportsText).map(e => e.path)]
+    // An absent file is an empty one: it names no path.
+    return [
+      ...(smbConf.code === 'ok' ? parseSmbConf(smbConf.text).shares.map(s => s.path) : []),
+      ...(exportsRead.code === 'ok' ? parseExports(exportsRead.text).map(e => e.path) : []),
+    ]
   })
 }
 

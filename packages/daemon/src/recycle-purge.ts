@@ -7,8 +7,9 @@ import { lstat, open, readdir, rmdir, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { ProdExecutor } from './executor/prod.js'
 import { recyclePurgeTargets } from './parsers/smb-conf.js'
+import { ConfigFileUnreadableError } from './services/config-file-owner.js'
 import { probeSharePath } from './services/share-path.js'
-import { configuredSmbConfPath, readSmbConf, SmbConfUnreadableError } from './services/smb-conf-file.js'
+import { smbConfFile } from './services/smb-conf-file.js'
 
 /**
  * Recycle-bin PURGE RUNNER (smbsvc.2) — the entrypoint the static
@@ -317,14 +318,14 @@ export interface RecyclePurgeResult {
  */
 export async function runRecyclePurge(opts: RecyclePurgeOptions = {}): Promise<RecyclePurgeResult> {
   const log = opts.log ?? ((line: string) => process.stdout.write(`${line}\n`))
-  const path = opts.smbConfPath ?? configuredSmbConfPath()
+  const path = opts.smbConfPath ?? smbConfFile.configuredPath()
   const result: RecyclePurgeResult = { purged: 0, skipped: 0, failed: 0 }
   // The owner's three answers: an ABSENT file is a node without samba (nothing
   // to purge, not a failure); a file that is there and unreadable is a failed
   // run, so the timer's unit result stays truthful.
-  const read = await readSmbConf(path)
+  const read = await smbConfFile.read(path)
   if (read.code === 'unreadable')
-    throw new SmbConfUnreadableError(read.path, read.reason)
+    throw new ConfigFileUnreadableError(read.path, read.reason)
   if (read.code === 'absent') {
     log(`anas-recycle: ${path} does not exist, nothing to purge`)
     return result
@@ -414,7 +415,7 @@ export async function runRecyclePurge(opts: RecyclePurgeOptions = {}): Promise<R
 
 /** Parse the runner's argv (already sliced past `node script`). */
 export function parseRunnerArgs(argv: string[]): { smbConfPath: string } {
-  const opts = { smbConfPath: configuredSmbConfPath() }
+  const opts = { smbConfPath: smbConfFile.configuredPath() }
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i]
     const value = argv[++i]

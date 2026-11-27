@@ -46,13 +46,14 @@ import { collectAhrTelemetry } from '../services/ahr-io.js'
 import { buildAhrCapacityWarnings, collectAhrPoolBriefs, collectAhrWarnings } from '../services/ahr-topology.js'
 import { collectBackupWarnings } from '../services/backup-units.js'
 import { collectCloudWarnings } from '../services/cloud-units.js'
-import { readConfig } from '../services/config-writer.js'
+import { ConfigFileUnreadableError } from '../services/config-file-owner.js'
+import { exportsFile } from '../services/exports-file.js'
 import { collectIscsiWarnings } from '../services/iscsi-warnings.js'
 import { collectMountWarnings } from '../services/mounts.js'
 import { buildReplicationWarnings, deriveTaskStatus, driftUnreadTasks, readAllTasksChecked } from '../services/replication-units.js'
 import { restoreJobsOf } from '../services/restore-mark.js'
 import { probeSharePaths } from '../services/share-path.js'
-import { readSmbConfAbsentAsEmpty, SmbConfUnreadableError } from '../services/smb-conf-file.js'
+import { smbConfFile } from '../services/smb-conf-file.js'
 import { collectScheduleWarnings } from '../services/snapshot-schedule-units.js'
 import { collectDiskInventory } from './disks.js'
 
@@ -380,7 +381,7 @@ export async function dashboardRoutes(
     const brief: ShareStatusBrief = { smbCount: null, nfsCount: null }
     const warnings: DashboardWarning[] = []
     try {
-      const smbShares = parseSmbConf(await readSmbConfAbsentAsEmpty(smbConfPath)).shares
+      const smbShares = parseSmbConf(await smbConfFile.readAbsentAsEmpty(smbConfPath)).shares
       brief.smbCount = smbShares.length
       const probes = await probeSharePaths(exec, smbShares.map(s => s.path))
       for (const share of smbShares)
@@ -388,18 +389,20 @@ export async function dashboardRoutes(
     }
     catch (err: unknown) {
       // The owner's reason alone: its whole sentence would repeat "could not be read" inside this one.
-      const why = err instanceof SmbConfUnreadableError ? err.reason : err instanceof Error ? err.message : String(err)
+      const why = err instanceof ConfigFileUnreadableError ? err.reason : err instanceof Error ? err.message : String(err)
       incomplete(`${smbConfPath} or its share paths could not be read (${why})`)
     }
     try {
-      const exports = parseExports(await readConfig(exportsPath))
+      const exports = parseExports(await exportsFile.readAbsentAsEmpty(exportsPath))
       brief.nfsCount = exports.length
       const probes = await probeSharePaths(exec, exports.map(e => e.path))
       for (const exp of exports)
         warnings.push(...sharePathWarnings('nfs', exp.path, exp.path, probes.get(exp.path)!))
     }
     catch (err: unknown) {
-      incomplete(`${exportsPath} or its export paths could not be read (${err instanceof Error ? err.message : String(err)})`)
+      // The owner's reason alone: its whole sentence would repeat "could not be read" inside this one.
+      const why = err instanceof ConfigFileUnreadableError ? err.reason : err instanceof Error ? err.message : String(err)
+      incomplete(`${exportsPath} or its export paths could not be read (${why})`)
     }
     const smbActive = await serviceActive(exec, 'smbd')
     if (smbActive !== undefined)

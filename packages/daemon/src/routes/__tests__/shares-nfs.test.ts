@@ -3,7 +3,7 @@ import type { MockExecutor } from '../../executor/mock.js'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
@@ -137,6 +137,38 @@ describe('nfs export routes', () => {
     })
   })
 
+  // A file that is there and could not be read is never an empty one: every
+  // NFS door answers 503 with the owner's sentence (services/exports-file.ts),
+  // where it used to be a bare 500.
+  describe('an unreadable /etc/exports is 503 with the owner\'s sentence', () => {
+    const OWNER_SENTENCE = (path: string) => `${path} could not be read (EISDIR). Check the file, then try again.`
+
+    it('the list door', async () => {
+      await rm(exportsPath)
+      await mkdir(exportsPath)
+      const res = await server!.inject({ method: 'GET', url: '/v1/shares/nfs' })
+      assert.equal(res.statusCode, 503)
+      const body = res.json() as { error: { code: string, message: string } }
+      assert.equal(body.error.code, 'UNAVAILABLE')
+      assert.equal(body.error.message, OWNER_SENTENCE(exportsPath))
+    })
+
+    it('a mutating door (create)', async () => {
+      await rm(exportsPath)
+      await mkdir(exportsPath)
+      const res = await server!.inject({
+        method: 'POST',
+        url: '/v1/shares/nfs',
+        headers: { ...IDENTITY_HEADERS, 'content-type': 'application/json' },
+        payload: JSON.stringify({ path: '/srv/nfs/new', clients: [{ spec: '10.1.0.0/16', options: ['rw', 'sync'] }] }),
+      })
+      assert.equal(res.statusCode, 503)
+      const body = res.json() as { error: { code: string, message: string } }
+      assert.equal(body.error.code, 'UNAVAILABLE')
+      assert.equal(body.error.message, OWNER_SENTENCE(exportsPath))
+    })
+  })
+
   // --- POST create -------------------------------------------------------
   describe('POST /v1/shares/nfs', () => {
     it('creates an export: 202, appends one line, leaves the rest byte-identical', async () => {
@@ -265,6 +297,38 @@ describe('nfs export routes', () => {
       assert.ok(!(await readFile(exportsPath, 'utf8')).includes('/srv/nfs/rollback'))
       // The restored file is reloaded so the kernel's table matches it again.
       assert.equal(exportfsCalls, 3, 'baseline, the failing reload, and a reload of the restored file')
+    })
+
+    it('a reload of the restored file that cannot RUN is said in the job, never dropped', async () => {
+      const before = await readFile(exportsPath, 'utf8')
+      const mock = (server! as unknown as { executor: MockExecutor }).executor
+      const orig = mock.exec.bind(mock)
+      let exportfsCalls = 0
+      mock.exec = async (command: string, args: string[]) => {
+        if (command === '/usr/sbin/exportfs') {
+          exportfsCalls++
+          if (exportfsCalls === 1)
+            return { stdout: '', stderr: '', exitCode: 0 }
+          if (exportfsCalls === 2)
+            return { stdout: '', stderr: 'exportfs: bogus fs type', exitCode: 1 }
+          // The reload of the restored file does not run at all.
+          throw new Error('spawn /usr/sbin/exportfs EAGAIN')
+        }
+        return orig(command, args)
+      }
+      const res = await server!.inject({
+        method: 'POST',
+        url: '/v1/shares/nfs',
+        headers: { ...IDENTITY_HEADERS, 'content-type': 'application/json' },
+        payload: JSON.stringify({ path: '/srv/nfs/rollback2', clients: [{ spec: '*', options: ['rw', 'sync'] }] }),
+      })
+      assert.equal(res.statusCode, 202)
+      const job = await waitForJob(server!, (res.json() as JobAccepted).job.id)
+      assert.equal(job.status, 'failed')
+      assert.equal(await readFile(exportsPath, 'utf8'), before, 'the file is restored')
+      assert.equal(exportfsCalls, 3)
+      // The kernel's table may still hold part of the rejected file: the operator is told, with the reason.
+      assert.match(job.progress ?? '', /\/etc\/exports was restored, but reloading it failed .* spawn \/usr\/sbin\/exportfs EAGAIN/)
     })
 
     it('an export elsewhere that already fails the reload does not roll back a good change (node pass R3-D1)', async () => {

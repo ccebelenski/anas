@@ -4,14 +4,29 @@
 
 Each fact has one owner (Principle 16). This section lists the owners that exist. An area that is not listed has no owner yet.
 
+### The standard config-file owner
+
+A file ANAS writes through the config writer has an owner, and every owner is an instance of one interface, `ConfigFileOwner` in `services/config-file-owner.ts`, made by `configFileOwner({ label, env, defaultPath })`:
+
+| It answers | With |
+|---|---|
+| Which file is it? | `resolvedPath({ explicit, mockPath })`: an explicit path, else the env override, else a mock copy, else the node's default; `configuredPath()` with nothing handed in |
+| Where is the writer's backup? | `backupPath(path)` (the suffix is the writer's) |
+| What does the file hold, and what does a failed read mean? | `read(path)`: `{ code: 'ok', text }`, `{ code: 'absent' }` (the file is not there: ENOENT, ENOTDIR), or `{ code: 'unreadable', path, reason }` |
+| The text, for a caller to whom a missing file is an empty one | `readAbsentAsEmpty(path)`; it throws `ConfigFileUnreadableError` when the file is there and cannot be read, and the server answers that as 503 with its sentence |
+
+The instances: `fstabFile` (`services/fstab-file.ts`), `smbConfFile` (`services/smb-conf-file.ts`, which adds `assertSmbConfLoads`), `exportsFile` (`services/exports-file.ts`). The read rule, the result's vocabulary and the unreadable sentence are written once, in the standard owner. A caller asks the file's own instance and works on what it returns; it never reads the file itself. One table-driven test, `config-file-owners.test.ts`, holds a row of rules per owner.
+
+Not yet covered, known: operations callers still perform around the owner (an edit calls the config writer with a raw path; the mounts code reads and rewrites fstab's backup itself). `/etc/mdadm/mdadm.conf` is written through the config writer and has no owner yet.
+
 ### /etc/fstab
 
 | Question | Who answers it |
 |---|---|
-| Which file is it, and what does it mean when it cannot be read? | `services/fstab-file.ts` |
+| Which file is it, and what does it mean when it cannot be read? | `fstabFile` in `services/fstab-file.ts` (the standard owner) |
 | What does the text say, which line belongs to a mountpoint, and how is the text changed? | `parsers/fstab.ts` |
 | How is a config file written safely? | `editConfig` in `services/config-writer.ts` |
-| Where is the writer's backup of the file? | `fstabBackupPath` in `services/fstab-file.ts` (the suffix is the writer's `backupPath`) |
+| Where is the writer's backup of the file? | `fstabFile.backupPath` |
 | Which line is an AHR pool's? | `ahrPoolActiveLine`, `ahrPoolLine` and `ahrPoolLineAt` in `services/ahr-fstab.ts`: three questions, three functions |
 | Are `/mnt/x` and `/mnt/x/` the same path? | `sameConfigPath` in the shared package |
 
@@ -23,7 +38,7 @@ Rules for everything else in the daemon:
 - A line is added through `addNewMount` when the mountpoint must not have one yet; the sentence for one that has is `mountAlreadyInFstab`.
 - A caller keeps its own sentences, and may keep its own answer for a missing file. AHR does: it treats a missing fstab as unreadable, so a pool is never remounted on defaults.
 
-Enforced by `fstab-owners.test.ts`, which fails the suite when code outside an owner reads the file, picks its path, scans it for a line, or rewrites it. It also fails on a write that does not go through the config writer. It cannot see a question composed on the parser's result outside the parser, or the file reached through a variable whose name does not say fstab; those are found by review.
+Enforced by the fstab row of `config-file-owners.test.ts`, which fails the suite when code outside an owner reads the file, picks its path, scans it for a line, or rewrites it. It also fails on a write that does not go through the config writer. It cannot see a question composed on the parser's result outside the parser, or the file reached through a variable whose name does not say fstab; those are found by review.
 
 The config writer, for every file it writes: `editConfig` backs the existing file up to `backupPath(path)` before it replaces it, and refuses the edit with `ConfigBackupError` when that copy cannot be written (only a file that does not exist yet is written without one). It answers whether it wrote; a caller that reloads a service does so only on a write.
 
@@ -31,8 +46,8 @@ The config writer, for every file it writes: `editConfig` backs the existing fil
 
 | Question | Who answers it |
 |---|---|
-| Which file is it, and what does it mean when it is missing or cannot be read? | `services/smb-conf-file.ts` (`resolvedSmbConfPath`, `configuredSmbConfPath`, `readSmbConf`: the text, absent, or unreadable with the path and the reason) |
-| Where is the writer's backup of the file? | `smbConfBackupPath` in `services/smb-conf-file.ts` (the suffix is the writer's `backupPath`) |
+| Which file is it, and what does it mean when it is missing or cannot be read? | `smbConfFile` in `services/smb-conf-file.ts` (the standard owner) |
+| Where is the writer's backup of the file? | `smbConfFile.backupPath` |
 | What does the text say, and how is the text changed? | `parsers/smb-conf.ts` |
 | Is a candidate text safe for Samba to load? | `assertSmbConfLoads` in `services/smb-conf-file.ts` (`testparm -s` on a private temp beside the file) |
 | What does the file load besides itself? | `smbOtherConfiguration` in `parsers/smb-conf.ts` (reported, never followed) |
@@ -41,10 +56,29 @@ The config writer, for every file it writes: `editConfig` backs the existing fil
 
 Rules for everything else in the daemon:
 
-- Read the file through `readSmbConf` (three answers) or `readSmbConfAbsentAsEmpty` (an absent file reads as empty; an unreadable one throws `SmbConfUnreadableError`, which a door answers as 503 with its sentence).
+- Read the file through `smbConfFile.read` (three answers) or `smbConfFile.readAbsentAsEmpty` (an absent file reads as empty; an unreadable one throws `ConfigFileUnreadableError`, which a door answers as 503 with its sentence).
 - Pick its path only through the owner's resolver. The daemon and the recycle timer share it.
 - An absent file is an empty one: a node without Samba configures no shares. Only a file that is there and cannot be read is a failed read. The recycle timer purges nothing and succeeds on an absent file, and fails on an unreadable one.
 - Write only through `editConfig`. The writer's own read of the file before it writes is the writer's question and does not go through the file owner.
 - The owner reads the main file only. What Samba loads through `include` is not read (own.5 (b) says so on the screen; `docs/design/shares.md`).
 
-Enforced by `smb-conf-owners.test.ts`, which fails the suite when production code outside the owner names the node's path, reads `SMB_CONF_PATH`, or hands a variable named for the smb.conf path to a bare `readFile`, `readFileSync` or `readConfig`. It cannot see the file reached through a differently named variable, a read call split across lines, a path built by joining pieces, or a question composed on the parser's result; those are found by review.
+Enforced by the smb.conf row of `config-file-owners.test.ts`, which fails the suite when production code outside the owner names the node's path, reads `SMB_CONF_PATH`, or hands a variable named for the smb.conf path to a bare `readFile`, `readFileSync` or `readConfig`. It cannot see the file reached through a differently named variable, a read call split across lines, a path built by joining pieces, or a question composed on the parser's result; those are found by review.
+
+### /etc/exports
+
+| Question | Who answers it |
+|---|---|
+| Which file is it, and what does it mean when it is missing or cannot be read? | `exportsFile` in `services/exports-file.ts` (the standard owner) |
+| Where is the writer's backup of the file? | `exportsFile.backupPath` |
+| What does the text say, and how is the text changed? | `parsers/exports.ts` |
+| How is a config file written safely? | `editConfig` in `services/config-writer.ts` |
+| Which file does `exportfs -ra` re-read, so its own name is not taken for an export in its error lines? | `EXPORTS_FILE` in `routes/shares-nfs.ts`: a fixed fact about the host, not the path ANAS was configured with |
+
+Rules for everything else in the daemon:
+
+- Read the file through `exportsFile.read` or `exportsFile.readAbsentAsEmpty`. An absent file is an empty one: a node that exports nothing. An unreadable one answers 503 at the NFS doors and the dataset detail; the dashboard, the dataset list, the file browser and the reference confirms keep their own answers and never read it as empty.
+- Pick its path only through the owner's resolver.
+- Write only through `editConfig`.
+- The owner reads the main file only. `exportfs` also loads `/etc/exports.d/*.exports`; ANAS does not read that directory (ground truth 2026-11-26: an export there is served and not listed).
+
+Enforced by the exports row of `config-file-owners.test.ts`.

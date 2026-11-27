@@ -20,7 +20,7 @@ import { isIntentStale, isOwnedArray, normalizeMdUuid, pinnedUuids, poolPvNames,
 import { defaultAhrIntentDir, listIntents, writeIntent } from './ahr-intent.js'
 import { ANAS_MD_EVENT_HOOK, installProgramHook } from './ahr-mdadm-conf.js'
 import { AhrTopologyUnreadableError, readAhrPools } from './ahr-topology.js'
-import { configuredFstabPath } from './fstab-file.js'
+import { fstabFile } from './fstab-file.js'
 import { mountTargetRefusal } from './mounts.js'
 import { pveNotify } from './pve-notify.js'
 import { UDEVADM, UDEVADM_SETTLE_BUDGET_MS, udevSettleArgs } from './udev-settle.js'
@@ -563,7 +563,7 @@ export async function ahrBootScan(executor: CommandExecutor, opts: BootScanOptio
           // pool left unmounted gets its own notice naming the mount step,
           // never "could not drop the cache". And an fstab that could not be
           // READ is said so (P1), never reported as "no line".
-          const fstabPath = opts.fstabPath ?? configuredFstabPath()
+          const fstabPath = opts.fstabPath ?? fstabFile.configuredPath()
           const line = await readAhrPoolLine(fstabPath, target.name)
           const leftUnmounted = async (why: string): Promise<void> => {
             await pveNotify(

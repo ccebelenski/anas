@@ -5,7 +5,7 @@ import type { LiveAtTarget } from './mount-match.js'
 import { configPathKey, isPathWithin } from '@anas/shared'
 import { parseFindmnt } from '../parsers/findmnt.js'
 import { parseFstab } from '../parsers/fstab.js'
-import { readFstab } from './fstab-file.js'
+import { fstabFile } from './fstab-file.js'
 import { liveAtTarget, specMatchesLive } from './mount-match.js'
 import { readFindmnt } from './mounts.js'
 
@@ -270,12 +270,12 @@ export async function readSourceGuardFacts(
 ): Promise<SourceGuardFacts> {
   let fstabText = ''
   let fstabUnavailable: string | undefined
-  const fstab = await readFstab(fstabPath)
+  const fstab = await fstabFile.read(fstabPath)
   // An absent fstab configures nothing; an unreadable one (cr3.backup)
   // never becomes "nothing configured".
-  if (fstab.state === 'read')
+  if (fstab.code === 'ok')
     fstabText = fstab.text
-  else if (fstab.state === 'unreadable')
+  else if (fstab.code === 'unreadable')
     fstabUnavailable = fstab.reason
   const [findmntText, zfsText] = await Promise.all([readFindmnt(executor), readZfsMountText(executor)])
   const realpaths = new Map<string, string>()

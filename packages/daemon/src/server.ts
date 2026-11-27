@@ -52,14 +52,16 @@ import { createAccessService } from './services/access.js'
 import { ahrMountBase as resolveAhrMountBase } from './services/ahr-paths.js'
 import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS, AhrTopologyUnreadableError } from './services/ahr-topology.js'
 import { defaultBackupReposPaths } from './services/backup-repos.js'
+import { ConfigFileUnreadableError } from './services/config-file-owner.js'
 import { DiskIdentityCache } from './services/disk-identity-cache.js'
-import { configuredFstabPath, FstabUnreadableError } from './services/fstab-file.js'
+import { exportsFile } from './services/exports-file.js'
+import { fstabFile } from './services/fstab-file.js'
 import { deviceStatSeamFromEnv } from './services/iscsi-served.js'
 import { defaultRcloneConfigPaths, RCLONE, rcloneBaseArgs } from './services/rclone-config.js'
 import { defaultRemotesPaths } from './services/replication-remotes.js'
 import { createTransport, defaultMembersFile } from './services/replication-transport.js'
 import { imageRestorePin } from './services/restore-mark.js'
-import { resolvedSmbConfPath, SmbConfUnreadableError } from './services/smb-conf-file.js'
+import { smbConfFile } from './services/smb-conf-file.js'
 import { TaskUnitUnreadableError } from './services/task-units.js'
 
 /** Methods that change state — the cr.26 JSON-only rule applies to these. */
@@ -265,19 +267,12 @@ export function createServer(opts?: ServerOptions) {
         error: { code: 'UNAVAILABLE', message: error.message },
       })
     }
-    // A read of the fstab that found a file it could not read throws
-    // FstabUnreadableError (services/fstab-file.ts); the door answers 503 with its sentence.
-    if (error instanceof FstabUnreadableError) {
-      request.log.warn(`fstab unreadable on ${request.method} ${request.url}: ${error.message}`)
-      return reply.code(503).send({
-        error: { code: 'UNAVAILABLE', message: error.message },
-      })
-    }
-    // A read of smb.conf that found a file it could not read throws
-    // SmbConfUnreadableError (services/smb-conf-file.ts); the door answers 503
-    // with its sentence.
-    if (error instanceof SmbConfUnreadableError) {
-      request.log.warn(`smb.conf unreadable on ${request.method} ${request.url}: ${error.message}`)
+    // A read of a config file ANAS owns (fstab, smb.conf, exports) that found
+    // a file it could not read throws ConfigFileUnreadableError
+    // (services/config-file-owner.ts); the door answers 503 with its sentence,
+    // which names the file.
+    if (error instanceof ConfigFileUnreadableError) {
+      request.log.warn(`config file unreadable on ${request.method} ${request.url}: ${error.message}`)
       return reply.code(503).send({
         error: { code: 'UNAVAILABLE', message: error.message },
       })
@@ -309,11 +304,13 @@ export function createServer(opts?: ServerOptions) {
   // it); index.ts wraps it the same way for the boot work.
   const executor: CommandExecutor = new CommandBudgetExecutor(baseExecutor)
 
-  // /etc/exports location (Epic 7). Override via ANAS_EXPORTS_PATH — tests point
-  // it at a temp file; dev mock (without the override) seeds a writable copy of
-  // the fixture below so reads show sample data and writes never touch the host.
-  const envExportsPath = process.env.ANAS_EXPORTS_PATH
-  let exportsPath = envExportsPath ?? '/etc/exports'
+  // /etc/exports location (Epic 7). The owner resolves it (services/exports-file.ts):
+  // an explicit option, else ANAS_EXPORTS_PATH, else (mock only) a writable copy of
+  // the fixture seeded now so reads show sample data and writes never touch the
+  // host, else /etc/exports.
+  const exportsPath = exportsFile.resolvedPath({
+    mockPath: opts?.mock ? createMockExports : undefined,
+  })
 
   // systemd unit directory — the store for recurring tasks (Epic 5.5.3 etc).
   // The units ARE the config; override via ANAS_SYSTEMD_DIR (tests point it at a
@@ -334,7 +331,7 @@ export function createServer(opts?: ServerOptions) {
   // (per-mount 0600 root-only files); dev mock uses a throwaway temp dir. PVE
   // storage.cfg is parsed READ-ONLY for hands-off tagging.
   const envFstabPath = process.env.ANAS_FSTAB_PATH
-  let fstabPath = configuredFstabPath()
+  let fstabPath = fstabFile.configuredPath()
 
   // AHR mutation-layer paths (Epic 11 + AHR): mdadm.conf (surgical ARRAY-pin
   // edits) and the pool mount base. Env-overridable for tests/stunt; dev mock
@@ -730,18 +727,6 @@ export function createServer(opts?: ServerOptions) {
     // --- Epic 7: NFS exports ---------------------------------------------
     // `exportfs -ra` reloads the kernel export table after each mutation.
     mock.addFixture({ command: '/usr/sbin/exportfs', args: ['-ra'], result: { stdout: '', stderr: '', exitCode: 0 } })
-    // Seed a writable temp /etc/exports from the fixture (unless overridden), so
-    // dev reads real sample exports and writes never touch the host's file.
-    if (!envExportsPath) {
-      exportsPath = join(tmpdir(), `anas-mock-exports-${process.pid}`)
-      try {
-        writeFileSync(exportsPath, mockFixtures.nfsExportsText())
-      }
-      catch {
-        // best-effort seed — readConfig tolerates a missing file (empty list)
-      }
-    }
-
     // --- Epic 18: Mounts -------------------------------------------------
     // Seed a writable temp /etc/fstab from the sample, point storage.cfg at the
     // read-only fixture, and register findmnt + mount lifecycle command mocks so
@@ -896,7 +881,7 @@ export function createServer(opts?: ServerOptions) {
   // Resolve the smb.conf path: explicit option > env > (mock: throwaway temp
   // copy of the dev fixture so mock writes never clobber the repo) > default.
   // The order and the env name are the owner's (services/smb-conf-file.ts).
-  const smbConfPath = resolvedSmbConfPath({
+  const smbConfPath = smbConfFile.resolvedPath({
     explicit: opts?.smbConfPath,
     mockPath: opts?.mock ? createMockSmbConf : undefined,
   })
@@ -1149,5 +1134,21 @@ function createMockSmbConf(): string {
   const fixture = join(here, 'fixtures/samba/smb.conf')
   const dest = join(tmpdir(), `anas-mock-smb-${process.pid}.conf`)
   copyFileSync(fixture, dest)
+  return dest
+}
+
+/**
+ * The dev-mock exports file: a writable temp copy seeded from the fixture, so
+ * mock reads show sample exports and mock writes never touch the host. The seed
+ * is best-effort — an absent file reads as no exports, exactly as the owner says.
+ */
+function createMockExports(): string {
+  const dest = join(tmpdir(), `anas-mock-exports-${process.pid}`)
+  try {
+    writeFileSync(dest, mockFixtures.nfsExportsText())
+  }
+  catch {
+    // best-effort seed — a missing file reads as no exports (empty list)
+  }
   return dest
 }

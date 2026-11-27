@@ -20,7 +20,7 @@ import { guardCheck, guardConfirm, guarded, GuardReads, LockClaimsUnreadableErro
 import { readDatasetGuid, readPoolGuid, readRollbackIds } from '../safety/stable-id.js'
 import { createAccessService, SET_ACCESS_PRESENTATION_ONLY, signedAccessRequest } from '../services/access.js'
 import { enrichBusyError } from '../services/busy-diagnosis.js'
-import { readConfig } from '../services/config-writer.js'
+import { exportsFile } from '../services/exports-file.js'
 import { createIscsiClaimCache, heldByLun, heldByLunRefusal, lioUnreadableAdvisory } from '../services/iscsi-held.js'
 import { readIscsiState, withIscsiLock } from '../services/iscsi-mutate.js'
 import { checkServedDevice, reverifyServedLun, servedLunIdentity, statDeviceFrom } from '../services/iscsi-served.js'
@@ -29,7 +29,7 @@ import { mountTargetGate, swapStageGate } from '../services/mounts.js'
 import { loadPveFootprint, ownershipRefusal, pveDescendantsUnlistedMessage, pveManagedRefusal, pveNamingGuardMessage, pveRecursiveRefusalMessage } from '../services/pve-footprint.js'
 import { describeHolds, isReplicationHoldTag, readLocalHoldsChecked, readReplicaTarget } from '../services/replication-holds.js'
 import { defaultMembersFile, readMembers } from '../services/replication-transport.js'
-import { readSmbConfAbsentAsEmpty } from '../services/smb-conf-file.js'
+import { smbConfFile } from '../services/smb-conf-file.js'
 import { createZfsSnapshot, destroyZfsSnapshot } from '../services/zfs-snapshot.js'
 import { requireIdentity } from './identity.js'
 import { createReplicationHandlers } from './replication.js'
@@ -1540,7 +1540,7 @@ export async function datasetRoutes(
   async function associatedShares(mountpoint: string): Promise<AssociatedShare[]> {
     const shares: AssociatedShare[] = []
     if (opts.smbConfPath) {
-      const text = await readSmbConfAbsentAsEmpty(opts.smbConfPath)
+      const text = await smbConfFile.readAbsentAsEmpty(opts.smbConfPath)
       for (const share of parseSmbConf(text).shares) {
         // The question is "serves EXACTLY this path" (own.5 c) — spelling
         // noise is one directory; a share below the mountpoint is another.
@@ -1549,7 +1549,7 @@ export async function datasetRoutes(
       }
     }
     if (opts.exportsPath) {
-      const text = await readConfig(opts.exportsPath)
+      const text = await exportsFile.readAbsentAsEmpty(opts.exportsPath)
       for (const exp of parseExports(text)) {
         if (sameConfigPath(exp.path, mountpoint))
           shares.push({ protocol: 'nfs', name: exp.path })
@@ -1579,12 +1579,12 @@ export async function datasetRoutes(
       map.set(key, set)
     }
     if (opts.smbConfPath) {
-      const text = await readSmbConfAbsentAsEmpty(opts.smbConfPath)
+      const text = await smbConfFile.readAbsentAsEmpty(opts.smbConfPath)
       for (const share of parseSmbConf(text).shares)
         add(share.path, 'smb')
     }
     if (opts.exportsPath) {
-      const text = await readConfig(opts.exportsPath)
+      const text = await exportsFile.readAbsentAsEmpty(opts.exportsPath)
       for (const exp of parseExports(text))
         add(exp.path, 'nfs')
     }

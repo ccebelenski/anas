@@ -1,7 +1,7 @@
 import type { MountEntry } from '@anas/shared'
 import { directMountOptionArgs, parseFstab } from '../parsers/fstab.js'
 import { ahrLvPath } from './ahr-paths.js'
-import { readFstab } from './fstab-file.js'
+import { fstabFile } from './fstab-file.js'
 import { mountThroughOpenedDir } from './mounts.js'
 
 /** The `@data` subvolume — the mounted tree of a subvol-layout pool (§12). */
@@ -190,10 +190,10 @@ export type AhrPoolLine
     | { kind: 'unreadable', detail: string }
 
 export async function readAhrPoolLine(fstabPath: string, name: string): Promise<AhrPoolLine> {
-  const read = await readFstab(fstabPath)
-  if (read.state === 'unreadable')
+  const read = await fstabFile.read(fstabPath)
+  if (read.code === 'unreadable')
     return { kind: 'unreadable', detail: read.reason }
-  if (read.state === 'absent')
+  if (read.code === 'absent')
     return { kind: 'unreadable', detail: 'the file does not exist' }
   const entry = ahrPoolActiveLine(read.text, name)
   return entry ? { kind: 'line', entry } : { kind: 'none' }

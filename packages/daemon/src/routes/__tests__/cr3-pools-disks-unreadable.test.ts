@@ -181,6 +181,42 @@ describe('cr3 — GET /v1/status: a collector whose read failed makes its sectio
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('an unreadable /etc/exports is a null NFS count and an incomplete shares section, reason once', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'anas-cr3-exports-'))
+    try {
+      // A directory where the config should be: readFile fails EISDIR (not
+      // ENOENT, which is the honest "no exports yet"). smb.conf is absent, so
+      // its section stays the honest 0.
+      mkdirSync(join(dir, 'exports'))
+      const ex = new MockExecutor()
+      const srv = Fastify({ logger: false })
+      await srv.register(dashboardRoutes, {
+        prefix: '/v1',
+        executor: ex,
+        jobQueue: new JobQueue(),
+        diskIdentityCache: new DiskIdentityCache(ex),
+        smbConfPath: join(dir, 'smb.conf'),
+        exportsPath: join(dir, 'exports'),
+        systemdDir: join(dir, 'systemd'),
+        fstabPath: join(dir, 'fstab'),
+      })
+      const res = await srv.inject({ method: 'GET', url: '/v1/status', headers: headers() })
+      const data = (res.json() as { data: StatusSummary }).data
+      await srv.close()
+      assert.equal(data.shares.smbCount, 0, 'an absent smb.conf is the honest zero')
+      assert.equal(data.shares.nfsCount, null, 'an unreadable /etc/exports is unknown, never zero')
+      assert.ok(data.unavailable?.includes('shares'))
+      // The note carries the owner's reason once: its whole sentence nested here
+      // would say "could not be read" twice.
+      const said = JSON.stringify(data)
+      assert.ok(said.includes(`${join(dir, 'exports')} or its export paths could not be read (EISDIR)`), said)
+      assert.ok(!said.includes('Check the file, then try again'), said)
+    }
+    finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('cr3 — readDashboardSection: a reported unreadable is unavailable, the value kept', () => {

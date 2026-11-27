@@ -603,6 +603,17 @@ describe('cr.29 — create passes an explicit uid / gid', () => {
     assert.equal(res.statusCode, 202, res.body)
   })
 
+  it('an /etc/exports path under a regular file (ENOTDIR) is ABSENT, not unreadable: the create proceeds', async () => {
+    // Same reading for exports: the path resolves through a regular file, so the
+    // owner says absent (a node with no exports configures no shares), never
+    // "the share roots are unknown".
+    await rm(join(dir, 'exports'))
+    await writeFile(join(dir, 'plain-exports'), 'not a directory\n')
+    await symlink(join(dir, 'plain-exports', 'exports'), join(dir, 'exports'))
+    const res = await post('/v1/identity/users', { name: 'alice' })
+    assert.equal(res.statusCode, 202, res.body)
+  })
+
   // --- Races -------------------------------------------------------------------
 
   it('two creates at once get different ids (both decide while the other is still checking)', async () => {

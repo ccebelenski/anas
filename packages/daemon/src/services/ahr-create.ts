@@ -21,7 +21,7 @@ import { ahrLvPath, ahrMountBase } from './ahr-paths.js'
 import { SUBVOL_DATA, SUBVOL_SNAPSHOTS } from './ahr-snapshots.js'
 import { isAhrMountReadOnly } from './ahr-topology.js'
 import { editConfig } from './config-writer.js'
-import { configuredFstabPath, readFstab } from './fstab-file.js'
+import { fstabFile } from './fstab-file.js'
 import { createMountpointThroughOpenedParent, mountThroughOpenedDir } from './mounts.js'
 import { pveNotify } from './pve-notify.js'
 import { UDEVADM, UDEVADM_SETTLE_BUDGET_MS, udevSettleArgs } from './udev-settle.js'
@@ -616,7 +616,7 @@ export async function remountAhrPool(
   // the pool is not mounted — the one cause this sentence may name.
   if (pool.subvolLayout === null)
     throw new Error(`pool '${pool.name}' is not mounted, so its layout cannot be read and its mount cannot be verified — nothing was unmounted. Mount it from the Hybrid RAID view, then try again`)
-  const line = await ahrPoolLineForRemount(opts.fstabPath ?? configuredFstabPath(), pool.name, updateProgress)
+  const line = await ahrPoolLineForRemount(opts.fstabPath ?? fstabFile.configuredPath(), pool.name, updateProgress)
 
   updateProgress(`Unmounting ${pool.mountpoint}`)
   await run(executor, UMOUNT, ['--', pool.mountpoint], { busyPath: pool.mountpoint })
@@ -665,11 +665,11 @@ export async function changeAhrMountpoint(
   // OWN line — so the refusal is narrowed to the shape that actually needs
   // the layout: no movable line of the pool's own.
   if (subvolLayout === null) {
-    const read = await readFstab(opts.fstabPath)
-    if (read.state === 'unreadable')
+    const read = await fstabFile.read(opts.fstabPath)
+    if (read.code === 'unreadable')
       throw new Error(`could not read ${opts.fstabPath} for a line of pool '${name}' to carry (${read.reason}), and the pool is not mounted so its layout cannot be read — nothing was unmounted`)
     // An absent fstab reads as an empty one: the pool then has no line to carry.
-    const current = read.state === 'read' ? read.text : ''
+    const current = read.code === 'ok' ? read.text : ''
     const movable = ahrPoolLineAt(current, name, pool.mountpoint)
     if (!movable || movable.spec !== lvPath || movable.disabled)
       throw new Error(`pool '${name}' is not mounted, so its layout cannot be read, and it has no line of its own in ${opts.fstabPath} to carry — nothing was unmounted. Mount it from the Hybrid RAID view, then try again`)

@@ -1,15 +1,16 @@
 import type { FsBrowseResult, FsEntryType } from '@anas/shared'
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify'
 import type { CommandExecutor } from '../executor/types.js'
-import { readdir, readFile, realpath, stat } from 'node:fs/promises'
+import { readdir, realpath, stat } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { AbsolutePath, forbiddenMessage, isPathWithin, privilegeSatisfied } from '@anas/shared'
 import { currentRequestAuthority } from '../jobs/authority.js'
 import { parseExports } from '../parsers/exports.js'
 import { readZfsMountpoints } from '../parsers/pve-storage.js'
 import { parseSmbConf } from '../parsers/smb-conf.js'
+import { exportsFile } from '../services/exports-file.js'
 import { probeSharePath, probeSharePaths } from '../services/share-path.js'
-import { readSmbConf } from '../services/smb-conf-file.js'
+import { smbConfFile } from '../services/smb-conf-file.js'
 
 // GET /v1/fs/browse?path=<abs> — read-only directory listing for the UI's
 // directory picker and gentle path validation (Epic 16.9). It lists, it never
@@ -54,8 +55,8 @@ export interface FsRouteOptions {
   executor: CommandExecutor
   /** smb.conf location (REQUIRED — the daemon resolves it once, services/smb-conf-file.ts). */
   smbConfPath: string
-  /** /etc/exports location (default /etc/exports). */
-  exportsPath?: string
+  /** /etc/exports location (REQUIRED — the daemon resolves it once, services/exports-file.ts). */
+  exportsPath: string
   /** Test seam: the managed roots, replacing the three reads. */
   managedRoots?: () => Promise<string[]>
 }
@@ -80,19 +81,16 @@ async function realOrNearest(p: string): Promise<string> {
  */
 async function readManagedRoots(opts: FsRouteOptions, log: FastifyBaseLogger): Promise<string[]> {
   const roots: string[] = []
-  const smb = await readSmbConf(opts.smbConfPath)
+  const smb = await smbConfFile.read(opts.smbConfPath)
   if (smb.code === 'ok')
     roots.push(...parseSmbConf(smb.text).shares.map(sh => sh.path))
   else if (smb.code === 'unreadable')
     log.warn(`fs.browse: ${smb.path} unreadable — no SMB share roots (${smb.reason})`)
-  const exportsFile = opts.exportsPath ?? '/etc/exports'
-  try {
-    roots.push(...parseExports(await readFile(exportsFile, 'utf8')).map(e => e.path))
-  }
-  catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
-      log.warn(`fs.browse: ${exportsFile} unreadable — no NFS export roots (${err instanceof Error ? err.message : String(err)})`)
-  }
+  const exports = await exportsFile.read(opts.exportsPath)
+  if (exports.code === 'ok')
+    roots.push(...parseExports(exports.text).map(e => e.path))
+  else if (exports.code === 'unreadable')
+    log.warn(`fs.browse: ${exports.path} unreadable — no NFS export roots (${exports.reason})`)
   const zfs = await readZfsMountpoints(opts.executor)
   if (zfs === null)
     log.warn('fs.browse: zfs list unreadable — no dataset roots')

@@ -1,5 +1,6 @@
 import type { ExecOptions, ExecResult, PipelineOptions, PipelineResult } from '../../executor/types.js'
 import type { FindmntNode } from '../../parsers/findmnt.js'
+import type { ConfigFileRead } from '../config-file-owner.js'
 import type { OwnershipReadOpts, PickReservations } from '../identity-ids.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -29,6 +30,11 @@ import {
 } from '../identity-ids.js'
 import { mountIndex } from '../nested-filesystems.js'
 import { buildSystemPoolFacts, parseBootfsGet } from '../pve-footprint.js'
+
+/** A config file read `ok` with this text, the way an owner answers it. */
+const okRead = (text: string): ConfigFileRead => ({ code: 'ok', text })
+/** A config file that is there and could not be read. */
+const UNREADABLE: ConfigFileRead = { code: 'unreadable', path: '/unreadable', reason: 'EACCES' }
 
 /**
  * Story cr.29 — the uid / gid a create uses (services/identity-ids.ts).
@@ -231,8 +237,8 @@ function opts(executor: MockExecutor, extra: Partial<OwnershipReadOpts> = {}): O
   return {
     executor,
     reads: new GuardReads(),
-    smbConf: async () => SMB_CONF,
-    exports: async () => '',
+    smbConf: async () => okRead(SMB_CONF),
+    exports: async () => okRead(''),
     // cr3.nodefix D1: these nodes' filesystems are nobody's but the
     // operator's (the D1 block serves PVE's claim from the ZFS-root captures).
     pveOwned: async () => () => false,
@@ -391,8 +397,8 @@ describe('cr.29 — does an id own anything?', () => {
       [{ fail: (c, a) => c === ZFS && a[0] === 'userspace' ? { stdout: '', stderr: 'cannot get used/quota for mnttest: permission denied', exitCode: 255 } : undefined }, {}, /^ZFS's per-user accounting of 'mnttest' \(zfs userspace: cannot get used\/quota for mnttest: permission denied\)$/],
       [{ fail: (c, a) => c === ZFS && a[0] === 'userspace' ? ok(`${USERSPACE_ROW}\n`) : undefined }, {}, /answered in an unknown shape/],
       [{ fail: c => c === FINDMNT ? ok('{}') : undefined }, {}, /^the mount table \(findmnt: answered in an unknown shape\)$/],
-      [{}, { smbConf: async () => null }, /^smb\.conf/],
-      [{}, { exports: async () => null }, /^\/etc\/exports/],
+      [{}, { smbConf: async () => UNREADABLE }, /^smb\.conf/],
+      [{}, { exports: async () => UNREADABLE }, /^\/etc\/exports/],
     ]
     for (const [node, extra, want] of cases) {
       const { executor } = fakeNode({ ...BASE, ...node })
@@ -644,12 +650,12 @@ describe('cr.59 — ids a POSIX ACL entry names are skipped too', () => {
 
   it('the access editor\'s roots: a ZFS filesystem with ACLs on is walked though nothing shares it, and a mounted AHR pool; an unmounted pool is not', async () => {
     const { executor, calls } = fakeNode({ ...BASE, acltype: { mnttest: 'posix' }, acls: { '/mnttest': 'user:1005:r-x\n' } })
-    const noShares = opts(executor, { smbConf: async () => '' })
+    const noShares = opts(executor, { smbConf: async () => okRead('') })
     assert.deepEqual(await idOwnership('uid', 1005, noShares), { owns: true, where: `an ACL entry under '/mnttest'` })
     assert.deepEqual(calls.filter(c => c.command === `${FIND} | ${SORT}`).map(c => c.args[1]), ['/mnttest'])
     const ahr = fakeNode({ ...BASE, findmnt: FINDMNT_AHR0, acls: { '/mnt/anas-ahr/ahr0': 'default:group:1009:rwx\n' } })
     const pools = async () => [{ mountpoint: '/mnt/anas-ahr/ahr0', mounted: true }, { mountpoint: '/dev/ahr1/ahr1-vol', mounted: false }]
-    assert.deepEqual(await idOwnership('gid', 1009, opts(ahr.executor, { smbConf: async () => '', ahrPools: pools })), { owns: true, where: `an ACL entry under '/mnt/anas-ahr/ahr0'` })
+    assert.deepEqual(await idOwnership('gid', 1009, opts(ahr.executor, { smbConf: async () => okRead(''), ahrPools: pools })), { owns: true, where: `an ACL entry under '/mnt/anas-ahr/ahr0'` })
     assert.deepEqual(ahr.calls.filter(c => c.command === `${FIND} | ${SORT}`).map(c => c.args[1]), ['/mnt/anas-ahr/ahr0'])
   })
 
@@ -675,13 +681,13 @@ describe('cr.59 — ids a POSIX ACL entry names are skipped too', () => {
     ]
     for (const [node, extra, want] of cases) {
       const { executor } = fakeNode({ ...POSIX, ...node })
-      assert.deepEqual(await pickId('uid', [1004], reservations(), opts(executor, { smbConf: async () => '[data]\npath = /mnttest/data\n', ...extra })), { refusal: 'unreadable', unreadable: want })
+      assert.deepEqual(await pickId('uid', [1004], reservations(), opts(executor, { smbConf: async () => okRead('[data]\npath = /mnttest/data\n'), ...extra })), { refusal: 'unreadable', unreadable: want })
     }
   })
 
   it('a walk root that does not exist holds no grant (cr.29b\'s probe), and the ACL walk runs inside the check\'s one deadline', async () => {
     const { executor, calls } = fakeNode({ ...POSIX, missing: ['/mnttest/data'] })
-    assert.deepEqual(await idOwnership('uid', 1005, opts(executor, { smbConf: async () => '[data]\npath = /mnttest/data\n' })), { owns: false })
+    assert.deepEqual(await idOwnership('uid', 1005, opts(executor, { smbConf: async () => okRead('[data]\npath = /mnttest/data\n') })), { owns: false })
     assert.ok(calls.some(c => c.command === TIMEOUT && c.args.at(-1) === '/mnttest/data'))
     // A pipeline that does not finish in time is the deadline's sentence.
     let clock = 5_000_000
@@ -765,7 +771,7 @@ describe('cr3.nodefix D1 — the ZFS-root node: PVE\'s own filesystems are no AC
       acls: { '/tank/share': 'user:1005:r-x\n', '/': 'user:1007:r-x\n' },
     }
     const { executor, calls } = fakeNode(node)
-    const o = opts(executor, { smbConf: async () => '', pveOwned: async () => owned })
+    const o = opts(executor, { smbConf: async () => okRead(''), pveOwned: async () => owned })
     assert.deepEqual(await idOwnership('uid', 1005, o), { owns: true, where: `an ACL entry under '/tank/share'` })
     assert.deepEqual(calls.filter(c => c.command === `${FIND} | ${SORT}`).map(c => c.args[1]), ['/tank/share'])
   })
@@ -773,7 +779,7 @@ describe('cr3.nodefix D1 — the ZFS-root node: PVE\'s own filesystems are no AC
   it('PVE\'s claim that cannot be judged walks every ACL-enabled filesystem as before (missing facts only tighten)', async () => {
     const node: Node = { datasets: ['rpool/ROOT/pve-1'], userspace: {}, owned: {}, holders: {}, findmnt: ZFS_ROOT_FINDMNT, acltype: { 'rpool/ROOT/pve-1': 'posix' }, acls: { '/': 'user:1007:r-x\n' } }
     const { executor, calls } = fakeNode(node)
-    const o = opts(executor, { smbConf: async () => '', pveOwned: async () => ({ unjudged: 'the boot facts could not be read (zpool get bootfs exited 1: internal error)' }) })
+    const o = opts(executor, { smbConf: async () => okRead(''), pveOwned: async () => ({ unjudged: 'the boot facts could not be read (zpool get bootfs exited 1: internal error)' }) })
     assert.deepEqual(await idOwnership('uid', 1007, o), { owns: true, where: `an ACL entry under '/'` })
     assert.equal(calls.filter(c => c.command === `${FIND} | ${SORT}`)[0]?.args[1], '/')
     // The footprint's own flags: unreadable storages or boot facts → cannot judge, naming the reads that
@@ -818,7 +824,7 @@ describe('cr3.nodefix review R1 — the identity scan when the tree changes unde
   }
   const ROOT = '/var/tmp/nfxd1c/share'
   const node: Node = { ...BASE, acltype: {} }
-  const shared = { smbConf: async () => `[s]\npath = ${ROOT}\n` }
+  const shared = { smbConf: async () => okRead(`[s]\npath = ${ROOT}\n`) }
 
   it('a folder renamed away under the batch: find exits 1 and the check refuses, naming the vanished path (fail closed)', async () => {
     const rename = captured('rename')
@@ -856,7 +862,7 @@ describe('cr3.nodefix review R3 — a walk that widened says why, and PVE\'s cla
         throw new CommandTimeoutError(FIND, [], 'request', 10_000, false)
       return undefined
     } })
-    const r = await idOwnership('uid', 1005, opts(executor, { smbConf: async () => '', pveOwned: async () => ({ unjudged: cause }) }))
+    const r = await idOwnership('uid', 1005, opts(executor, { smbConf: async () => okRead(''), pveOwned: async () => ({ unjudged: cause }) }))
     assert.deepEqual(r, { unreadable: `the ACLs under '/' (the check did not finish within 10 s); the check read PVE's own filesystems too because it could not tell which are PVE's: ${cause}` })
   })
 
@@ -877,7 +883,7 @@ describe('cr3.nodefix review R3 — a walk that widened says why, and PVE\'s cla
         return inner(command, args, o)
       }
       const started = Date.now()
-      const r = await idOwnership('uid', 1005, opts(executor, { smbConf: async () => '', pveOwned: undefined, budgetMs: 1_000 }))
+      const r = await idOwnership('uid', 1005, opts(executor, { smbConf: async () => okRead(''), pveOwned: undefined, budgetMs: 1_000 }))
       assert.deepEqual(r, { unreadable: 'which ZFS filesystems PVE owns (the check did not finish within 1 s)' })
       assert.ok(Date.now() - started < 2_500, `answered in ${Date.now() - started} ms`)
       const zpool = calls.find(c => c.command === '/usr/sbin/zpool')

@@ -325,6 +325,19 @@ describe('pool-references — unreadable sources are disclosed, never skipped', 
     assert.deepEqual(unreadableSources, [], 'an absent file is not an unreadable source')
   })
 
+  it('an /etc/exports path under a regular file (ENOTDIR) is ABSENT, not unreadable', async () => {
+    const f = await track(await makeFixtures())
+    // The same reading for exports: the path resolves through a regular file,
+    // which the owner reads as absent — so no nfs refs and no unreadable source.
+    await rm(f.exportsPath, { force: true })
+    await writeFile(join(dirname(f.exportsPath), 'plain-exports'), 'not a directory\n')
+    await symlink(join(dirname(f.exportsPath), 'plain-exports', 'exports'), f.exportsPath)
+
+    const { refs, unreadableSources } = await readFor(f)
+    assert.deepEqual(refs.filter(r => r.kind === 'nfs'), [], 'no nfs refs from an absent file')
+    assert.deepEqual(unreadableSources, [], 'an absent file is not an unreadable source')
+  })
+
   it('an unreadable unit-store is reported per kind with its own sentence', async () => {
     const f = await track(await makeFixtures())
     // Nuke the unit dir so every store read fails open — and is disclosed.
