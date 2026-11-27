@@ -77,14 +77,21 @@ Enforced by the smb.conf row of `config-file-owners.test.ts`, which fails the su
 | Which file is it, and what does it mean when it is missing or cannot be read? | `exportsFile` in `services/exports-file.ts` (the standard owner) |
 | Where is the writer's backup of the file? | `exportsFile.backupPath` |
 | What does the text say, and how is the text changed? | `parsers/exports.ts` |
+| Which exports does the file hold, which lines is one on, and what revision is a change bound to? | `nfsExports.list` and `nfsExports.get` in `services/exports-owner.ts` |
+| Who adds, replaces or removes an export, reloads the kernel's table and puts the file back when `exportfs` rejects the change? | `nfsExports.create`, `replace`, `remove` in `services/exports-owner.ts` |
 | How is a config file written safely? | `editConfig` in `services/config-writer.ts` |
-| Which file does `exportfs -ra` re-read, so its own name is not taken for an export in its error lines? | `EXPORTS_FILE` in `routes/shares-nfs.ts`: a fixed fact about the host, not the path ANAS was configured with |
+| Which file does `exportfs -ra` re-read, so its own name is not taken for an export in its error lines? | `EXPORTS_FILE` in `services/exports-owner.ts`: a fixed fact about the host, not the path ANAS was configured with |
 
 Rules for everything else in the daemon:
 
 - Read the file through `exportsFile.read` or `exportsFile.readAbsentAsEmpty`. An absent file is an empty one: a node that exports nothing. An unreadable one answers 503 at the NFS doors and the dataset detail; the dashboard, the dataset list, the file browser and the reference confirms keep their own answers and never read it as empty.
 - Pick its path only through the owner's resolver.
-- Write only through `editConfig`.
+- Write only through `nfsExports` (the one caller of `editConfig` for this file).
 - The owner reads the main file only. `exportfs` also loads `/etc/exports.d/*.exports`; ANAS does not read that directory (ground truth 2026-11-26: an export there is served and not listed).
 
-Enforced by the exports row of `config-file-owners.test.ts`.
+- A change goes through `nfsExports` and nothing else: it runs the `exportfs -ra` baseline, writes through the config writer, reloads, and on a rejected reload restores the previous bytes, proves the restore by reading the file, and reloads again. It answers one code (`written`, `unchanged`, `exists`, `absent`, `duplicated`, `changed`, `reload-unavailable`, `rejected` with what the restore did, `conflict`, `backup-failed`, `write-failed`, `unreadable`) and never throws; the route turns the code into its sentence.
+- A change carries the revision it was computed from: the sha256 of the text of every line the export is on. It is checked again on the text the writer holds under its lock; a different one answers `changed` with the current item and writes nothing. An edit and a delete are both bound to it.
+- `/srv/a` and `/srv/a/` are one export at every door, and a replace changes the client list only: the name stays as the line spells it.
+- The NFS route imports neither the config writer, `exportsFile` nor the parser's finders.
+
+Enforced by the exports row of `config-file-owners.test.ts` and by `resource-boundary.test.ts`.

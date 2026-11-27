@@ -177,7 +177,7 @@ const OWNERS: OwnerCase[] = [
       { name: 'read', re: /(readFile|readFileSync|readConfig|readConfigOr)\([^)]*(?:\b(?:exportsPath|exportsFile)\b|["'`]\/etc\/exports["'`])/, home: 'services/exports-file.ts', message: 'reads the exports file itself: use exportsFile.read (three answers) or exportsFile.readAbsentAsEmpty (services/exports-file.ts)' },
     ],
     allows: [
-      { rule: 'literal', file: 'routes/shares-nfs.ts', pattern: /const EXPORTS_FILE = '\/etc\/exports'/, max: 1, reason: 'the file `exportfs -ra` itself re-reads, so its own name can be dropped from exportfs error lines — a different fact from the path ANAS was configured with' },
+      { rule: 'literal', file: 'services/exports-owner.ts', pattern: /const EXPORTS_FILE = '\/etc\/exports'/, max: 1, reason: 'the file `exportfs -ra` itself re-reads, so its own name can be dropped from exportfs error lines — a different fact from the path ANAS was configured with' },
     ],
     planted: [
       { file: 'breaks-literal-qq.ts', text: 'const fallback = opts.path ?? \'/etc/exports\'\n' },

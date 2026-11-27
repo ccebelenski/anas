@@ -247,6 +247,26 @@ describe('cr.43 — NFS export verbs re-gate in the job (ruling (j))', () => {
     assert.equal(await readFile(exportsPath, 'utf8'), vanished, 'exports untouched by the refused job')
   })
 
+  // fold2 step 4 (reviewer R2): the confirm sheet prints EVERY line of the
+  // export with its clients. The revision binds all of them, so an edit to a
+  // line other than the first — here the duplicate's second line — still
+  // refuses the job and removes nothing.
+  it('a remove of a duplicated export whose SECOND line is edited while it waits fails STATE_CHANGED — every line is bound', async () => {
+    const DUP = `${EXPORTS}/srv/nfs/backups/ 10.9.9.9(rw)\n`
+    await serve(DUP)
+    const { id, release } = await acceptedBehindFullQueue(remove('/srv/nfs/backups'))
+    const edited = DUP.replace('/srv/nfs/backups/ 10.9.9.9(rw)', '/srv/nfs/backups/ 10.9.9.8(rw)')
+    assert.notEqual(edited, DUP, 'the second line was edited')
+    await writeFile(exportsPath, edited)
+    release()
+    const job = await finished(id)
+    assert.equal(job.status, 'failed')
+    assert.equal(job.error?.code, 'STATE_CHANGED', JSON.stringify(job.error))
+    assert.equal(job.error?.message, 'NFS export /srv/nfs/backups changed since you confirmed — nothing was done; reload and confirm again')
+    assert.deepEqual(calls.filter(isMutation), [], 'exportfs never ran')
+    assert.equal(await readFile(exportsPath, 'utf8'), edited, 'both lines are untouched')
+  })
+
   // -------------------------------------------------------------------------
   // Item 2: the duplicate — the create
   // -------------------------------------------------------------------------

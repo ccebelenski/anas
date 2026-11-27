@@ -388,6 +388,21 @@ async function jobDoor<O, T>(spec: GuardSpec<O>, checks: () => Promise<T>): Prom
 }
 
 /**
+ * The 409 STATE_CHANGED a revision mismatch answers, ONE sentence for both
+ * doors (own.8: a job body that re-binds the revision through an owner's own
+ * check answers the same refusal the door would have).
+ */
+export function revisionChangedRefusal(what: string, confirmed: boolean): Refusal {
+  return {
+    status: 409,
+    code: 'STATE_CHANGED',
+    message: confirmed
+      ? `${what} changed since you confirmed — nothing was done; reload and confirm again`
+      : `${what} changed since the request was accepted — nothing was done; reload and send the change again`,
+  }
+}
+
+/**
  * Every job-door check, in order: read → id → revision → scope → every gate →
  * the lock recompute (cr.64a; cr.64b1 (D): for EVERY re-check — the first
  * run, a `reguard` after a release, a second spec's `reverify` — so a re-read
@@ -420,15 +435,8 @@ async function recheck<O>(
 
   if (view.revision) {
     const revision = await view.revision(object, reads)
-    if (revision === null || revision !== confirmed.revision) {
-      throw new GuardRefusalError({
-        status: 409,
-        code: 'STATE_CHANGED',
-        message: confirmedDoor
-          ? `${view.what} changed since you confirmed — nothing was done; reload and confirm again`
-          : `${view.what} changed since the request was accepted — nothing was done; reload and send the change again`,
-      })
-    }
+    if (revision === null || revision !== confirmed.revision)
+      throw new GuardRefusalError(revisionChangedRefusal(view.what, confirmedDoor))
   }
 
   if (view.scope) {

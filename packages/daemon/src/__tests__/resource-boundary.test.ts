@@ -71,6 +71,7 @@ const OWNERS: readonly string[] = [
   'services/config-writer.ts', // the config writer: the one place a config file is written
   'services/file-lock.ts', // the per-file lock
   'services/config-file-owner.ts', // the standard config-file owner
+  'services/exports-owner.ts', // the /etc/exports owner: its one writer and its reload
   'services/smb-conf-file.ts', // the smb.conf owner: Samba's candidate check writes a private temp
 ]
 
@@ -103,7 +104,6 @@ const EXCEPTIONS: Exception[] = [
   { file: 'routes/replication-remotes.ts', family: 'anas-store', fs: ['readFile', 'rm'], writer: ['writeFileAtomic'], lock: [] },
   { file: 'routes/replication-tasks.ts', family: 'task-unit', fs: ['readFile'], writer: [], lock: [] },
   { file: 'routes/share-identity.ts', family: 'source', fs: ['access', 'constants'], writer: ['readConfig'], lock: [] },
-  { file: 'routes/shares-nfs.ts', family: 'config-file', fs: [], writer: ['editConfig'], lock: [] },
   { file: 'routes/shares-smb.ts', family: 'config-file', fs: [], writer: ['editConfig'], lock: [] },
   { file: 'server.ts', family: 'unclassified', fs: ['copyFileSync', 'mkdirSync', 'readFile', 'readFileSync', 'writeFileSync'], writer: [], lock: [] },
   { file: 'services/access-walk.ts', family: 'unclassified', fs: ['lstat'], writer: [], lock: [] },
@@ -340,7 +340,7 @@ describe('the resource boundary: only an owner reaches a file', () => {
     const left: Record<string, number> = {}
     for (const e of EXCEPTIONS)
       left[e.family] = (left[e.family] ?? 0) + 1
-    assert.deepEqual(left, { 'unclassified': 26, 'source': 9, 'config-file': 10, 'anas-store': 6, 'task-unit': 9 })
+    assert.deepEqual(left, { 'unclassified': 26, 'source': 9, 'config-file': 9, 'anas-store': 6, 'task-unit': 9 })
   })
 
   it('every name the config writer exports is an operation unless it is listed as free', () => {

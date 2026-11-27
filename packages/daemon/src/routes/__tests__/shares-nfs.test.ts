@@ -2,7 +2,7 @@ import type { Job, JobAccepted, NfsExport } from '@anas/shared'
 import type { MockExecutor } from '../../executor/mock.js'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -331,6 +331,96 @@ describe('nfs export routes', () => {
       assert.match(job.progress ?? '', /\/etc\/exports was restored, but reloading it failed .* spawn \/usr\/sbin\/exportfs EAGAIN/)
     })
 
+    // A reload that could not RUN is an answer, never a throw (own.8 follow-up):
+    // at the baseline nothing has been written, so the job fails with the exec
+    // failure's own message and the file keeps its bytes.
+    it('a baseline reload that cannot run fails the job with the exec failure and writes nothing', async () => {
+      const before = await readFile(exportsPath, 'utf8')
+      const mock = (server! as unknown as { executor: MockExecutor }).executor
+      const orig = mock.exec.bind(mock)
+      mock.exec = async (command: string, args: string[]) => {
+        if (command === '/usr/sbin/exportfs')
+          throw new Error('spawn /usr/sbin/exportfs EAGAIN')
+        return orig(command, args)
+      }
+      const res = await server!.inject({
+        method: 'POST',
+        url: '/v1/shares/nfs',
+        headers: { ...IDENTITY_HEADERS, 'content-type': 'application/json' },
+        payload: JSON.stringify({ path: '/srv/nfs/nowrite', clients: [{ spec: '*', options: ['rw', 'sync'] }] }),
+      })
+      assert.equal(res.statusCode, 202)
+      const job = await waitForJob(server!, (res.json() as JobAccepted).job.id)
+      assert.equal(job.status, 'failed')
+      assert.equal(job.error?.message, 'spawn /usr/sbin/exportfs EAGAIN')
+      assert.equal(await readFile(exportsPath, 'utf8'), before, 'the file keeps its bytes')
+      assert.equal(existsSync(`${exportsPath}.bak`), false, 'no write was attempted')
+    })
+
+    // fold2 step 2 (reviewer R4): a write that fails for a reason of its own
+    // (here the file becomes a directory during the baseline) is a code from
+    // the owner, and the job fails with the SAME text the thrown error used to
+    // carry — the operator reads what they read before.
+    it('a write that fails for another reason fails the job with the error\'s own text', async () => {
+      const mock = (server! as unknown as { executor: MockExecutor }).executor
+      const orig = mock.exec.bind(mock)
+      mock.exec = async (command: string, args: string[]) => {
+        if (command === '/usr/sbin/exportfs') {
+          await rm(exportsPath)
+          await mkdir(exportsPath)
+          return { stdout: '', stderr: '', exitCode: 0 }
+        }
+        return orig(command, args)
+      }
+      const res = await server!.inject({
+        method: 'POST',
+        url: '/v1/shares/nfs',
+        headers: { ...IDENTITY_HEADERS, 'content-type': 'application/json' },
+        payload: JSON.stringify({ path: '/srv/nfs/writefail', clients: [{ spec: '*', options: ['rw', 'sync'] }] }),
+      })
+      assert.equal(res.statusCode, 202)
+      const job = await waitForJob(server!, (res.json() as JobAccepted).job.id)
+      assert.equal(job.status, 'failed')
+      assert.equal(job.error?.code, 'JOB_FAILED')
+      assert.equal(job.error?.message, `EISDIR: illegal operation on a directory, read '${exportsPath}'`)
+    })
+
+    // After the write the reload is inside the restore branch: a reload that
+    // could not run is treated exactly as a refused change — the previous
+    // bytes go back, the restore's own reload runs, and the job fails with the
+    // exec failure's message, the restore sentence said as for a non-zero exit.
+    it('a reload after the write that cannot run fails the job with the exec failure, puts the file back and says the restore', async () => {
+      const before = await readFile(exportsPath, 'utf8')
+      const mock = (server! as unknown as { executor: MockExecutor }).executor
+      const orig = mock.exec.bind(mock)
+      let exportfsCalls = 0
+      mock.exec = async (command: string, args: string[]) => {
+        if (command === '/usr/sbin/exportfs') {
+          exportfsCalls++
+          // The baseline runs; the change's reload and the reload of the
+          // restored file both fail to start — the restored file is unproven,
+          // so the operator is told, exactly as for a non-zero exit.
+          if (exportfsCalls === 1)
+            return { stdout: '', stderr: '', exitCode: 0 }
+          throw new Error('spawn /usr/sbin/exportfs EAGAIN')
+        }
+        return orig(command, args)
+      }
+      const res = await server!.inject({
+        method: 'POST',
+        url: '/v1/shares/nfs',
+        headers: { ...IDENTITY_HEADERS, 'content-type': 'application/json' },
+        payload: JSON.stringify({ path: '/srv/nfs/spawnfail', clients: [{ spec: '*', options: ['rw', 'sync'] }] }),
+      })
+      assert.equal(res.statusCode, 202)
+      const job = await waitForJob(server!, (res.json() as JobAccepted).job.id)
+      assert.equal(job.status, 'failed')
+      assert.equal(job.error?.message, 'spawn /usr/sbin/exportfs EAGAIN')
+      assert.equal(await readFile(exportsPath, 'utf8'), before, 'the failed write does not survive')
+      assert.equal(exportfsCalls, 3, 'baseline, the failed reload, and a reload of the restored file')
+      assert.match(job.progress ?? '', /\/etc\/exports was restored, but reloading it failed .*EAGAIN/)
+    })
+
     it('an export elsewhere that already fails the reload does not roll back a good change (node pass R3-D1)', async () => {
       const mock = (server! as unknown as { executor: MockExecutor }).executor
       const orig = mock.exec.bind(mock)
@@ -523,6 +613,54 @@ describe('nfs export routes', () => {
       assert.equal(res.statusCode, 404)
     })
 
+    // own.8: an unchanged save is no edit — the write would change no byte, so
+    // neither the baseline nor the reload has anything to do. Before the owner
+    // the route ran `exportfs -ra` twice for it.
+    it('a PUT carrying the clients the line already has completes with NO exportfs call and byte-identical file (own.8)', async () => {
+      const before = await readFile(exportsPath, 'utf8')
+      const mock = (server! as unknown as { executor: MockExecutor }).executor
+      const orig = mock.exec.bind(mock)
+      let exportfsCalls = 0
+      mock.exec = async (command: string, args: string[]) => {
+        if (command === '/usr/sbin/exportfs')
+          exportfsCalls++
+        return orig(command, args)
+      }
+      const res = await server!.inject({
+        method: 'PUT',
+        url: `/v1/shares/nfs/${enc('/srv/nfs/media')}`,
+        headers: { ...IDENTITY_HEADERS, 'content-type': 'application/json' },
+        payload: JSON.stringify({
+          clients: [
+            { spec: '192.168.1.0/24', options: ['rw', 'sync', 'no_subtree_check'] },
+            { spec: '10.0.0.5', options: ['ro', 'sync'] },
+          ],
+        }),
+      })
+      assert.equal(res.statusCode, 202)
+      const job = await waitForJob(server!, (res.json() as JobAccepted).job.id)
+      assert.equal(job.status, 'completed', job.error?.message ?? '')
+      assert.equal(exportfsCalls, 0, 'an unchanged save reloads nothing')
+      assert.equal(await readFile(exportsPath, 'utf8'), before, 'the bytes stay as they are')
+    })
+
+    // fold2 step 1 (reviewer R5): the PUT rewrites the client list only. Before
+    // the owner was handed the line's own spelling, a `/srv/a/` line addressed
+    // as `/srv/a` came back as `/srv/a ...` — the name moved without an ask.
+    it('a PUT changes the client list only: the name stays as the line spells it', async () => {
+      await writeFile(exportsPath, '/srv/nfs/media/ 10.0.0.5(ro)\n/srv/nfs/backups *(ro)\n')
+      const res = await server!.inject({
+        method: 'PUT',
+        url: `/v1/shares/nfs/${enc('/srv/nfs/media')}`,
+        headers: { ...IDENTITY_HEADERS, 'content-type': 'application/json' },
+        payload: JSON.stringify({ clients: [{ spec: '10.1.1.1', options: ['rw'] }] }),
+      })
+      assert.equal(res.statusCode, 202)
+      const job = await waitForJob(server!, (res.json() as JobAccepted).job.id)
+      assert.equal(job.status, 'completed', job.error?.message ?? '')
+      assert.equal(await readFile(exportsPath, 'utf8'), '/srv/nfs/media/ 10.1.1.1(rw)\n/srv/nfs/backups *(ro)\n')
+    })
+
     it('refuses a URL path the export-path rule refuses, before any lookup (cr.13 review)', async () => {
       for (const bad of ['/srv/a"b', '/srv/a\\b', '/srv/a#b']) {
         const res = await server!.inject({
@@ -575,6 +713,32 @@ describe('nfs export routes', () => {
       assert.equal(after, expected)
     })
 
+    // fold2 step 4 (reviewer R2): the DELETE is bound to the revision of every
+    // line it would remove. A hand edit between the confirmation and the
+    // resend answers STATE_CHANGED and removes nothing.
+    it('a DELETE whose line was edited after the confirmation answers STATE_CHANGED and removes nothing', async () => {
+      const before = await readFile(exportsPath, 'utf8')
+      const first = await server!.inject({
+        method: 'DELETE',
+        url: `/v1/shares/nfs/${enc('/srv/nfs/backups')}`,
+        headers: IDENTITY_HEADERS,
+      })
+      assert.equal(first.statusCode, 409)
+      const code = first.headers['x-anas-confirm-code'] as string
+      const edited = before.replace('*(ro,sync,no_subtree_check,root_squash)', '*(rw,sync,no_subtree_check,root_squash)')
+      assert.notEqual(edited, before, 'the fixture line was edited')
+      await writeFile(exportsPath, edited)
+      const res = await server!.inject({
+        method: 'DELETE',
+        url: `/v1/shares/nfs/${enc('/srv/nfs/backups')}`,
+        headers: { ...IDENTITY_HEADERS, 'x-anas-confirm': code },
+      })
+      assert.equal(res.statusCode, 409)
+      assert.equal(res.json().error.code, 'STATE_CHANGED')
+      assert.match(res.json().error.message, /changed since you confirmed/)
+      assert.equal(await readFile(exportsPath, 'utf8'), edited, 'the edited file is untouched')
+    })
+
     it('returns 404 for a path that is not exported', async () => {
       const res = await server!.inject({
         method: 'DELETE',
@@ -582,6 +746,52 @@ describe('nfs export routes', () => {
         headers: IDENTITY_HEADERS,
       })
       assert.equal(res.statusCode, 404)
+    })
+  })
+
+  // own.8: one key finds an export's entry, so a line written `/srv/nfs/slash/`
+  // is the export `/srv/nfs/slash`. The revision lookup used to compare the
+  // path as an exact string, so the PUT answered a bare 500 "not found".
+  describe('a trailing-slash line is the same export as its bare spelling', () => {
+    const SLASH_LINE = '/srv/nfs/slash/ *(rw,sync)'
+
+    beforeEach(async () => {
+      await writeFile(exportsPath, `${await readFile(exportsPath, 'utf8')}${SLASH_LINE}\n`)
+    })
+
+    it('a PUT addressed without the slash is accepted and its job completes', async () => {
+      const res = await server!.inject({
+        method: 'PUT',
+        url: `/v1/shares/nfs/${enc('/srv/nfs/slash')}`,
+        headers: { ...IDENTITY_HEADERS, 'content-type': 'application/json' },
+        payload: JSON.stringify({ clients: [{ spec: '172.16.0.0/12', options: ['rw', 'async'] }] }),
+      })
+      assert.equal(res.statusCode, 202)
+      const job = await waitForJob(server!, (res.json() as JobAccepted).job.id)
+      assert.equal(job.status, 'completed', job.error?.message ?? '')
+      const after = await readFile(exportsPath, 'utf8')
+      // fold2 step 1: the line keeps its own spelling; only the clients move.
+      assert.ok(after.includes('/srv/nfs/slash/ 172.16.0.0/12(rw,async)\n'), after)
+      assert.ok(!after.includes(SLASH_LINE), 'the entry was replaced, not duplicated')
+    })
+
+    it('a DELETE addressed the same way removes the line', async () => {
+      const first = await server!.inject({
+        method: 'DELETE',
+        url: `/v1/shares/nfs/${enc('/srv/nfs/slash')}`,
+        headers: IDENTITY_HEADERS,
+      })
+      assert.equal(first.statusCode, 409)
+      const code = first.headers['x-anas-confirm-code'] as string
+      const res = await server!.inject({
+        method: 'DELETE',
+        url: `/v1/shares/nfs/${enc('/srv/nfs/slash')}`,
+        headers: { ...IDENTITY_HEADERS, 'x-anas-confirm': code },
+      })
+      assert.equal(res.statusCode, 202)
+      const job = await waitForJob(server!, (res.json() as JobAccepted).job.id)
+      assert.equal(job.status, 'completed', job.error?.message ?? '')
+      assert.ok(!(await readFile(exportsPath, 'utf8')).includes('/srv/nfs/slash'), 'the line is gone')
     })
   })
 })

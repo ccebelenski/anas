@@ -155,24 +155,26 @@ export function hasExport(text: string, path: string): boolean {
 /** One export line for `path`: the 1-based line it starts on, its clients, and its bytes. */
 export interface ExportOnLine {
   line: number
+  /** The export name as the line spells it (`/srv/a` and `/srv/a/` name one path). */
+  path: string
   clients: NfsClient[]
   raw: string
 }
 
 /**
  * Every entry that exports `path`, with the line it starts on (1-based, the
- * number `grep -n` prints), that line's clients and its raw text. A folded
- * continuation entry counts ONCE, at the line it starts on — that is the line
- * the operator finds in the file. A trailing-slash spelling names the same
- * path (`sameConfigPath`), so `/srv/a` and `/srv/a/` are two lines for one
- * export.
+ * number `grep -n` prints), the path as that line spells it, its clients and
+ * its raw text. A folded continuation entry counts ONCE, at the line it starts
+ * on — that is the line the operator finds in the file. A trailing-slash
+ * spelling names the same path (`sameConfigPath`), so `/srv/a` and `/srv/a/`
+ * are two lines for one export.
  */
 export function exportsOnLines(text: string, path: string): ExportOnLine[] {
   const out: ExportOnLine[] = []
   let line = 1
   for (const entry of parseExportsDoc(text)) {
     if (entry.kind === 'export' && sameConfigPath(entry.path, path))
-      out.push({ line, clients: entry.clients, raw: entry.raw })
+      out.push({ line, path: entry.path, clients: entry.clients, raw: entry.raw })
     line += entry.raw.split('\n').length
   }
   return out
