@@ -586,7 +586,10 @@ export async function destroyPool(name: string): Promise<void> {
     `zpool list "$pool" >/dev/null 2>&1 || zpool import -f "$pool" 2>/dev/null || true`,
     // Now capture member device paths (may be partitions), then destroy.
     `devs=$(zpool status -PL "$pool" 2>/dev/null | grep -oE '/dev/[^ ]+' || true)`,
-    `zpool destroy -f "$pool" 2>/dev/null || true`,
+    // A pool is briefly "busy" right after it was created or read (seen on the
+    // node 2026-11-27: `zpool destroy -f` answered "pool is busy" and worked a
+    // few seconds later), so the destroy is tried again before it is given up.
+    `for i in 1 2 3 4 5 6 7 8 9 10; do zpool list "$pool" >/dev/null 2>&1 || break; zpool destroy -f "$pool" 2>/dev/null && break; sleep 2; done`,
     // A pool ANAS created or imported got its zfs-import@<pool>.service
     // enabled (issue #22); a raw destroy leaves that unit behind and it fails
     // at the next boot ("no such pool available"; cr3 node pass 2 found
@@ -605,6 +608,10 @@ export async function destroyPool(name: string): Promise<void> {
   catch {
     // best-effort — a leftover label just means fewer available disks next run
   }
+  // A pool that is still there is a leak into every spec that follows (its row
+  // moved the dataset tree under pvepool-ui's click, 2026-11-26): say so here.
+  if (await poolExists(name))
+    throw new Error(`destroyPool: pool '${name}' is still imported on the stunt node after ten destroy attempts`)
 }
 
 /**

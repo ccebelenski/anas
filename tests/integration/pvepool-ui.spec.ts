@@ -83,6 +83,10 @@ function dsRow(page: Page, grid: Locator, name: string): Locator {
  * until the parent is expanded).
  */
 async function expandRow(row: Locator): Promise<void> {
+  // Bring the row to the middle of the tree first: a row clipped at the edge
+  // of the visible area takes the click without toggling (seen 2026-11-26,
+  // when one more pool on the node pushed sysfix/ROOT to the fold).
+  await row.evaluate(el => el.scrollIntoView({ block: 'center' }))
   await row.locator('.x-tree-expander').first().click()
 }
 
