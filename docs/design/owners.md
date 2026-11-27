@@ -4,6 +4,12 @@
 
 Each fact has one owner (Principle 16). This section lists the owners that exist. An area that is not listed has no owner yet.
 
+### The boundary
+
+Only an owner reaches a file. `resource-boundary.test.ts` parses every production source of the daemon and reads what it imports through the three doors to a file on disk: the filesystem module, the config writer's operations and the per-file lock. A source may import them only when it is an owner, or when the name is on the test's exceptions list. That list is generated from the tree, holds every file that still reaches a resource itself, and only shrinks: an import that is not on it fails the suite, and so does an entry whose file no longer needs it. The count of entries, by family, is the work that remains.
+
+The test reads TypeScript only (the Perl helper `services/anas-acl-walk.pl` is outside it) and says nothing about commands: no boundary constrains which commands the executor runs.
+
 ### The standard config-file owner
 
 A file ANAS writes through the config writer has an owner, and every owner is an instance of one interface, `ConfigFileOwner` in `services/config-file-owner.ts`, made by `configFileOwner({ label, env, defaultPath })`:
