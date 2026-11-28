@@ -143,7 +143,14 @@ describe('the write-time duplicate backstop, reached with a second line added af
     assert.equal(lines.length, 2, `${verb}: the append made two lines`)
     assert.equal(job.status, 'failed', `${verb}: ${JSON.stringify(job)}`)
     assert.equal(job.error?.code, 'CONFLICT', `${verb}: ${JSON.stringify(job.error)}`)
-    assert.equal(job.error?.message, sentence(mp, lines), `${verb}: ${JSON.stringify(job.error)}`)
+    // The fixture's line is mounted, so disable and delete unmounted it before
+    // the refusal: the sentence names the unmount that already happened
+    // (own.9 fold, reviewer R3). put and enable never unmount. The base
+    // sentence's full stop makes way for the clause's `;` (fold2).
+    const unmountNote = verb === 'disable' || verb === 'delete'
+      ? `${sentence(mp, lines).slice(0, -1)}; '${mp}' was already unmounted by this job and stays unmounted`
+      : sentence(mp, lines)
+    assert.equal(job.error?.message, unmountNote, `${verb}: ${JSON.stringify(job.error)}`)
     // The refusal wrote nothing: the file keeps exactly the bytes after the append.
     assert.equal(await readFile(fstabPath, 'utf8'), appended, `${verb}: the refusal changed the file`)
   }

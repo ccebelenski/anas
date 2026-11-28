@@ -1002,6 +1002,9 @@ export async function iscsiMutationRoutes(server: FastifyInstance, opts: IscsiMu
         // deleted the namesake), and an image this job created is removed too
         // once its backstore is known gone (it used to be left behind).
         const made = { backstore: false, image: false }
+        // The boot-ordering step never fails the job (above); what it could not
+        // do is said in the result beside the LUN's own warnings.
+        const orderingWarnings: string[] = []
         try {
           if (req.kind === 'file' && size !== null) {
             updateProgress(`Creating sparse image ${backingPath}`)
@@ -1015,9 +1018,13 @@ export async function iscsiMutationRoutes(server: FastifyInstance, opts: IscsiMu
           // image's path — an empty disk with the right serial (live-proof F2).
           // Surgical, byte-identical when already present, never fatal.
           if (ahrPool) {
-            const added = await ensureAhrTargetOrdering(executor, fstabPath, ahrPool)
-            if (added)
+            const ordering = await ensureAhrTargetOrdering(executor, fstabPath, ahrPool)
+            if (ordering.code === 'added')
               updateProgress(`Ordered the mount of AHR pool '${ahrPool.name}' before the iSCSI restore service`)
+            else if (ordering.code === 'reload-failed')
+              orderingWarnings.push(`The boot-ordering options for pool '${ahrPool.name}' were written to its /etc/fstab line, but systemd did not reload (${ordering.reason}) — run 'systemctl daemon-reload'`)
+            else if (ordering.code === 'failed')
+              orderingWarnings.push(`The boot-ordering options for pool '${ahrPool.name}' could not be written to its /etc/fstab line (${ordering.reason}) — the iSCSI target may start before the pool is mounted after a reboot`)
           }
           const result = await addIscsiLun(
             { ...mutateOptions(updateProgress), onBackstoreCreated: () => { made.backstore = true } },
@@ -1027,7 +1034,7 @@ export async function iscsiMutationRoutes(server: FastifyInstance, opts: IscsiMu
             size,
             serial,
           )
-          return { ...result, warnings: lunAttributeWarnings(plugin) }
+          return { ...result, warnings: [...lunAttributeWarnings(plugin), ...orderingWarnings] }
         }
         catch (err) {
           const base = err instanceof Error ? err.message : String(err)

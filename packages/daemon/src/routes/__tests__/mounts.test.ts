@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify'
 import type { MountTestStages } from '../../services/mounts.js'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -2198,13 +2198,18 @@ describe('mount Disable / Remove stop an automount line\'s .automount unit (cr.1
     return h!.executor.calls.findIndex(c => c.command === command && c.args.length === args.length && c.args.every((a, i) => a === args[i]))
   }
 
-  /** The ladder this story adds: stop the automount, THEN daemon-reload. */
-  function assertStopThenReload(): void {
+  /**
+   * own.9 (operator ruling 2026-11-27): the write and daemon-reload are ONE
+   * act in the owner, and the automount stop follows it. Node ground truth:
+   * after the line is gone and systemd reloaded, the `.automount` unit is
+   * still active (LoadState=not-found) and `systemctl stop` still stops it.
+   */
+  function assertReloadThenStop(): void {
     const stop = callIndex(SYSTEMCTL, ['stop', AUTO_UNIT])
     const reload = callIndex(SYSTEMCTL, ['daemon-reload'])
-    assert.ok(stop !== -1, 'systemctl stop <unit>.automount ran')
     assert.ok(reload !== -1, 'daemon-reload ran')
-    assert.ok(stop < reload, `stop (call ${stop}) must come before daemon-reload (call ${reload})`)
+    assert.ok(stop !== -1, 'systemctl stop <unit>.automount ran')
+    assert.ok(reload < stop, `daemon-reload (call ${reload}) must come before stop (call ${stop})`)
     assert.ok(callIndex(SYSTEMD_ESCAPE, ['-p', '--suffix=automount', AUTO_MP]) < stop, 'the unit name came from systemd-escape')
   }
 
@@ -2218,33 +2223,33 @@ describe('mount Disable / Remove stop an automount line\'s .automount unit (cr.1
     h = undefined
   })
 
-  it('Disable of an armed automount: the line is parked, then the unit is stopped, then daemon-reload (R1-D1/D2)', async () => {
+  it('Disable of an armed automount: the line is parked, then daemon-reload, then the unit is stopped (R1-D1/D2)', async () => {
     h = await harness(AUTO_LINE, [ARMED])
     const job = await act('POST')
     assert.equal(job.status, 'completed', JSON.stringify(job.error))
     assert.deepEqual(job.result, { disabled: AUTO_MP })
-    assertStopThenReload()
+    assertReloadThenStop()
     assert.equal(fstabAtStop, `${PARKED_LINE}\n`, 'the fstab edit landed before the stop')
     assert.equal(await readFile(h.fstabPath, 'utf8'), `${PARKED_LINE}\n`)
     assert.ok(callIndex(UMOUNT, [AUTO_MP]) === -1, 'only the placeholder was there — nothing to umount')
   })
 
-  it('Disable of an armed AND mounted automount: umount, fstab edit, stop, daemon-reload', async () => {
+  it('Disable of an armed AND mounted automount: umount, fstab edit, daemon-reload, stop', async () => {
     h = await harness(AUTO_LINE, [ARMED_AND_MOUNTED, ARMED_AND_MOUNTED, ARMED_AND_MOUNTED, ARMED])
     const job = await act('POST')
     assert.equal(job.status, 'completed', JSON.stringify(job.error))
     const umount = callIndex(UMOUNT, [AUTO_MP])
     assert.ok(umount !== -1 && umount < callIndex(SYSTEMCTL, ['stop', AUTO_UNIT]), 'the real mount came off first')
-    assertStopThenReload()
+    assertReloadThenStop()
     assert.equal(fstabAtStop, `${PARKED_LINE}\n`)
   })
 
-  it('Remove of an armed automount: the line is dropped, then the unit is stopped, then daemon-reload (R1-D3)', async () => {
+  it('Remove of an armed automount: the line is dropped, then daemon-reload, then the unit is stopped (R1-D3)', async () => {
     h = await harness(AUTO_LINE, [ARMED])
     const job = await act('DELETE')
     assert.equal(job.status, 'completed', JSON.stringify(job.error))
     assert.deepEqual(job.result, { removed: AUTO_MP })
-    assertStopThenReload()
+    assertReloadThenStop()
     assert.equal(fstabAtStop, '', 'the line was already gone when the unit was stopped')
   })
 
@@ -2252,7 +2257,7 @@ describe('mount Disable / Remove stop an automount line\'s .automount unit (cr.1
     h = await harness(PARKED_LINE, [ARMED])
     const job = await act('DELETE')
     assert.equal(job.status, 'completed', JSON.stringify(job.error))
-    assertStopThenReload()
+    assertReloadThenStop()
   })
 
   it('repair: Disable of a cr.6-form line with a live automount parks it and stops the unit', async () => {
@@ -2260,7 +2265,7 @@ describe('mount Disable / Remove stop an automount line\'s .automount unit (cr.1
     const job = await act('POST')
     assert.equal(job.status, 'completed', JSON.stringify(job.error))
     assert.equal(await readFile(h.fstabPath, 'utf8'), `${PARKED_LINE}\n`)
-    assertStopThenReload()
+    assertReloadThenStop()
   })
 
   it('a unit the manager has not loaded (systemctl exit 5) is not armed: no warning', async () => {
@@ -2269,7 +2274,10 @@ describe('mount Disable / Remove stop an automount line\'s .automount unit (cr.1
     assert.equal(job.status, 'completed', JSON.stringify(job.error))
     assert.deepEqual(job.result, { disabled: AUTO_MP })
     assert.equal(await readFile(h.fstabPath, 'utf8'), `${PARKED_LINE}\n`, 'an already-parked line is left byte-identical')
-    assertStopThenReload()
+    // own.9: an already-disabled line writes nothing, so the owner runs NO
+    // reload; its parked unit is still stopped (the stop is the after-step).
+    assert.equal(callIndex(SYSTEMCTL, ['daemon-reload']), -1, 'a no-op write reloads nothing')
+    assert.ok(callIndex(SYSTEMCTL, ['stop', AUTO_UNIT]) !== -1, 'the parked unit is still stopped')
   })
 
   it('a failed stop on Disable is a warning on a COMPLETED job; the reload still runs', async () => {
@@ -2280,7 +2288,7 @@ describe('mount Disable / Remove stop an automount line\'s .automount unit (cr.1
     assert.equal(warnings.length, 1)
     assert.match(warnings[0], /Could not stop the automount unit for '\/mnt\/edit-auto'/)
     assert.ok(warnings[0].includes('Access denied'), warnings[0])
-    assertStopThenReload()
+    assertReloadThenStop()
     assert.equal(await readFile(h.fstabPath, 'utf8'), `${PARKED_LINE}\n`)
   })
 
@@ -2291,7 +2299,7 @@ describe('mount Disable / Remove stop an automount line\'s .automount unit (cr.1
     const warnings = (job.result as { removed: string, warnings?: string[] }).warnings ?? []
     assert.equal(warnings.length, 1)
     assert.match(warnings[0], /Could not stop the automount unit/)
-    assertStopThenReload()
+    assertReloadThenStop()
     assert.equal(await readFile(h.fstabPath, 'utf8'), '')
   })
 
@@ -2340,5 +2348,178 @@ describe('mount Disable / Remove stop an automount line\'s .automount unit (cr.1
     h = await harness(PARKED_LINE, [findmntJson([])])
     const det = await h.app.inject({ method: 'GET', url: `/v1/mounts/${enc(AUTO_MP)}`, headers: IDENTITY_HEADERS })
     assert.equal((det.json() as { data: MountDetail }).data.health.detail, 'Disabled in /etc/fstab — will not mount at boot.')
+  })
+})
+
+// ============================================================================
+// own.9 (operator ruling 2026-11-27) — a failed `systemctl daemon-reload`
+// after the line was written KEEPS the line (the config is the state), runs the
+// after-steps that need no systemd, and fails the job naming what survives.
+// ============================================================================
+
+describe('own.9 — a failed daemon-reload keeps the written line', () => {
+  let h: EditHarness | undefined
+
+  afterEach(async () => {
+    await h?.app.close()
+    await rm(h!.dir, { recursive: true, force: true })
+    h = undefined
+  })
+
+  function failReload(): void {
+    h!.executor.prependFixture({
+      command: SYSTEMCTL,
+      args: ['daemon-reload'],
+      result: { stdout: '', stderr: 'Failed to load /etc/fstab: bad option\n', exitCode: 1 },
+    })
+  }
+
+  async function done(res: Awaited<ReturnType<FastifyInstance['inject']>>): Promise<Job> {
+    assert.equal(res.statusCode, 202, res.payload)
+    return waitForJob(h!.app, (res.json() as { job: { id: string } }).job.id)
+  }
+
+  it('enable: the line is written, the job fails with the survivor sentence, the line stays', async () => {
+    h = await createEditServer(() => `10.0.0.9:/export ${NFS_MP()} nfs4 defaults,nofail,noauto,x-anas.disabled 0 0\n`, [findmntJson([])])
+    failReload()
+    const job = await done(await h.app.inject({
+      method: 'POST',
+      url: `/v1/mounts/${enc(NFS_MP())}/state`,
+      headers: { ...IDENTITY_HEADERS, 'content-type': 'application/json' },
+      payload: JSON.stringify({ action: 'enable' }),
+    }))
+    assert.equal(job.status, 'failed')
+    assert.equal(
+      job.error?.message,
+      `Mount enable '${NFS_MP()}' failed — Failed to load /etc/fstab: bad option; the line is written in ${h.fstabPath}; systemd's units are stale — run 'systemctl daemon-reload'; nothing was rolled back`,
+    )
+    assert.equal(await readFile(h.fstabPath, 'utf8'), `10.0.0.9:/export ${NFS_MP()} nfs4 defaults,nofail 0 0\n`, 'the enabled line stays')
+  })
+
+  it('remove: the line is gone, the after-steps run, the sentence says it was removed', async () => {
+    h = await createEditServer(() => `10.0.0.9:/export ${NFS_MP()} nfs4 defaults,nofail 0 0\n`, [findmntJson([])])
+    failReload()
+    const challenge = await h.app.inject({ method: 'DELETE', url: `/v1/mounts/${enc(NFS_MP())}`, headers: IDENTITY_HEADERS })
+    assert.equal(challenge.statusCode, 409, challenge.payload)
+    const job = await done(await h.app.inject({
+      method: 'DELETE',
+      url: `/v1/mounts/${enc(NFS_MP())}`,
+      headers: { ...IDENTITY_HEADERS, 'x-anas-confirm': challenge.headers['x-anas-confirm-code'] as string },
+    }))
+    assert.equal(job.status, 'failed')
+    assert.equal(
+      job.error?.message,
+      `Mount remove '${NFS_MP()}' failed — Failed to load /etc/fstab: bad option; the line is removed from ${h.fstabPath}; systemd's units are stale — run 'systemctl daemon-reload'; nothing was rolled back`,
+    )
+    assert.equal(await readFile(h.fstabPath, 'utf8'), '', 'the line stays removed')
+  })
+})
+
+// ============================================================================
+// own.9 fold (reviewer R3) — the disable and remove jobs unmount a mounted
+// line BEFORE they change it. When the owner then refuses having written
+// nothing, the failure must say the unmount already happened, never that
+// nothing was done.
+// ============================================================================
+
+describe('own.9 — a refusal after the job unmounted names the unmount', () => {
+  let h: EditHarness | undefined
+
+  afterEach(async () => {
+    await h?.app.close()
+    await rm(h!.dir, { recursive: true, force: true })
+    h = undefined
+  })
+
+  const LINE = (): string => `10.0.0.9:/export ${NFS_MP()} nfs4 defaults,nofail 0 0\n`
+
+  /**
+   * Rewrite the fstab the moment the job's own umount returns — the line moves
+   * under the job after the mount came off.
+   */
+  function editOnUmount(edit: (text: string) => string): void {
+    h!.executor.addFixture({
+      command: UMOUNT,
+      argsMatch: (args) => {
+        if (args.length === 1 && args[0] === NFS_MP())
+          writeFileSync(h!.fstabPath, edit(readFileSync(h!.fstabPath, 'utf8')))
+        return true
+      },
+      result: OK,
+    })
+  }
+
+  it('disable: the line is edited after the umount — STATE_CHANGED says the line was left and the unmount stands', async () => {
+    h = await createEditServer(LINE, [nfsTable('rw,relatime')])
+    editOnUmount(t => t.replace('defaults,nofail', 'defaults,nofail,noatime'))
+    const res = await h.app.inject({
+      method: 'POST',
+      url: `/v1/mounts/${enc(NFS_MP())}/state`,
+      headers: { ...IDENTITY_HEADERS, 'content-type': 'application/json' },
+      payload: JSON.stringify({ action: 'disable' }),
+    })
+    assert.equal(res.statusCode, 202, res.payload)
+    const job = await waitForJob(h.app, (res.json() as { job: { id: string } }).job.id)
+    assert.equal(job.status, 'failed')
+    assert.equal(job.error?.code, 'STATE_CHANGED')
+    assert.equal(
+      job.error?.message,
+      `Mount '${NFS_MP()}' changed while the job ran — its /etc/fstab line was left as it is; '${NFS_MP()}' was already unmounted by this job and stays unmounted. Reload and try again.`,
+    )
+    assert.equal(await readFile(h.fstabPath, 'utf8'), `10.0.0.9:/export ${NFS_MP()} nfs4 defaults,nofail,noatime 0 0\n`, 'the edit stands')
+  })
+
+  it('remove: a second line appears after the umount — the duplicate sentence names the unmount', async () => {
+    h = await createEditServer(LINE, [nfsTable('rw,relatime')])
+    editOnUmount(t => `${t}10.0.0.8:/x ${NFS_MP()}/ nfs defaults 0 0\n`)
+    const res = await confirmedDelete(h.app, `/v1/mounts/${enc(NFS_MP())}`)
+    assert.equal(res.statusCode, 202, res.payload)
+    const job = await waitForJob(h.app, (res.json() as { job: { id: string } }).job.id)
+    assert.equal(job.status, 'failed')
+    assert.equal(job.error?.code, 'CONFLICT')
+    assert.equal(
+      job.error?.message,
+      `${NFS_MP()} is on lines 1 and 2 of /etc/fstab. ANAS changes one line for a path. Remove the line you do not want, then try again; '${NFS_MP()}' was already unmounted by this job and stays unmounted`,
+    )
+  })
+})
+
+// ============================================================================
+// own.9 fold (reviewer R3) — for a REMOVE, a line that is already gone is the
+// goal state: the job completes and runs its after-steps, it does not fail.
+// ============================================================================
+
+describe('own.9 — a remove whose line is already gone is done', () => {
+  let h: EditHarness | undefined
+
+  afterEach(async () => {
+    await h?.app.close()
+    await rm(h!.dir, { recursive: true, force: true })
+    h = undefined
+  })
+
+  it('a mounted CIFS line vanishes after the umount: the job completes and removes the credentials file', async () => {
+    h = await createEditServer(
+      credsDir => `//10.0.0.9/media ${CIFS_MP()} cifs credentials=${join(credsDir, 'own.cred')},vers=3.1.1,nofail 0 0\n`,
+      [findmntJson([{ target: CIFS_MP(), source: '//10.0.0.9/media', fstype: 'cifs', options: 'rw' }])],
+    )
+    await mkdir(h.credsDir, { recursive: true, mode: 0o700 })
+    await writeFile(join(h.credsDir, 'own.cred'), 'username=u\npassword=p\n', { mode: 0o600 })
+    h.executor.addFixture({
+      command: UMOUNT,
+      argsMatch: (args) => {
+        if (args.length === 1 && args[0] === CIFS_MP())
+          writeFileSync(h!.fstabPath, '')
+        return true
+      },
+      result: OK,
+    })
+    const res = await confirmedDelete(h.app, `/v1/mounts/${enc(CIFS_MP())}`)
+    assert.equal(res.statusCode, 202, res.payload)
+    const job = await waitForJob(h.app, (res.json() as { job: { id: string } }).job.id)
+    assert.equal(job.status, 'completed', JSON.stringify(job.error))
+    assert.deepEqual(job.result, { removed: CIFS_MP() })
+    assert.deepEqual(await readdir(h.credsDir), [], 'the unreferenced credentials file is gone')
+    assert.equal(await readFile(h.fstabPath, 'utf8'), '')
   })
 })

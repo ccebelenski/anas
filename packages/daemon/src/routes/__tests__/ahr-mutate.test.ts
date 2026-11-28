@@ -151,6 +151,28 @@ describe('AHR mutation routes — validation & 404s (stock dev mock)', () => {
     assert.equal(mountCall!.fdPaths?.[0], newMp, 'the inherited fd resolves to the new mountpoint directory')
   })
 
+  it('PUT /v1/ahr/:name/mountpoint — a failed daemon-reload COMPLETES the job with the warning in its result (2026-11-27)', async () => {
+    const newMp = join(dir, 'mnt', 'newhome')
+    const mock = (server as unknown as { executor: MockExecutor }).executor
+    mock.prependFixture({ command: '/usr/bin/systemctl', args: ['daemon-reload'], result: { stdout: '', stderr: 'injected reload failure', exitCode: 1 } })
+    const payload = JSON.stringify({ mountpoint: newMp })
+    const first = await server.inject({ method: 'PUT', url: '/v1/ahr/ahr0/mountpoint', headers: JSON_HEADERS, payload })
+    assert.equal(first.statusCode, 409, first.body)
+    const code = first.headers['x-anas-confirm-code'] as string
+    const res = await server.inject({ method: 'PUT', url: '/v1/ahr/ahr0/mountpoint', headers: { ...JSON_HEADERS, 'x-anas-confirm': code }, payload })
+    assert.equal(res.statusCode, 202, res.body)
+    const job = await waitForJob(server, res.json().job.id)
+    // The move COMPLETED (the pool is mounted at the new path); only systemd
+    // is stale, and the result carries that fact as a warning.
+    assert.equal(job.status, 'completed', JSON.stringify(job.error))
+    const result = job.result as { mountpoint: string, reload?: unknown, warnings?: string[] }
+    assert.equal(result.mountpoint, newMp)
+    assert.equal('reload' in result, false, 'the service\'s internal reload fact never rides the body')
+    assert.deepEqual(result.warnings, [
+      `systemd did not reload after the /etc/fstab line of pool 'ahr0' was moved to '${newMp}' in ${process.env.ANAS_FSTAB_PATH} (injected reload failure) — run 'systemctl daemon-reload'`,
+    ])
+  })
+
   it('POST /v1/ahr — 409 CONFLICT when the pool name already exists', async () => {
     const res = await server.inject({ method: 'POST', url: '/v1/ahr', headers: JSON_HEADERS, payload: JSON.stringify({ name: 'ahr0', tier: 'ahr1', disks: ['ata-x'] }) })
     assert.equal(res.statusCode, 409)
@@ -193,7 +215,43 @@ describe('AHR mutation routes — validation & 404s (stock dev mock)', () => {
     assert.equal(second.statusCode, 202)
     const job = await waitForJob(server, second.json().job.id)
     assert.equal(job.status, 'completed', JSON.stringify(job.error))
+    // The service's internal reload fact is not part of the job's body.
     assert.deepEqual(job.result, { destroyed: 'ahr0' })
+  })
+
+  it('DELETE /v1/ahr/:name — a failed daemon-reload COMPLETES the job: the result and its pvremove warning survive, and the reload joins the warnings (2026-11-27)', async () => {
+    // The pool's own line in the temp fstab: the destroy removes it and the
+    // owner's reload is the one that fails.
+    await writeFile(process.env.ANAS_FSTAB_PATH!, `/dev/ahr0/ahr0-vol ${join(dir, 'mnt', 'ahr0')} btrfs nofail 0 0\n`)
+    const mock = (server as unknown as { executor: MockExecutor }).executor
+    mock.prependFixture({ command: '/usr/bin/systemctl', args: ['daemon-reload'], result: { stdout: '', stderr: 'injected reload failure', exitCode: 1 } })
+    // cr4: the `pvs` read after vgremove fails, so the destroy SKIPS pvremove
+    // and carries the warning — the exact fact the old throw dropped when the
+    // reload failed.
+    const exec = mock as unknown as { exec: (c: string, a: string[], o?: unknown) => Promise<unknown> }
+    const realExec = exec.exec.bind(mock)
+    exec.exec = async (c: string, a: string[], o?: unknown) => {
+      const r = await realExec(c, a, o)
+      if (c === '/usr/sbin/vgremove')
+        mock.prependFixture({ command: '/usr/sbin/pvs', args: PVS_ARGS, result: { stdout: '', stderr: 'injected pvs failure', exitCode: 5 } })
+      return r
+    }
+    const first = await server.inject({ method: 'DELETE', url: '/v1/ahr/ahr0', headers: IDENTITY_HEADERS })
+    const code = first.headers['x-anas-confirm-code'] as string
+    const second = await server.inject({ method: 'DELETE', url: '/v1/ahr/ahr0', headers: { ...IDENTITY_HEADERS, 'x-anas-confirm': code } })
+    assert.equal(second.statusCode, 202)
+    const job = await waitForJob(server, second.json().job.id)
+    assert.equal(job.status, 'completed', JSON.stringify(job.error))
+    const result = job.result as { destroyed: string, pvRemoveSkipped?: string[], warnings?: string[] }
+    assert.equal(result.destroyed, 'ahr0')
+    assert.ok((result.pvRemoveSkipped ?? []).length > 0, JSON.stringify(result))
+    assert.ok(result.warnings?.some(w => w.includes('Run `pvs` to list any that remain, and `pvremove <device>` each')), JSON.stringify(result.warnings))
+    assert.ok(
+      result.warnings?.includes(`systemd did not reload after the pool's /etc/fstab lines were removed from ${process.env.ANAS_FSTAB_PATH} (injected reload failure) — run 'systemctl daemon-reload'`),
+      JSON.stringify(result.warnings),
+    )
+    // The teardown really ran (nothing was rolled back or stopped at the reload).
+    assert.ok(mock.calls.some(c => c.command === '/usr/sbin/sgdisk' && c.args[0] === '--zap-all'), 'the disk scrub ran')
   })
 
   it('POST /v1/ahr/:name/scrub — 404 unknown; 202 + completing job for ahr0 (no confirm)', async () => {

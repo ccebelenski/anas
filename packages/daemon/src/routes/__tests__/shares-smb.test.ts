@@ -1449,6 +1449,31 @@ describe('SMB self-service (smbsvc.1 slice 1)', () => {
     assert.ok(mountCalls.length <= 2, 'no mount storm on repeat enables')
   })
 
+  it('a daemon-reload that fails after the @snapshots line is written is a job WARNING, never a failed job (ruling 2026-11-27)', async () => {
+    const s = startSelfService(AHR_SHARE_CONF, { ahr: {} })
+    const mock = (s as unknown as { executor: MockExecutor }).executor
+    // Registered AHEAD of the harness's blanket daemon-reload success: the
+    // fstab owner's own reload (the @snapshots line) is the one that fails.
+    mock.prependFixture({ command: '/usr/bin/systemctl', args: ['daemon-reload'], result: { stdout: '', stderr: 'injected reload failure', exitCode: 1 } })
+    const res = await s.inject({
+      method: 'PUT',
+      url: '/v1/shares/smb/media',
+      headers: { ...IDENTITY_HEADERS, 'content-type': 'application/json' },
+      payload: JSON.stringify({ previousVersions: { enabled: true } }),
+    })
+    assert.equal(res.statusCode, 202)
+    const job = await waitForJob(s, (res.json() as JobAccepted).job.id)
+    assert.equal(job.status, 'completed', JSON.stringify(job.error))
+    // The line is in fstab and the mount went ahead — the operator ruling.
+    const fstab = readFileSync(fstabPath!, 'utf8')
+    assert.ok(fstab.split('\n').includes(`/dev/ahr0/ahr0-vol ${snapMp} btrfs ro,nofail,subvol=@snapshots 0 0`), fstab)
+    assert.ok(mock.calls.some(c => c.command === MOUNT_BIN && c.fdPaths?.[0] === snapMp), 'the snapshots mount still ran')
+    // The warning reaches the job result — the channel the job already has.
+    assert.deepEqual((job.result as { warnings?: string[] }).warnings, [
+      `The Previous Versions snapshots mount at '${snapMp}' is mounted and its line is written in ${fstabPath}, but systemd did not reload (injected reload failure) — run 'systemctl daemon-reload'`,
+    ], JSON.stringify(job.result))
+  })
+
   it(`enable on a FLAT-layout AHR pool is refused: "pool 'ahr0' predates the snapshot layout…"`, async () => {
     const s = startSelfService(AHR_SHARE_CONF, { ahr: { subvol: 'subvolid=5,subvol=/' } })
     const res = await s.inject({

@@ -1290,6 +1290,74 @@ describe('the iSCSI mutation routes — every gate before the job', () => {
       assert.ok(create!.args.join(' ').includes(`file_or_dev=${join(mountDir, 'ahrimg.raw')}`))
     })
 
+    it('an ordering write that cannot happen is a WARNING in the job result, never silent (own.9 b)', async () => {
+      // Same world as the AHR file-backing test above: the pool's mountpoint is
+      // a real temp directory, the fstab a temp file the job may edit.
+      const mountDir = join(dir, 'ahr0warn')
+      await mkdir(mountDir, { recursive: true })
+      const warnFstab = join(dir, 'fstab-warn')
+      process.env.ANAS_FSTAB_PATH = warnFstab
+      const seed = `/dev/ahr0/ahr0-vol ${mountDir} btrfs nofail 0 0\n`
+      await writeFile(warnFstab, seed)
+      // `.bak` a DIRECTORY: the fstab writer's recovery copy cannot be written,
+      // so the ordering edit is refused before a byte changes — the failure the
+      // old boolean answer swallowed as "nothing needed".
+      await mkdir(`${warnFstab}.bak`)
+      await serveAnas()
+      const mock = mockOf()
+      mock.clearFixtures()
+      const lsblk = JSON.parse(mockFixtures.ahrLsblk().stdout) as { blockdevices: LsblkNode[] }
+      const pointMounts = (nodes: LsblkNode[]): void => {
+        for (const n of nodes) {
+          if (n.type === 'lvm')
+            n.mountpoint = mountDir
+          if (n.children)
+            pointMounts(n.children)
+        }
+      }
+      pointMounts(lsblk.blockdevices)
+      mock.addFixture({ command: TARGETCLI, result: { stdout: '', stderr: '', exitCode: 0 } })
+      mock.addFixture({ command: '/usr/bin/cat', args: MDSTAT_CAT_ARGS, result: mockFixtures.ahrMdstat() })
+      mock.addFixture({ command: '/usr/sbin/mdadm', args: mdadmDetailExportArgs('/dev/md127'), result: mockFixtures.ahrMdadmExportR1() })
+      mock.addFixture({ command: '/usr/sbin/mdadm', args: mdadmDetailExportArgs('/dev/md126'), result: mockFixtures.ahrMdadmExportR2() })
+      mock.addFixture({ command: '/usr/bin/lsblk', args: AHR_LSBLK_ARGS, result: { stdout: JSON.stringify(lsblk), stderr: '', exitCode: 0 } })
+      mock.addFixture({ command: '/usr/bin/ls', args: ['-la', '/dev/disk/by-id/'], result: mockFixtures.diskByIdListing() })
+      mock.addFixture({ command: '/usr/sbin/vgs', args: VGS_ARGS, result: mockFixtures.ahrVgs() })
+      mock.addFixture({ command: '/usr/sbin/lvs', args: LVS_ARGS, result: mockFixtures.ahrLvs() })
+      mock.addFixture({ command: '/usr/sbin/pvs', args: PVS_ARGS, result: mockFixtures.ahrPvs() })
+      mock.addFixture({ command: '/usr/bin/findmnt', args: AHR_FINDMNT_ARGS, result: {
+        stdout: JSON.stringify({ filesystems: [{ target: mountDir, source: '/dev/mapper/ahr0-ahr0--vol', fstype: 'btrfs', options: 'rw,relatime,subvolid=5,subvol=/' }] }),
+        stderr: '',
+        exitCode: 0,
+      } })
+      mock.addFixture({ command: '/usr/bin/findmnt', args: ['--json'], result: {
+        stdout: JSON.stringify({ filesystems: [{ target: mountDir, source: '/dev/mapper/ahr0-ahr0--vol', fstype: 'btrfs', options: 'rw,relatime,subvolid=5,subvol=/' }] }),
+        stderr: '',
+        exitCode: 0,
+      } })
+
+      const res = await call('POST', `${targetUrl()}/luns`, {
+        name: 'ahrwarn',
+        kind: 'file',
+        backing: 'ahr0',
+        size: 1024 * 1024,
+      })
+      assert.equal(res.statusCode, 202)
+      const job = await waitForJob(res.body.job!.id)
+      // The ordering is never fatal to the caller's job: the image is made.
+      assert.equal(job.status, 'completed', JSON.stringify(job.error))
+      assert.equal((await stat(join(mountDir, 'ahrwarn.raw'))).size, 1024 * 1024)
+      // The failure reaches the job result, in the ruled words.
+      const warnings = (job.result as { warnings?: string[] }).warnings ?? []
+      assert.ok(
+        warnings.some(w => w.startsWith(`The boot-ordering options for pool 'ahr0' could not be written to its /etc/fstab line (`)
+          && w.endsWith(`) — the iSCSI target may start before the pool is mounted after a reboot`)),
+        JSON.stringify(warnings),
+      )
+      // The refusal happened before the edit: the line is byte-identical.
+      assert.equal(readFileSync(warnFstab, 'utf8'), seed)
+    })
+
     it('refuses an UNMOUNTED AHR pool name before the job — naming it, saying to mount it', async () => {
       process.env.ANAS_FSTAB_PATH = join(dir, 'fstab')
       await writeFile(join(dir, 'fstab'), '')

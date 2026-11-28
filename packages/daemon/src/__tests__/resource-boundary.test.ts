@@ -72,6 +72,7 @@ const OWNERS: readonly string[] = [
   'services/file-lock.ts', // the per-file lock
   'services/config-file-owner.ts', // the standard config-file owner
   'services/exports-owner.ts', // the /etc/exports owner: its one writer and its reload
+  'services/fstab-owner.ts', // the /etc/fstab owner: its one writer, its reload and its backup scrub
   'services/smb-conf-file.ts', // the smb.conf owner: Samba's candidate check writes a private temp
 ]
 
@@ -100,7 +101,7 @@ const EXCEPTIONS: Exception[] = [
   { file: 'routes/cloud.ts', family: 'unclassified', fs: ['access', 'constants'], writer: [], lock: [] },
   { file: 'routes/dashboard.ts', family: 'source', fs: ['readFile'], writer: [], lock: [] },
   { file: 'routes/fs.ts', family: 'unclassified', fs: ['readdir', 'realpath', 'stat'], writer: [], lock: [] },
-  { file: 'routes/mounts.ts', family: 'config-file', fs: ['readFile', 'readdir', 'rm'], writer: ['editConfig', 'writeFileAtomic'], lock: ['withFileLock'] },
+  { file: 'routes/mounts.ts', family: 'config-file', fs: ['readFile', 'readdir', 'rm'], writer: [], lock: [] },
   { file: 'routes/replication-remotes.ts', family: 'anas-store', fs: ['readFile', 'rm'], writer: ['writeFileAtomic'], lock: [] },
   { file: 'routes/replication-tasks.ts', family: 'task-unit', fs: ['readFile'], writer: [], lock: [] },
   { file: 'routes/share-identity.ts', family: 'source', fs: ['access', 'constants'], writer: ['readConfig'], lock: [] },
@@ -109,8 +110,7 @@ const EXCEPTIONS: Exception[] = [
   { file: 'services/access-walk.ts', family: 'unclassified', fs: ['lstat'], writer: [], lock: [] },
   { file: 'services/access.ts', family: 'unclassified', fs: ['access', 'constants', 'lstat', 'open', 'readFile', 'readlink'], writer: [], lock: [] },
   { file: 'services/ahr-boot-scan.ts', family: 'config-file', fs: ['readFile'], writer: [], lock: [] },
-  { file: 'services/ahr-create.ts', family: 'config-file', fs: [], writer: ['editConfig'], lock: [] },
-  { file: 'services/ahr-destroy.ts', family: 'config-file', fs: [], writer: ['editConfig', 'readConfig'], lock: [] },
+  { file: 'services/ahr-destroy.ts', family: 'config-file', fs: [], writer: ['readConfig'], lock: [] },
   { file: 'services/ahr-identity.ts', family: 'config-file', fs: [], writer: ['readConfig'], lock: [] },
   { file: 'services/ahr-intent.ts', family: 'anas-store', fs: ['mkdir', 'readFile', 'readdir', 'rm'], writer: ['writeFileAtomic'], lock: ['withFileLock'] },
   { file: 'services/ahr-mdadm-conf.ts', family: 'config-file', fs: ['lstat', 'realpath'], writer: ['editConfig', 'readConfig'], lock: [] },
@@ -139,7 +139,6 @@ const EXCEPTIONS: Exception[] = [
   { file: 'services/scrub-schedules.ts', family: 'task-unit', fs: ['readFile'], writer: [], lock: [] },
   { file: 'services/selfheal-io.ts', family: 'unclassified', fs: ['mkdir', 'mkdtemp', 'readFile', 'rm', 'writeFile'], writer: [], lock: [] },
   { file: 'services/selfheal-repair.ts', family: 'unclassified', fs: ['readdir', 'stat'], writer: [], lock: [] },
-  { file: 'services/share-selfservice.ts', family: 'config-file', fs: [], writer: ['editConfig'], lock: [] },
   { file: 'services/snapshot-schedule-units.ts', family: 'task-unit', fs: ['readFile', 'stat', 'writeFile'], writer: [], lock: [] },
   { file: 'services/systemd-unit-store.ts', family: 'task-unit', fs: ['readFile', 'readdir', 'unlink'], writer: [], lock: [] },
   { file: 'services/task-units.ts', family: 'task-unit', fs: ['readFile', 'readdir', 'stat', 'unlink'], writer: ['writeFileAtomic'], lock: [] },
@@ -340,7 +339,7 @@ describe('the resource boundary: only an owner reaches a file', () => {
     const left: Record<string, number> = {}
     for (const e of EXCEPTIONS)
       left[e.family] = (left[e.family] ?? 0) + 1
-    assert.deepEqual(left, { 'unclassified': 26, 'source': 9, 'config-file': 9, 'anas-store': 6, 'task-unit': 9 })
+    assert.deepEqual(left, { 'unclassified': 26, 'source': 9, 'config-file': 7, 'anas-store': 6, 'task-unit': 9 })
   })
 
   it('every name the config writer exports is an operation unless it is listed as free', () => {

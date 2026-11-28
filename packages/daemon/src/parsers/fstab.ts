@@ -188,6 +188,34 @@ export function hasMount(text: string, mountpoint: string): boolean {
   return mountLine(text, mountpoint) !== undefined
 }
 
+/** One entry line for a mountpoint: its 1-based line number, its exact text, and the entry. */
+export interface MountLineEntry {
+  /** 1-based, the number `grep -n` prints. */
+  line: number
+  /** The line's exact text. */
+  raw: string
+  entry: MountEntry
+}
+
+/**
+ * Every entry line for `mountpoint`, in file order — a DISABLED line counts
+ * too, because the enable/disable/remove verbs act on it like any entry. A
+ * trailing-slash spelling names the same mountpoint (`sameConfigPath`), so it
+ * comes back as one mountpoint's lines. This is the ONE scan for a mountpoint
+ * (own.9): the owner's item revision, `linesFor`'s numbers and the first-line
+ * finder all come from it, so no caller derives a second time.
+ */
+export function mountLines(text: string, mountpoint: string): MountLineEntry[] {
+  const out: MountLineEntry[] = []
+  let line = 0
+  for (const entry of parseFstabDoc(text)) {
+    line++
+    if (entry.kind === 'entry' && sameConfigPath(entry.entry.mountpoint, mountpoint))
+      out.push({ line, raw: entry.raw, entry: entry.entry })
+  }
+  return out
+}
+
 /**
  * The line numbers (1-based, the number `grep -n` prints) of every entry line
  * for `mountpoint` — a DISABLED line counts too, because the enable/disable/
@@ -199,14 +227,7 @@ export function hasMount(text: string, mountpoint: string): boolean {
  * two lines for one mount.
  */
 export function linesFor(text: string, mountpoint: string): number[] {
-  const out: number[] = []
-  let line = 0
-  for (const entry of parseFstabDoc(text)) {
-    line++
-    if (entry.kind === 'entry' && sameConfigPath(entry.entry.mountpoint, mountpoint))
-      out.push(line)
-  }
-  return out
+  return mountLines(text, mountpoint).map(found => found.line)
 }
 
 /**

@@ -164,15 +164,20 @@ export function ahrPoolLine(text: string, name: string): MountEntry | undefined 
 }
 
 /**
- * The line that STANDS FOR the pool in `text` at `mountpoint`: the first line
- * that is not the `@snapshots` line and either names `mountpoint` (the exact
- * spelling the caller read) or is the pool's own line — so an unmounted or
- * hand-edited pool (one written by `UUID=`) still matches. The two
- * alternatives are tested in FILE ORDER, not own-line-first: a line at the
- * mountpoint above the pool's own line answers first, as it always has.
+ * The line that STANDS FOR the pool in `text` at `mountpoint`: the pool's OWN
+ * line ({@link isAhrPoolOwnLine}) wherever it sits in the file, else the first
+ * line that is not the `@snapshots` line and names `mountpoint` (the exact
+ * spelling the caller read) — so an unmounted or hand-edited pool (one written
+ * by `UUID=`) still matches. The own line WINS: a foreign line that merely
+ * shares the mountpoint answers only when the pool has no own line at all
+ * (own.9 b fold 2, review3 T2 — before, file order let such a line answer in
+ * the pool's place, and a mountpoint change then left the volume on two
+ * lines).
  */
 export function ahrPoolLineAt(text: string, name: string, mountpoint: string): MountEntry | undefined {
-  return parseFstab(text).find(e => !isAhrSnapshotsLine(e) && (e.mountpoint === mountpoint || isAhrPoolOwnLine(e, name)))
+  const entries = parseFstab(text)
+  return entries.find(e => isAhrPoolOwnLine(e, name))
+    ?? entries.find(e => !isAhrSnapshotsLine(e) && e.mountpoint === mountpoint)
 }
 
 /**

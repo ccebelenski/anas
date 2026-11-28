@@ -4,9 +4,12 @@ import type { MdadmArrayPin } from '../parsers/mdadm-conf.js'
 import type { AhrBandSlice } from './ahr-geometry.js'
 import type { AhrLayoutDisk } from './ahr-layout.js'
 import type { DiskIdentityCache } from './disk-identity-cache.js'
+import type { FstabEdit, MountChange, ReloadReport } from './fstab-owner.js'
 import { join } from 'node:path'
-import { addMount, addMountOption, addNewMount, removeMount } from '../parsers/fstab.js'
+import { sameConfigPath } from '@anas/shared'
+import { addMount, mountAlreadyInFstab, removeMount } from '../parsers/fstab.js'
 import { mdadmDetailExportArgs, parseMdadmDetailExport } from '../parsers/mdadm-detail.js'
+import { GuardRefusalError } from '../safety/guard.js'
 import { ROLLED_BACK_MARKER } from './ahr-create-status.js'
 import { destroyAhrPool } from './ahr-destroy.js'
 import { requireComposableNow } from './ahr-disk-recheck.js'
@@ -20,8 +23,10 @@ import { foreignProgramHook, foreignProgramRefusal, installProgramHook, pinArray
 import { ahrLvPath, ahrMountBase } from './ahr-paths.js'
 import { SUBVOL_DATA, SUBVOL_SNAPSHOTS } from './ahr-snapshots.js'
 import { isAhrMountReadOnly } from './ahr-topology.js'
-import { editConfig } from './config-writer.js'
+import { duplicateKeyRefusal } from './config-duplicates.js'
 import { fstabFile } from './fstab-file.js'
+import { fstabMounts, mountItemFor } from './fstab-owner.js'
+import { mountChangeError, withUnmountClause } from './mount-change-error.js'
 import { createMountpointThroughOpenedParent, mountThroughOpenedDir } from './mounts.js'
 import { pveNotify } from './pve-notify.js'
 import { UDEVADM, UDEVADM_SETTLE_BUDGET_MS, udevSettleArgs } from './udev-settle.js'
@@ -63,7 +68,6 @@ const LVCREATE = '/usr/sbin/lvcreate'
 const MKFS_BTRFS = '/usr/sbin/mkfs.btrfs'
 const BTRFS = '/usr/bin/btrfs'
 const UPDATE_INITRAMFS = '/usr/sbin/update-initramfs'
-const SYSTEMCTL = '/usr/bin/systemctl'
 const UMOUNT = '/usr/bin/umount'
 
 const WHITESPACE_RE = /\s+/
@@ -154,40 +158,72 @@ export async function clearGhostMdSignatures(
  * so this is safe on the second, third and hundredth LUN, and a pool that
  * predates the device-timeout gains it the next time a LUN lands on it.
  *
- * Returns whether the file changed. Never throws: a pool with no fstab line
- * (someone mounts it by hand) simply gets nothing, and adding a LUN must not
- * fail over a boot-ordering nicety.
+ * Answers ONE code per outcome (own.9 b) and NEVER throws: a pool with no
+ * fstab line (someone mounts it by hand) answers `no-line`; a write, a backup
+ * or a reload that failed answers `failed`/`reload-failed` with the reason.
+ * The old boolean could not tell "already there" from "the write failed", and
+ * its `catch` reported a broken write as "nothing needed". The caller's job is
+ * still never failed by this (`the ordering it establishes is for the NEXT
+ * boot anyway`) — it says the failure in its own result or progress instead.
  */
+export type AhrTargetOrdering
+  = | { code: 'added' }
+    | { code: 'present' }
+    | { code: 'no-line' }
+    | { code: 'reload-failed', reason: string }
+    | { code: 'failed', reason: string }
+
+/** The owner's failure answer as the words a caller prints inside its own sentence. */
+function orderingFailureReason(change: MountChange): string {
+  switch (change.code) {
+    case 'conflict':
+      return 'the file changed on disk while the write was pending'
+    case 'backup-failed':
+      return `its backup ${change.backup} could not be written (${change.reason})`
+    case 'write-failed':
+      return change.reason
+    case 'unreadable':
+      return `${change.path} could not be read (${change.reason})`
+    case 'duplicated':
+      return `the mountpoint is on more than one /etc/fstab line (${change.lines.join(', ')})`
+    case 'changed':
+      return 'the line changed on disk while the write was pending'
+    case 'exists':
+      return 'the line is already there in a form this add does not expect'
+    default:
+      return `the fstab owner answered '${change.code}'`
+  }
+}
+
 export async function ensureAhrTargetOrdering(
   executor: CommandExecutor,
   fstabPath: string,
   pool: { name: string, mountpoint: string },
-): Promise<boolean> {
-  let changed = false
-  try {
-    await editConfig(fstabPath, (current) => {
-      // cr3 AHR-CORE-M3: never the @snapshots line, which shares the LV spec.
-      const existing = ahrPoolLineAt(current, pool.name, pool.mountpoint)
-      if (!existing)
-        return current
-      // Two tokens, each added idempotently: the ordering edge (iscsi.8) and the
-      // bound on how long an absent device holds the boot (O3). Order matches the
-      // create-time entry — `before=` then `device-timeout=`.
-      const withOrdering = addMountOption(current, existing.mountpoint, AHR_ISCSI_ORDERING_OPTION)
-      const next = addMountOption(withOrdering, existing.mountpoint, AHR_ISCSI_DEVICE_TIMEOUT_OPTION)
-      changed = next !== current
-      return next
-    })
-    // The fstab generator owns the mount unit; a reload is how a changed line
-    // becomes a changed unit without a reboot. Only on a real change, and never
-    // fatal — the ordering it establishes is for the NEXT boot anyway.
-    if (changed)
-      await executor.exec(SYSTEMCTL, ['daemon-reload'])
-  }
-  catch {
-    return false
-  }
-  return changed
+): Promise<AhrTargetOrdering> {
+  // The pool's line is found by mountpoint OR by LV spec, the same pair
+  // `changeAhrMountpoint` uses, so an unmounted or hand-edited pool is still
+  // matched. cr3 AHR-CORE-M3: never the @snapshots line, which shares the spec.
+  const read = await fstabFile.read(fstabPath)
+  if (read.code === 'unreadable')
+    return { code: 'failed', reason: `${read.path} could not be read (${read.reason})` }
+  const existing = read.code === 'ok' ? ahrPoolLineAt(read.text, pool.name, pool.mountpoint) : undefined
+  if (existing === undefined)
+    return { code: 'no-line' }
+  // Two tokens, each added idempotently (the owner's `addOptions`): the
+  // ordering edge (iscsi.8) and the bound on how long an absent device holds the
+  // boot (O3), in create-time order — `before=` then `device-timeout=`. The
+  // owner reloads systemd after a write that changed the file: the fstab
+  // generator owns the mount unit, and the reload is how a changed line becomes
+  // a changed unit without a reboot.
+  const change = await fstabMounts.addOptions(executor, fstabPath, existing.mountpoint, [AHR_ISCSI_ORDERING_OPTION, AHR_ISCSI_DEVICE_TIMEOUT_OPTION])
+  if (change.code === 'unchanged')
+    return { code: 'present' }
+  if (change.code === 'written')
+    return change.reload.ok ? { code: 'added' } : { code: 'reload-failed', reason: change.reload.message }
+  // The line went away between the read and the writer's lock.
+  if (change.code === 'absent')
+    return { code: 'no-line' }
+  return { code: 'failed', reason: orderingFailureReason(change) }
 }
 
 /** One disk as the create planned it — the rollback's list of what to scrub. */
@@ -240,7 +276,7 @@ async function executeCreate(
   updateProgress: (message: string) => void,
   opts: AhrCreateOptions,
   ledger: CreateLedger,
-): Promise<{ created: string, mountpoint: string, arrays: string[] }> {
+): Promise<{ created: string, mountpoint: string, arrays: string[], reload: ReloadReport }> {
   const { name, tier } = spec
   const layout = planFreshLayout(spec.disks, tier)
   const protectedBands = layout.bands.filter(b => b.protected)
@@ -441,9 +477,18 @@ async function executeCreate(
   // --- Mountpoint + fstab persistence + mount (subvol=@data) -------------------
   updateProgress(`Mounting at ${mountpoint}`)
   const written = ahrFstabEntry(name, mountpoint, true)
-  await editConfig(opts.fstabPath, current => addNewMount(current, written))
+  // The owner writes the line and reloads systemd as one act (own.9). A reload
+  // that failed does NOT stop the create (operator ruling 2026-11-27): the
+  // line is written, the mount below goes ahead, and the caller says what is
+  // stale once the pool is mounted.
+  const change = await fstabMounts.create(executor, opts.fstabPath, written)
+  if (change.code !== 'written') {
+    const failed = mountChangeError(change, { mountpoint, fstabPath: opts.fstabPath })
+    if (failed !== null)
+      throw failed
+    throw new Error(`the /etc/fstab owner answered '${change.code}' to the new line for pool '${name}' at ${mountpoint} — the create cannot continue`)
+  }
   ledger.fstabEntriesWritten.push(written)
-  await run(executor, SYSTEMCTL, ['daemon-reload'])
   // cr.52r D3: the pool mounts DIRECTLY from the entry just written, through
   // the daemon-opened directory (the fd pins the mount; `-c` keeps the kernel
   // target as `/proc/self/fd/3`).
@@ -459,7 +504,7 @@ async function executeCreate(
     `Pool '${name}' (${tier === 'ahr1' ? '1-disk' : '2-disk'} fault tolerance, ${arrayNames.length} array${arrayNames.length === 1 ? '' : 's'}) was created and mounted at ${mountpoint}. The initial redundancy sync continues in the background; the pool is usable now.`,
   )
 
-  return { created: name, mountpoint, arrays: arrayNames }
+  return { created: name, mountpoint, arrays: arrayNames, reload: change.reload }
 }
 
 /**
@@ -508,8 +553,9 @@ export async function createAhrPool(
     fstabEntriesWritten: [],
   }
 
+  let created: { created: string, mountpoint: string, arrays: string[], reload: ReloadReport }
   try {
-    return await executeCreate(executor, spec, updateProgress, opts, ledger)
+    created = await executeCreate(executor, spec, updateProgress, opts, ledger)
   }
   catch (err) {
     const original = err instanceof Error ? err.message : String(err)
@@ -521,8 +567,11 @@ export async function createAhrPool(
 
     updateProgress('Create FAILED — rolling back the partial pool')
     let rollbackError: string | null = null
+    // The rollback's own daemon-reload, when the owner's reload failed: the
+    // rollback is DONE all the same (today only systemd's units are stale).
+    let rollbackReload: string | null = null
     try {
-      await destroyAhrPool(
+      const rolled = await destroyAhrPool(
         executor,
         {
           name: spec.name,
@@ -548,10 +597,17 @@ export async function createAhrPool(
         m => updateProgress(`Rollback: ${m}`),
         { fstabPath: opts.fstabPath, mdadmConfPath: opts.mdadmConfPath },
       )
+      if (!rolled.reload.ok)
+        rollbackReload = rolled.reload.message
     }
     catch (rbErr) {
       rollbackError = rbErr instanceof Error ? rbErr.message : String(rbErr)
     }
+    // The rollback IS done when only its reload failed (operator ruling
+    // 2026-11-27): the words say what survived, never that the rollback failed.
+    const reloadNote = rollbackError === null && rollbackReload !== null
+      ? `; systemd did not reload after the rollback (${rollbackReload}) — run 'systemctl daemon-reload'`
+      : ''
 
     // Tell the operator either way — a create that failed while they were not
     // watching must never be discoverable only by reading job history. PVE's own
@@ -561,16 +617,28 @@ export async function createAhrPool(
       'warning',
       'AHR pool creation failed',
       rollbackError === null
-        ? `Creating pool '${spec.name}' failed: ${original}\n\nThe partial pool was rolled back — the selected disks are blank and the create can be retried.`
+        ? `Creating pool '${spec.name}' failed: ${original}\n\nThe partial pool was rolled back — the selected disks are blank and the create can be retried.${reloadNote}`
         : `Creating pool '${spec.name}' failed: ${original}\n\nThe automatic rollback ALSO failed: ${rollbackError}\n\nThe partial pool is still on the disks — destroy it from the Hybrid RAID view before retrying.`,
     ).catch(() => {
       // Best-effort: a notification failure must never mask the real error.
     })
 
     if (rollbackError === null)
-      throw new Error(`${original}${ROLLED_BACK_MARKER}`)
+      throw new Error(`${original}${ROLLED_BACK_MARKER}${reloadNote}`)
     throw new Error(`${original} — the automatic rollback ALSO FAILED: ${rollbackError}; the partial pool is still on the disks and must be destroyed manually before retrying`)
   }
+
+  // The pool is CREATED and MOUNTED; only systemd's units are stale (operator
+  // ruling 2026-11-27). This runs OUTSIDE the try above, so nothing is rolled
+  // back — the create failed for the job's record, not for the pool.
+  if (!created.reload.ok) {
+    const sentence = `AHR pool create '${spec.name}' failed — ${created.reload.message}; the pool is created and mounted at '${created.mountpoint}'; its line is written in ${opts.fstabPath}; systemd's units are stale — run 'systemctl daemon-reload'; nothing was rolled back`
+    await pveNotify(executor, 'warning', 'AHR pool created; systemd did not reload', sentence).catch(() => {
+      // Best-effort, as the failure notify above.
+    })
+    throw new Error(sentence)
+  }
+  return { created: created.created, mountpoint: created.mountpoint, arrays: created.arrays }
 }
 
 /**
@@ -640,6 +708,151 @@ export async function remountAhrPool(
 }
 
 /**
+ * The refusal a move whose pool has no line of its own to carry answers when
+ * its layout could not be read: ANAS's default line would need the layout, so
+ * the move cannot be made without one.
+ */
+function unknownLayoutRefusal(name: string, fstabPath: string): Error {
+  return new Error(`pool '${name}' is not mounted, so its layout cannot be read, and it has no line of its own in ${fstabPath} to carry — nothing was unmounted. Mount it from the Hybrid RAID view, then try again`)
+}
+
+/**
+ * The refusal a move answers UNDER the writer's lock when the pool's own line
+ * went away during the unmount and ANAS's default line cannot stand in for it:
+ * the pool is down and the sentence says so.
+ */
+function unknownLayoutDuringMove(name: string, fstabPath: string, mountpoint: string): Error {
+  return new Error(`the line of pool '${name}' in ${fstabPath} went away during the move, and the pool is not mounted so its layout cannot be read — the pool is unmounted. Mount it from the Hybrid RAID view at '${mountpoint}'`)
+}
+
+/** The pool facts a move decides from — the mountpoint it was read at and the layout read from it. */
+interface PoolMoveFacts {
+  name: string
+  mountpoint: string
+  subvolLayout: boolean | null
+}
+
+/** Why a move is refused — a fact, never a sentence; the mapper below says it in the move's words. */
+type PoolMoveRefusal
+  = | { kind: 'duplicated', mountpoint: string, lines: number[] }
+    | { kind: 'exists', mountpoint: string }
+    | { kind: 'layout-unknown' }
+
+/** What the move decides on one text: the entry to mount and the file it produces, or the refusal. */
+type PoolMoveDecision
+  = | { text: string, moved: MountEntry }
+    | { refuse: PoolMoveRefusal }
+
+/**
+ * THE move decision (own.9 b fold 4): one pure function on the current text,
+ * asked TWICE — on the function's first read, to refuse before the unmount what
+ * can already be refused, and under the config writer's lock, where its answer
+ * is what gets written. Both uses ask this same function on the text in front
+ * of them, so a file that changed in between (the operator edits the line while
+ * the pool unmounts) is decided from the line the lock actually finds — main's
+ * behaviour — never from a stale read.
+ *
+ * Rules, in order:
+ *  a. the line that STANDS FOR the pool (`ahrPoolLineAt`: the own line wins);
+ *  b. that line's mountpoint, or the pool's, on more than one line → `duplicated`;
+ *  c. the NEW mountpoint carrying a line other than the one being moved → `exists`;
+ *  d. the pool's own ACTIVE line moves with only its mountpoint changed (the
+ *     operator's options stay);
+ *  e. otherwise ANAS's default line is written, which needs the layout — a
+ *     layout that could not be read → `layout-unknown`;
+ *  f. main's transform, byte for byte: the found line is removed and the moved
+ *     one appended, in ONE write.
+ */
+function poolMoveDecision(current: string, pool: PoolMoveFacts, newMountpoint: string): PoolMoveDecision {
+  const lvPath = ahrLvPath(pool.name)
+  const existing = ahrPoolLineAt(current, pool.name, pool.mountpoint)
+  // b. a mountpoint on more than one line would leave it on two after the move.
+  const poolLines = mountItemFor(current, pool.mountpoint)?.lines ?? []
+  if (poolLines.length > 1)
+    return { refuse: { kind: 'duplicated', mountpoint: pool.mountpoint, lines: poolLines } }
+  if (existing !== undefined) {
+    const existingLines = mountItemFor(current, existing.mountpoint)?.lines ?? []
+    if (existingLines.length > 1)
+      return { refuse: { kind: 'duplicated', mountpoint: existing.mountpoint, lines: existingLines } }
+  }
+  // c. a move must never put a second line on its TARGET — unless the line at
+  // the target IS the one being moved (the operator moved it there already).
+  const target = mountItemFor(current, newMountpoint)
+  const movingTheTarget = existing !== undefined && sameConfigPath(existing.mountpoint, newMountpoint)
+  if (target !== null && !movingTheTarget)
+    return { refuse: { kind: 'exists', mountpoint: newMountpoint } }
+  // d/e. the own ACTIVE line is carried as it is; anything else is replaced by
+  // ANAS's default line, which needs the layout.
+  const moved = existing !== undefined && existing.spec === lvPath && !existing.disabled
+    ? { ...existing, mountpoint: newMountpoint }
+    : pool.subvolLayout === null
+      ? null
+      : ahrFstabEntry(pool.name, newMountpoint, pool.subvolLayout)
+  if (moved === null)
+    return { refuse: { kind: 'layout-unknown' } }
+  // f. main's transform: remove the line that stood for the pool, append the moved one.
+  return { text: addMount(existing ? removeMount(current, existing.mountpoint) : current, moved), moved }
+}
+
+/** What every sentence about a pool move is told. */
+interface PoolMoveSubject {
+  name: string
+  target: string
+  oldMountpoint: string
+  fstabPath: string
+}
+
+/**
+ * The refusal in the move's own words — the same sentence the shared mapper
+ * gives (`exists` and `duplicated` through it), and the layout refusal as its
+ * phase's sentence: `duringMove` is the lock-held use (the line went away while
+ * the pool was unmounted), not the pre-unmount one (nothing was unmounted).
+ */
+function poolMoveRefusalError(refusal: PoolMoveRefusal, subject: PoolMoveSubject, duringMove: boolean): Error {
+  switch (refusal.kind) {
+    case 'exists':
+      return new Error(mountAlreadyInFstab(refusal.mountpoint))
+    case 'duplicated':
+      return new GuardRefusalError(duplicateKeyRefusal(refusal.mountpoint, refusal.lines, '/etc/fstab'))
+    case 'layout-unknown':
+      return duringMove
+        ? unknownLayoutDuringMove(subject.name, subject.fstabPath, subject.oldMountpoint)
+        : unknownLayoutRefusal(subject.name, subject.fstabPath)
+  }
+}
+
+/**
+ * `mountChangeError`, told that THIS job already unmounted the pool: an owner
+ * answer that wrote nothing must not leave the operator thinking nothing
+ * happened — the pool is down, and it stays down until it is mounted again.
+ * An `exists` answer is about the move's TARGET — the sentence names the new
+ * path, not the old one. The mounts route's `settleMountChangeAfterUnmount` is
+ * the same idea for a MOUNT's line; its subject and its clause are the mount's,
+ * this one's are the pool's and the old mountpoint's, and both append their
+ * clause through the one `withUnmountClause`.
+ */
+function poolMoveError(
+  result: FstabEdit<PoolMoveRefusal>,
+  subject: PoolMoveSubject,
+  unmounted: boolean,
+): Error | null {
+  const clause = `pool '${subject.name}' was already unmounted by this job and stays unmounted — mount it from the Hybrid RAID view at '${subject.oldMountpoint}'`
+  let failed: Error | null
+  if (result.code === 'written' || result.code === 'unchanged')
+    failed = null
+  else if (result.code === 'refused')
+    failed = poolMoveRefusalError(result.refusal, subject, true)
+  else
+    failed = mountChangeError(result, { mountpoint: subject.target, fstabPath: subject.fstabPath })
+  if (failed === null || !unmounted)
+    return failed
+  if (failed instanceof GuardRefusalError)
+    return new GuardRefusalError({ ...failed.refusal, message: withUnmountClause(failed.refusal.message, clause) })
+  failed.message = withUnmountClause(failed.message, clause)
+  return failed
+}
+
+/**
  * Change a pool's mountpoint (route-validated: absolute, not reserved, no
  * collisions — and cr.52s-f F6: the new mountpoint's PARENT must exist, refused
  * at the gate (route and job) before anything is unmounted, never a recursive
@@ -654,63 +867,61 @@ export async function changeAhrMountpoint(
   newMountpoint: string,
   updateProgress: (message: string) => void,
   opts: { fstabPath: string },
-): Promise<{ mountpoint: string }> {
+): Promise<{ mountpoint: string, reload: { ok: true } | { ok: false, message: string } }> {
   const { name } = pool
   const subvolLayout = pool.subvolLayout
-  const lvPath = ahrLvPath(name)
-  // cr3 review 3 / cr4 D-30: a layout that could not be read refuses BEFORE
-  // the unmount, because ANAS's own line (written only when the pool has none
-  // to carry) carries the layout. An unmounted pool reads its layout as null
-  // too — and a move of an unmounted pool is supported, carrying the pool's
-  // OWN line — so the refusal is narrowed to the shape that actually needs
-  // the layout: no movable line of the pool's own.
-  if (subvolLayout === null) {
-    const read = await fstabFile.read(opts.fstabPath)
-    if (read.code === 'unreadable')
+  const subject: PoolMoveSubject = { name, target: newMountpoint, oldMountpoint: pool.mountpoint, fstabPath: opts.fstabPath }
+  const facts: PoolMoveFacts = { name, mountpoint: pool.mountpoint, subvolLayout }
+  // The file is read ONCE before the unmount: the unreadable handling and the
+  // EARLY decision both answer from it. An absent fstab reads as an empty one;
+  // a failed read is never "no line".
+  const read = await fstabFile.read(opts.fstabPath)
+  if (read.code === 'unreadable') {
+    // cr3 review 3 / cr4 D-30: the one sentence the unmounted, layout-blind
+    // pool answers — it must not be replaced by the generic file refusal.
+    if (subvolLayout === null)
       throw new Error(`could not read ${opts.fstabPath} for a line of pool '${name}' to carry (${read.reason}), and the pool is not mounted so its layout cannot be read — nothing was unmounted`)
-    // An absent fstab reads as an empty one: the pool then has no line to carry.
-    const current = read.code === 'ok' ? read.text : ''
-    const movable = ahrPoolLineAt(current, name, pool.mountpoint)
-    if (!movable || movable.spec !== lvPath || movable.disabled)
-      throw new Error(`pool '${name}' is not mounted, so its layout cannot be read, and it has no line of its own in ${opts.fstabPath} to carry — nothing was unmounted. Mount it from the Hybrid RAID view, then try again`)
+    const failed = mountChangeError({ code: 'unreadable', path: read.path, reason: read.reason }, { mountpoint: pool.mountpoint, fstabPath: opts.fstabPath })
+    if (failed !== null)
+      throw failed
+    throw new Error(`could not read ${opts.fstabPath} for a line of pool '${name}' (${read.reason}) — nothing was unmounted`)
   }
+  const current = read.code === 'ok' ? read.text : ''
+  // The SAME decision that runs under the writer's lock runs here first, on the
+  // first read, only to refuse BEFORE the unmount what can already be refused
+  // (zero executor calls). What it answers here is never written — the lock's
+  // answer is.
+  const early = poolMoveDecision(current, facts, newMountpoint)
+  if ('refuse' in early)
+    throw poolMoveRefusalError(early.refuse, subject, false)
 
+  // Whether THIS job unmounted the pool: an fstab change that then writes
+  // nothing leaves it down, and the error must say so (see `poolMoveError`).
+  let unmounted = false
   if (pool.mounted) {
     updateProgress(`Unmounting ${pool.mountpoint}`)
     await run(executor, UMOUNT, ['--', pool.mountpoint], { busyPath: pool.mountpoint })
+    unmounted = true
   }
 
   updateProgress('Rewriting the fstab entry (surgical)')
-  let moved: MountEntry | undefined
-  await editConfig(opts.fstabPath, (current) => {
-    // The pool's line is found by mountpoint OR by LV spec (an unmounted or
-    // hand-edited pool still gets its line replaced, never duplicated). The
-    // pool's REAL layout carries through (§12): a subvol pool keeps
-    // subvol=@data, a flat pool keeps its plain entry — the move never
-    // fabricates a subvolume option the filesystem does not have.
-    // cr3 AHR-CORE-M3: the @snapshots line carries the same LV spec; it is
-    // never the pool's line, so a move never carries it off.
-    const existing = ahrPoolLineAt(current, name, pool.mountpoint)
-    const without = existing ? removeMount(current, existing.mountpoint) : current
-    // cr.52s-a: the pool's OWN active line moves with only its mountpoint
-    // changed — the operator's options (`noatime`, `compress=`, …) stay;
-    // ANAS's defaults are written only when the pool had no line of its own (or
-    // the line found by mountpoint names another device).
-    if (existing && existing.spec === lvPath && !existing.disabled) {
-      moved = { ...existing, mountpoint: newMountpoint }
-    }
-    else if (subvolLayout === null) {
-      // The pre-check above found a movable line; reaching here means it went
-      // away between the check and the lock. The pool is unmounted by now, so
-      // say exactly that.
-      throw new Error(`the line of pool '${name}' in ${opts.fstabPath} went away during the move, and the pool is not mounted so its layout cannot be read — the pool is unmounted. Mount it from the Hybrid RAID view at '${pool.mountpoint}'`)
-    }
-    else {
-      moved = ahrFstabEntry(name, newMountpoint, subvolLayout)
-    }
-    return addMount(without, moved)
+  // The entry the UNDER-LOCK decision produced — the line the mount below uses.
+  let moved: MountEntry | null = null
+  const change = await fstabMounts.edit<PoolMoveRefusal>(executor, opts.fstabPath, (locked) => {
+    const decision = poolMoveDecision(locked, facts, newMountpoint)
+    if ('refuse' in decision)
+      return { refuse: decision.refuse }
+    moved = decision.moved
+    return { text: decision.text }
   })
-  await run(executor, SYSTEMCTL, ['daemon-reload'])
+  // `unchanged`: the file already holds exactly what this move would write (the
+  // operator moved the line to the new path himself while the pool unmounted).
+  // No-change is success (operator ruling 2026-11-27): nothing was written, no
+  // reload ran, and the pool mounts from that line, as main's write-then-mount
+  // did for the same file.
+  const failed = poolMoveError(change, subject, unmounted)
+  if (failed !== null)
+    throw failed
 
   updateProgress(`Mounting at ${newMountpoint}`)
   // cr.52s-f F6: through the opened parent, same rule as the create (no chain
@@ -720,9 +931,12 @@ export async function changeAhrMountpoint(
   await createMountpointThroughOpenedParent(newMountpoint)
   // cr.52r D3: the move's mount, through the daemon-opened directory — the
   // line just written, as written.
-  await mountAhrPool(executor, { name, mountpoint: newMountpoint, subvolLayout }, moved ?? null)
+  await mountAhrPool(executor, { name, mountpoint: newMountpoint, subvolLayout }, moved)
   // The old mountpoint directory stays (plain umount semantics — the mounts
   // feature's recorded decision).
 
-  return { mountpoint: newMountpoint }
+  // The pool is MOUNTED at its new path; a failed reload only leaves systemd's
+  // units stale (operator ruling 2026-11-27) — nothing is rolled back. The
+  // fact goes back to the caller, which turns it into the job's warning.
+  return { mountpoint: newMountpoint, reload: change.code === 'written' && !change.reload.ok ? { ok: false, message: change.reload.message } : { ok: true } }
 }

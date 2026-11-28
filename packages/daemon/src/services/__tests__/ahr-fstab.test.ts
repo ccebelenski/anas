@@ -36,8 +36,8 @@ describe('mountAhrPool — the layout a line-less mount needs', () => {
 describe('the three "this pool\'s line" questions disagree, and stay as they are', () => {
   const MP = '/mnt/anas-ahr/tank'
   const OWN = '/dev/tank/tank-vol'
-  // Q1 (create-side, ahrPoolLineAt): own line, or any non-@snapshots line at
-  // the mountpoint, in file order, disabled lines included.
+  // Q1 (create-side, ahrPoolLineAt): the own line wherever it sits (disabled
+  // lines included), else any non-@snapshots line at the mountpoint.
   // Q2 (mount-time, ahrPoolActiveLine): first ACTIVE own line.
   // Q3 (references, ahrPoolLine): first own line, disabled included.
 
@@ -62,10 +62,35 @@ describe('the three "this pool\'s line" questions disagree, and stay as they are
     assert.equal(ahrPoolLineAt(text, 'tank', MP), undefined)
   })
 
-  it('text 4 — a foreign line at the mountpoint ABOVE the own line: Q1 answers in file order (the foreign line), Q2 and Q3 the own line', () => {
+  it('text 4 — a foreign line at the mountpoint ABOVE the own line: Q1 answers the own line, wherever it sits, like Q2 and Q3', () => {
     const text = `UUID=abcd ${MP} xfs defaults 0 0\n${OWN} ${MP}-moved btrfs subvol=@data 0 0\n`
-    assert.equal(ahrPoolLineAt(text, 'tank', MP)?.spec, 'UUID=abcd')
+    assert.equal(ahrPoolLineAt(text, 'tank', MP)?.mountpoint, `${MP}-moved`)
     assert.equal(ahrPoolActiveLine(text, 'tank')?.mountpoint, `${MP}-moved`)
     assert.equal(ahrPoolLine(text, 'tank')?.mountpoint, `${MP}-moved`)
+  })
+})
+
+// own.9 (b) fold 2 (review3 T2): the pool's OWN line wins wherever it is in
+// the file; a line that only shares the mountpoint answers only when the pool
+// has no own line at all.
+describe('ahrPoolLineAt — the pool\'s own line wins over a foreign line at the mountpoint', () => {
+  const MP = '/mnt/anas-ahr/tank'
+  const OWN = '/dev/tank/tank-vol'
+
+  it('a foreign exact line ABOVE the pool\'s own line at the same mountpoint: the own line answers', () => {
+    const text = `UUID=abcd ${MP} xfs defaults 0 0\n${OWN} ${MP} btrfs noatime,nofail,subvol=@data 0 0\n`
+    assert.equal(ahrPoolLineAt(text, 'tank', MP)?.spec, OWN)
+  })
+
+  it('a foreign exact line at the mountpoint and no own line: the foreign line answers', () => {
+    const text = `UUID=abcd ${MP} xfs defaults 0 0\n`
+    assert.equal(ahrPoolLineAt(text, 'tank', MP)?.spec, 'UUID=abcd')
+  })
+
+  it('a foreign line at the mountpoint, the own line at another mountpoint: the own line answers, foreign first or not', () => {
+    const foreignFirst = `UUID=abcd ${MP} xfs defaults 0 0\n${OWN} ${MP}-moved btrfs nofail,subvol=@data 0 0\n`
+    const ownFirst = `${OWN} ${MP}-moved btrfs nofail,subvol=@data 0 0\nUUID=abcd ${MP} xfs defaults 0 0\n`
+    assert.equal(ahrPoolLineAt(foreignFirst, 'tank', MP)?.spec, OWN)
+    assert.equal(ahrPoolLineAt(ownFirst, 'tank', MP)?.spec, OWN)
   })
 })

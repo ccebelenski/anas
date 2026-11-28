@@ -26,7 +26,7 @@ import { createConnection } from 'node:net'
 import { basename, dirname, join, normalize, resolve } from 'node:path'
 import { CIFS_CREDENTIAL_OPTION_KEYS, configPathKey, fstabOptionTokens, MountCifsSec, MountExtraOptions, MountNfsSec, nofailDefeatingOption, normalizeMountTarget, sameConfigPath } from '@anas/shared'
 import { classifyKind, effectiveMountAt, effectiveMounts, isIgnoredMount, optionsReadOnly, parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
-import { cifsAuthToken, cifsCredentialTokenScan, getMount, linesFor, mountLine, parseFstab, parseFstabDoc, referencesPath } from '../parsers/fstab.js'
+import { cifsAuthToken, cifsCredentialTokenScan, getMount, linesFor, parseFstab, parseFstabDoc, referencesPath } from '../parsers/fstab.js'
 import { getArrays, parseMdadmConfDoc } from '../parsers/mdadm-conf.js'
 import { matchAhrArrayName } from '../parsers/mdadm-detail.js'
 import { PVE_STORAGE_CFG, readPveMountPathsStrict } from '../parsers/pve-storage.js'
@@ -35,6 +35,7 @@ import { ahrLvPath } from './ahr-paths.js'
 import { duplicateKeySentence } from './config-duplicates.js'
 import { readConfig, writeFileAtomic } from './config-writer.js'
 import { fstabFile } from './fstab-file.js'
+import { mountItemFor } from './fstab-owner.js'
 import { liveAtTarget } from './mount-match.js'
 import { execSystemctlShow } from './unit-run-status.js'
 
@@ -2820,13 +2821,14 @@ export async function removeMountpointLeafThroughOpenedParent(mountpoint: string
 
 /**
  * Story cr.39 (WAVE3-DESIGN §3.3, Mount row): the REVISION of a mount's
- * fstab line — a sha256 of its raw bytes, whichever form it is in (active, the
- * new-form disabled line, an old `#ANAS ` line). An edit is computed from the
- * line as the request read it; the job compares this before it writes the
- * merged line, so a line changed in between is never overwritten with a merge
- * of its old self. Null when the file has no line for the mountpoint.
+ * fstab line — the /etc/fstab owner's own item revision (own.9), so there is
+ * ONE hash computation: a sha256 of its raw bytes (every line the mountpoint
+ * is on), whichever form it is in (active, the new-form disabled line, an old
+ * `#ANAS ` line). An edit is computed from the line as the request read it; the
+ * job compares this before it writes the merged line, so a line changed in
+ * between is never overwritten with a merge of its old self. Null when the
+ * file has no line for the mountpoint.
  */
 export function fstabLineRevision(fstabText: string, mountpoint: string): string | null {
-  const line = mountLine(fstabText, mountpoint)
-  return line ? createHash('sha256').update(line.raw).digest('hex') : null
+  return mountItemFor(fstabText, mountpoint)?.revision ?? null
 }

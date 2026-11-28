@@ -3,7 +3,7 @@ import type { CommandExecutor } from '../../executor/types.js'
 import type { NewLunRestoreDeps } from '../backup-restore.js'
 import assert from 'node:assert/strict'
 import { constants } from 'node:fs'
-import { mkdir, mkdtemp, rm, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -987,6 +987,56 @@ describe('cr.48e — the new-LUN door masks the forwarded progress line', () => 
       assert.match(line, /^restore progress 40%/)
       assert.match(line, /\[secret\]/)
       assert.ok(!line.includes('super-secret'), line)
+    })
+  })
+})
+
+/**
+ * Reviewer S4 (fs2 fold): the AHR boot-ordering step said what it could not do
+ * only through `updateProgress`, and job progress is last-write-wins — the
+ * next step's line overwrote it. The result's `warnings` is what survives.
+ */
+describe('runNewLunImageRestore — the AHR boot-ordering outcome rides the result (S4)', () => {
+  it('a reload-failed ordering write: the run completes and the warning carries the sentence', async () => {
+    await withConfigfsRoot(async (configfsRoot) => {
+      const dir = await mkdtemp(join(tmpdir(), 'anas-newlun-ahr-'))
+      try {
+        const fstabPath = join(dir, 'fstab')
+        await writeFile(fstabPath, '/dev/lpahr/lpahr-vol /mnt/anas-ahr/lpahr btrfs nofail 0 0\n')
+        const mock = successMock('tank/newvol')
+        mock.addFixture({ command: '/usr/bin/systemctl', args: ['daemon-reload'], result: { stdout: '', stderr: 'injected reload failure', exitCode: 1 } })
+        const result = await runNewLunImageRestore(mock, deps(mock, configfsRoot, {
+          ahr: { fstabPath, pool: { name: 'lpahr', mountpoint: '/mnt/anas-ahr/lpahr' } },
+        }), noop)
+        assert.deepEqual(result.warnings, [
+          `The boot-ordering options for pool 'lpahr' were written to its /etc/fstab line, but systemd did not reload (injected reload failure) — run 'systemctl daemon-reload'`,
+        ])
+      }
+      finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    })
+  })
+
+  it('an ordering write that could not be made: the run completes and the warning carries the sentence', async () => {
+    await withConfigfsRoot(async (configfsRoot) => {
+      const dir = await mkdtemp(join(tmpdir(), 'anas-newlun-ahr-'))
+      try {
+        // A directory where the fstab should be: the ordering read cannot see it.
+        const fstabPath = join(dir, 'fstab-dir')
+        await mkdir(fstabPath)
+        const mock = successMock('tank/newvol')
+        const result = await runNewLunImageRestore(mock, deps(mock, configfsRoot, {
+          ahr: { fstabPath, pool: { name: 'lpahr', mountpoint: '/mnt/anas-ahr/lpahr' } },
+        }), noop)
+        const warning = result.warnings?.find(w => w.startsWith(`The boot-ordering options for pool 'lpahr' could not be written to its /etc/fstab line (`))
+        assert.ok(warning, JSON.stringify(result.warnings))
+        assert.ok(warning.includes('EISDIR'), warning)
+        assert.ok(warning.endsWith('— the iSCSI target may start before the pool is mounted after a reboot'), warning)
+      }
+      finally {
+        await rm(dir, { recursive: true, force: true })
+      }
     })
   })
 })

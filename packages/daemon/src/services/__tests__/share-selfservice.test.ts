@@ -447,6 +447,20 @@ describe('ensureAhrSnapshotsMount — ONE fstab line, mounted once (smbsvc.1)', 
     assert.ok(!mock.calls.some(c => c.command === '/usr/bin/mount'), 'no mount argv')
   })
 
+  it('a FAILED mount after a FAILED reload says BOTH — the mount error and the stale systemd (2026-11-27)', async () => {
+    const mp = ahrSnapshotsMountpoint('tank')
+    await mkdir(mp, { recursive: true })
+    const mock = new MockExecutor()
+    mock.addFixture({ command: FINDMNT, args: ['-n', '-o', 'TARGET', mp], result: { stdout: '', stderr: '', exitCode: 1 } })
+    mock.addFixture({ command: '/usr/bin/mkdir', result: { stdout: '', stderr: '', exitCode: 0 } })
+    mock.addFixture({ command: '/usr/bin/mount', result: { stdout: '', stderr: 'mount point does not exist', exitCode: 2 } })
+    mock.addFixture({ command: '/usr/bin/systemctl', args: ['daemon-reload'], result: { stdout: '', stderr: 'injected reload failure', exitCode: 1 } })
+    await assert.rejects(
+      ensureAhrSnapshotsMount(mock, fstabPath, 'tank'),
+      (err: Error) => err.message === `the Previous Versions snapshots mount at '${mp}' failed to mount: mount point does not exist; systemd also did not reload after its line was written in ${fstabPath} (injected reload failure) — run 'systemctl daemon-reload'`,
+    )
+  })
+
   it('a FAILED mount fails loudly with the sentence (never a completed job over a missing mount)', async () => {
     // The live-proof finding: `mount` says "mount point does not exist" and the
     // old code completed the job anyway — the feature enabled against a snapdir
@@ -485,5 +499,35 @@ describe('ensureAhrSnapshotsMount — ONE fstab line, mounted once (smbsvc.1)', 
     await ensureAhrSnapshotsMount(mock, fstabPath, 'tank')
     const after = await readFile(fstabPath, 'utf8')
     assert.ok(after.includes(ahrSnapshotsMountpoint('tank')), after)
+  })
+
+  it('a daemon-reload that fails after the line was written: the line stays, the mount still runs, and the outcome says so (ruling 2026-11-27)', async () => {
+    const mp = ahrSnapshotsMountpoint('tank')
+    await mkdir(mp, { recursive: true })
+    const mock = new MockExecutor()
+    mock.addFixture({ command: FINDMNT, args: ['-n', '-o', 'TARGET', mp], result: { stdout: '', stderr: '', exitCode: 1 } })
+    mock.addFixture({ command: '/usr/bin/mkdir', result: { stdout: '', stderr: '', exitCode: 0 } })
+    mock.addFixture({ command: '/usr/bin/mount', result: { stdout: '', stderr: '', exitCode: 0 } })
+    mock.addFixture({ command: '/usr/bin/systemctl', args: ['daemon-reload'], result: { stdout: '', stderr: 'injected reload failure', exitCode: 1 } })
+
+    const outcome = await ensureAhrSnapshotsMount(mock, fstabPath, 'tank')
+
+    // The line is written and STAYS — the config is the state.
+    const line = (await readFile(fstabPath, 'utf8')).split('\n').find(l => l.includes(mp))
+    assert.equal(line, `/dev/tank/tank-vol ${mp} btrfs ro,nofail,subvol=@snapshots 0 0`)
+    // The mount went ahead anyway.
+    assert.ok(mock.calls.some(c => c.command === '/usr/bin/mount'))
+    // And the caller is told what systemd missed.
+    assert.deepEqual(outcome, { mountpoint: mp, wrote: true, reload: { ran: true, ok: false, message: 'injected reload failure' } })
+  })
+
+  it('a line already stored writes nothing and this call owes no reload', async () => {
+    const mp = ahrSnapshotsMountpoint('tank')
+    await writeFile(fstabPath, `/dev/tank/tank-vol ${mp} btrfs ro,noatime,nofail,subvol=@snapshots 0 0\n`)
+    const mock = new MockExecutor()
+    mock.addFixture({ command: FINDMNT, result: { stdout: `${mp}\n`, stderr: '', exitCode: 0 } })
+    const outcome = await ensureAhrSnapshotsMount(mock, fstabPath, 'tank')
+    assert.deepEqual(outcome, { mountpoint: mp, wrote: false })
+    assert.ok(!mock.calls.some(c => c.command === '/usr/bin/systemctl'), 'no write, no reload')
   })
 })

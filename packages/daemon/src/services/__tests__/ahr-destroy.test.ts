@@ -201,6 +201,48 @@ function liveStackExecutor(): MockExecutor {
 }
 
 /**
+ * The FULL live t2-r1 world of the main teardown test: pool mounted, the LVM
+ * stack present, every disk act answered. Shared by the happy path and the
+ * failed-reload twin so the two cannot describe different nodes.
+ */
+function fullStackExecutor(): MockExecutor {
+  const executor = new MockExecutor()
+  executor.addFixture({ command: '/usr/bin/cat', args: ['/proc/mdstat'], result: { stdout: MDSTAT_LIVE, stderr: '', exitCode: 0 } })
+  executor.addFixture({ command: '/usr/sbin/mdadm', args: ['--detail', '--export', '/dev/md127'], result: { stdout: EXPORT_T2_R1, stderr: '', exitCode: 0 } })
+  executor.addFixture({ command: '/usr/sbin/mdadm', result: { stdout: '', stderr: '', exitCode: 0 } })
+  executor.addFixture({ command: '/usr/bin/findmnt', args: ['--json', '--real'], result: {
+    stdout: JSON.stringify({ filesystems: [{ target: MOUNTPOINT, source: '/dev/mapper/t2-t2--vol', fstype: 'btrfs', options: 'rw' }] }),
+    stderr: '',
+    exitCode: 0,
+  } })
+  executor.addFixture({ command: '/usr/sbin/lvs', result: { stdout: report('lv', [{ lv_name: 't2-vol', vg_name: 't2', lv_attr: '-wi-a-----', lv_size: String(2 * GIB) }]), stderr: '', exitCode: 0 } })
+  executor.addFixture({ command: '/usr/sbin/vgs', result: { stdout: report('vg', [{ vg_name: 't2', pv_count: '1', lv_count: '1', vg_size: String(2 * GIB), vg_free: '0' }]), stderr: '', exitCode: 0 } })
+  executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: report('pv', [{ pv_name: '/dev/md127', vg_name: 't2', pv_size: String(2 * GIB), pv_free: '0' }]), stderr: '', exitCode: 0 } })
+  // The live disk truth the scrub phase reads: both member disks attached,
+  // every partition on them labeled for this pool and carrying its superblock.
+  addDiskReads(executor, T2_BY_ID, T2_LSBLK)
+  addExamine(executor, T2_MEMBER_EXAMINE)
+  for (const command of ['/usr/bin/umount', '/usr/bin/systemctl', '/usr/sbin/lvremove', '/usr/sbin/vgremove', '/usr/sbin/pvremove', '/usr/sbin/sgdisk', '/usr/sbin/update-initramfs'])
+    executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+  return executor
+}
+
+/** The full teardown's mutation sequence, top-down (reads interleave; the acts only). */
+const FULL_TEARDOWN_ACTS = [
+  { command: '/usr/bin/umount', args: ['--', MOUNTPOINT] },
+  { command: '/usr/bin/systemctl', args: ['daemon-reload'] },
+  { command: '/usr/sbin/lvremove', args: ['-y', 't2/t2-vol'] },
+  { command: '/usr/sbin/vgremove', args: ['-y', 't2'] },
+  { command: '/usr/sbin/pvremove', args: ['-y', '/dev/md127'] },
+  { command: '/usr/sbin/mdadm', args: ['--stop', '/dev/md127'] },
+  { command: '/usr/sbin/mdadm', args: ['--zero-superblock', `/dev/disk/by-id/${SMALL}-part1`] },
+  { command: '/usr/sbin/mdadm', args: ['--zero-superblock', `/dev/disk/by-id/${BIG}-part1`] },
+  { command: '/usr/sbin/sgdisk', args: ['--zap-all', `/dev/disk/by-id/${SMALL}`] },
+  { command: '/usr/sbin/sgdisk', args: ['--zap-all', `/dev/disk/by-id/${BIG}`] },
+  { command: '/usr/sbin/update-initramfs', args: ['-u'] },
+]
+
+/**
  * `blkid -p` on a partition with nothing on it (cr.57: `classifyPartition`
  * asks it once `mdadm --examine` finds no superblock) — the captured blank
  * line `fixtures/zfs/blkid-p-blank-partition.txt` (exit 0, only
@@ -239,45 +281,16 @@ describe('destroyAhrPool (Epic 11 + AHR)', () => {
   it('tears the full stack down in order and unpins the conf', async () => {
     await writeFile(fstabPath, FSTAB_SEED)
     await writeFile(confPath, CONF_SEED)
-    const executor = new MockExecutor()
-    executor.addFixture({ command: '/usr/bin/cat', args: ['/proc/mdstat'], result: { stdout: MDSTAT_LIVE, stderr: '', exitCode: 0 } })
-    executor.addFixture({ command: '/usr/sbin/mdadm', args: ['--detail', '--export', '/dev/md127'], result: { stdout: EXPORT_T2_R1, stderr: '', exitCode: 0 } })
-    executor.addFixture({ command: '/usr/sbin/mdadm', result: { stdout: '', stderr: '', exitCode: 0 } })
-    executor.addFixture({ command: '/usr/bin/findmnt', args: ['--json', '--real'], result: {
-      stdout: JSON.stringify({ filesystems: [{ target: MOUNTPOINT, source: '/dev/mapper/t2-t2--vol', fstype: 'btrfs', options: 'rw' }] }),
-      stderr: '',
-      exitCode: 0,
-    } })
-    executor.addFixture({ command: '/usr/sbin/lvs', result: { stdout: report('lv', [{ lv_name: 't2-vol', vg_name: 't2', lv_attr: '-wi-a-----', lv_size: String(2 * GIB) }]), stderr: '', exitCode: 0 } })
-    executor.addFixture({ command: '/usr/sbin/vgs', result: { stdout: report('vg', [{ vg_name: 't2', pv_count: '1', lv_count: '1', vg_size: String(2 * GIB), vg_free: '0' }]), stderr: '', exitCode: 0 } })
-    executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: report('pv', [{ pv_name: '/dev/md127', vg_name: 't2', pv_size: String(2 * GIB), pv_free: '0' }]), stderr: '', exitCode: 0 } })
-    // The live disk truth the scrub phase reads: both member disks attached,
-    // every partition on them labeled for this pool and carrying its superblock.
-    addDiskReads(executor, T2_BY_ID, T2_LSBLK)
-    addExamine(executor, T2_MEMBER_EXAMINE)
-    for (const command of ['/usr/bin/umount', '/usr/bin/systemctl', '/usr/sbin/lvremove', '/usr/sbin/vgremove', '/usr/sbin/pvremove', '/usr/sbin/sgdisk', '/usr/sbin/update-initramfs'])
-      executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+    const executor = fullStackExecutor()
 
     const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
     // A healthy teardown reports exactly the pool name: every labeled partition
     // belonged to a disk membership already covered, so the sweep found nothing
     // to add and says nothing (issue #16 — it speaks up only when it acts).
-    assert.deepEqual(result, { destroyed: 't2' })
+    assert.deepEqual(result, { destroyed: 't2', reload: { ok: true } })
 
     // The mutation sequence, top-down (reads interleave; assert the acts).
-    assert.deepEqual(acts(executor), [
-      { command: '/usr/bin/umount', args: ['--', MOUNTPOINT] },
-      { command: '/usr/bin/systemctl', args: ['daemon-reload'] },
-      { command: '/usr/sbin/lvremove', args: ['-y', 't2/t2-vol'] },
-      { command: '/usr/sbin/vgremove', args: ['-y', 't2'] },
-      { command: '/usr/sbin/pvremove', args: ['-y', '/dev/md127'] },
-      { command: '/usr/sbin/mdadm', args: ['--stop', '/dev/md127'] },
-      { command: '/usr/sbin/mdadm', args: ['--zero-superblock', `/dev/disk/by-id/${SMALL}-part1`] },
-      { command: '/usr/sbin/mdadm', args: ['--zero-superblock', `/dev/disk/by-id/${BIG}-part1`] },
-      { command: '/usr/sbin/sgdisk', args: ['--zap-all', `/dev/disk/by-id/${SMALL}`] },
-      { command: '/usr/sbin/sgdisk', args: ['--zap-all', `/dev/disk/by-id/${BIG}`] },
-      { command: '/usr/sbin/update-initramfs', args: ['-u'] },
-    ])
+    assert.deepEqual(acts(executor), FULL_TEARDOWN_ACTS)
 
     // fstab: only the pool line removed, the rest byte-preserved.
     const fstab = await readFile(fstabPath, 'utf8')
@@ -292,6 +305,46 @@ describe('destroyAhrPool (Epic 11 + AHR)', () => {
     assert.ok(conf.includes(UUID_FOREIGN))
     assert.ok(!conf.includes('PROGRAM /usr/local/bin/anas-md-event'))
     assert.ok(conf.includes('hand comment survives'))
+  })
+
+  it('a failed daemon-reload does NOT stop the destroy: every teardown act runs and the result carries the failure (ruling 2026-11-27)', async () => {
+    await writeFile(fstabPath, FSTAB_SEED)
+    await writeFile(confPath, CONF_SEED)
+    const executor = fullStackExecutor()
+    executor.prependFixture({ command: '/usr/bin/systemctl', args: ['daemon-reload'], result: { stdout: '', stderr: 'injected reload failure', exitCode: 1 } })
+
+    const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
+
+    // The teardown ran exactly as the happy path did — the reload failure is
+    // remembered, never a stop (before: the throw strand a pool with its lines
+    // gone and its volumes intact).
+    assert.deepEqual(acts(executor), FULL_TEARDOWN_ACTS)
+    assert.deepEqual(result, { destroyed: 't2', reload: { ok: false, message: 'injected reload failure' } })
+    // The line went anyway — the config is the state.
+    assert.ok(!(await readFile(fstabPath, 'utf8')).includes('/dev/t2/t2-vol'))
+  })
+
+  it('the LAST reload decides: a later successful reload clears an earlier failure (systemd re-reads the whole file)', async () => {
+    // Two of the pool's lines (the plain spelling and a trailing-slash one):
+    // the destroy removes each through the owner, so it runs two reloads.
+    await writeFile(fstabPath, `${FSTAB_SEED}/dev/t2/t2-vol ${MOUNTPOINT}/ btrfs nofail 0 0\n`)
+    await writeFile(confPath, CONF_SEED)
+    const executor = fullStackExecutor()
+    executor.prependFixture({
+      command: '/usr/bin/systemctl',
+      args: ['daemon-reload'],
+      results: [
+        { stdout: '', stderr: 'transient reload failure', exitCode: 1 },
+        { stdout: '', stderr: '', exitCode: 0 },
+      ],
+    })
+
+    const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
+
+    // The second reload re-read the whole file (both lines gone by then), so
+    // the stale state the first failure described no longer exists.
+    assert.deepEqual(result, { destroyed: 't2', reload: { ok: true } })
+    assert.equal(executor.calls.filter(c => c.command === '/usr/bin/systemctl' && c.args.join(' ') === 'daemon-reload').length, 2)
   })
 
   /**
@@ -338,7 +391,7 @@ describe('destroyAhrPool (Epic 11 + AHR)', () => {
       executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
 
     const result = await destroyAhrPool(executor, cachedPool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
-    assert.deepEqual(result, { destroyed: 't2' })
+    assert.deepEqual(result, { destroyed: 't2', reload: { ok: true } })
 
     const sequence = acts(executor)
     assert.deepEqual(sequence, [
@@ -407,7 +460,7 @@ describe('destroyAhrPool (Epic 11 + AHR)', () => {
     executor.addFixture({ command: '/usr/sbin/sgdisk', result: { stdout: '', stderr: '', exitCode: 0 } })
 
     const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
-    assert.deepEqual(result, { destroyed: 't2' })
+    assert.deepEqual(result, { destroyed: 't2', reload: { ok: true } })
 
     const commands = executor.calls.map(c => c.command)
     for (const never of ['/usr/bin/umount', '/usr/sbin/lvremove', '/usr/sbin/vgremove', '/usr/sbin/pvremove', '/usr/bin/systemctl', '/usr/sbin/update-initramfs'])
@@ -520,7 +573,7 @@ describe('destroyAhrPool (Epic 11 + AHR)', () => {
     executor.addFixture({ command: '/usr/bin/umount', result: { stdout: '', stderr: '', exitCode: 0 } })
 
     const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
-    assert.deepEqual(result, { destroyed: 't2' })
+    assert.deepEqual(result, { destroyed: 't2', reload: { ok: true } })
 
     // BOTH mounts go — pool mountpoint first, then the @snapshots sibling —
     // before the LVM teardown reads the LV.
@@ -637,6 +690,7 @@ describe('destroyAhrPool (Epic 11 + AHR)', () => {
       // never mentioned was scrubbed.
       assert.deepEqual(result, {
         destroyed: 't2',
+        reload: { ok: true },
         sweptPartitions: [`/dev/disk/by-id/${DETACHED}-part1`, `/dev/disk/by-id/${DETACHED}-part2`],
         sweptDisks: [DETACHED],
       })
@@ -671,6 +725,7 @@ describe('destroyAhrPool (Epic 11 + AHR)', () => {
       // but the GPT stays: ANAS is a guest on a disk it no longer solely owns.
       assert.deepEqual(result, {
         destroyed: 't2',
+        reload: { ok: true },
         sweptPartitions: [`/dev/disk/by-id/${DETACHED}-part1`],
         preservedDisks: [DETACHED],
       })
@@ -695,7 +750,7 @@ describe('destroyAhrPool (Epic 11 + AHR)', () => {
       }
       const result = await destroyAhrPool(executor, target, m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
 
-      assert.deepEqual(result, { destroyed: 't2', absentDisks: [GONE] })
+      assert.deepEqual(result, { destroyed: 't2', absentDisks: [GONE], reload: { ok: true } })
       // Said out loud: what cannot be scrubbed comes back with the disk.
       assert.ok(progress.some(m =>
         m.includes(GONE) && m.includes('no /dev/disk/by-id entry') && m.includes('CANNOT be scrubbed')))
@@ -798,7 +853,7 @@ describe('destroyAhrPool — identity, not names (ident.3)', () => {
     assert.ok(!executor.calls.some(c => c.args.includes('/dev/md9') && c.command !== '/usr/sbin/mdadm'), 'no LVM act on the foreign PV')
     assert.ok(!executor.calls.some(c => c.command === '/usr/sbin/mdadm' && c.args[0] === '--stop' && c.args[1] === '/dev/md9'))
     assert.ok(!executor.calls.some(c => c.args.some(a => a.includes(FOREIGN_DISK)) && c.args[0] !== '--examine'))
-    assert.deepEqual(result, { destroyed: 't2', preservedDisks: [FOREIGN_DISK], foreignArrays: ['/dev/md9'] })
+    assert.deepEqual(result, { destroyed: 't2', preservedDisks: [FOREIGN_DISK], foreignArrays: ['/dev/md9'], reload: { ok: true } })
     assert.ok(progress.some(m => m.includes('/dev/md9') && m.includes('not this pool')))
     // Only OUR pin left the conf.
     const conf = await readFile(confPath, 'utf8')
@@ -1342,7 +1397,7 @@ describe('destroyAhrPool — a multi-segment LV is removed once, in one job (cr.
       assert.equal(JSON.parse(lvsJson).report[0].lv.length, rows, 'the capture carries one row per segment')
       const executor = world(lvsJson, false)
       const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
-      assert.deepEqual(result, { destroyed: 't2' })
+      assert.deepEqual(result, { destroyed: 't2', reload: { ok: true } })
       assert.deepEqual(acts(executor), [
         { command: '/usr/bin/umount', args: ['--', MOUNTPOINT] },
         { command: '/usr/bin/systemctl', args: ['daemon-reload'] },
@@ -1358,7 +1413,7 @@ describe('destroyAhrPool — a multi-segment LV is removed once, in one job (cr.
   it('a cached pool over a three-segment origin (one row): uncache, one lvremove, to the end', async () => {
     const executor = world(capture('lvs-cached-multiseg-origin.json'), true)
     const result = await destroyAhrPool(executor, cachedPool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
-    assert.deepEqual(result, { destroyed: 't2' })
+    assert.deepEqual(result, { destroyed: 't2', reload: { ok: true } })
     const lvm = acts(executor).filter(c => ['/usr/sbin/lvconvert', '/usr/sbin/lvremove', '/usr/sbin/vgremove', '/usr/sbin/pvremove'].includes(c.command))
     assert.deepEqual(lvm, [
       { command: '/usr/sbin/lvconvert', args: ['--config', 'devices/allow_mixed_block_sizes=1', '-y', '--uncache', 't2/t2-vol'] },

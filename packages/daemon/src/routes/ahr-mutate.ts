@@ -886,12 +886,19 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
           updateProgress,
           { fstabPath },
         )
+        // The pool is mounted at the new path; a failed reload only leaves
+        // systemd's units stale (operator ruling 2026-11-27). The job still
+        // COMPLETES with its result, the reload joins the warnings, and
+        // `reload` itself stays out of the body.
+        const { reload, ...body } = result
+        const warnings: string[] = []
+        if (!reload.ok)
+          warnings.push(`systemd did not reload after the /etc/fstab line of pool '${name}' was moved to '${mp}' in ${fstabPath} (${reload.message}) — run 'systemctl daemon-reload'`)
         // D3 (cr.38r): the job re-read the advisories under its lock — a
         // claims read that broke since the confirm rides the result (destroy
         // and repair already do).
-        return newAdvisories.length > 0
-          ? { ...result, warnings: [...((result as { warnings?: string[] }).warnings ?? []), ...newAdvisories] }
-          : result
+        warnings.push(...newAdvisories)
+        return warnings.length > 0 ? { ...body, warnings } : body
       }),
       { locks: pre.locks },
     )
@@ -1200,9 +1207,18 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
         // re-read the references before this line; references the confirm did
         // not list ride the RESULT (cr.24 ruling (j): never a failed job).
         const result = await destroyAhrPool(executor, live, updateProgress, { fstabPath, mdadmConfPath, intentDir })
-        if (newAdvisories.length > 0)
-          return { ...result, warnings: [...(result.warnings ?? []), ...newAdvisories] }
-        return result
+        // The teardown is COMPLETE; a failed reload only leaves systemd's
+        // units stale (operator ruling 2026-11-27). The job still COMPLETES
+        // with its full result — the pvremove warning, the sweep's findings,
+        // the advisories — and the reload joins the result's warnings, so a
+        // failed reload no longer throws any of it away. `reload` is the
+        // service's internal fact, never part of the job's body.
+        const { reload, ...body } = result
+        const warnings = [...(body.warnings ?? [])]
+        if (!reload.ok)
+          warnings.push(`systemd did not reload after the pool's /etc/fstab lines were removed from ${fstabPath} (${reload.message}) — run 'systemctl daemon-reload'`)
+        warnings.push(...newAdvisories)
+        return warnings.length > 0 ? { ...body, warnings } : body
       }),
       { locks: pre.locks },
     )

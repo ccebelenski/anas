@@ -1,14 +1,18 @@
 import type { MockFixture } from '../../executor/mock.js'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdirSync } from 'node:fs'
+import fsp, { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import { MockExecutor } from '../../executor/mock.js'
+import { addMount, getMount, removeMount } from '../../parsers/fstab.js'
 import { VGS_ARGS } from '../../parsers/lvm-report.js'
 import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
 import { AHR_ISCSI_DEVICE_TIMEOUT_OPTION, AHR_ISCSI_ORDERING_OPTION, changeAhrMountpoint, createAhrPool, ensureAhrTargetOrdering, remountAhrPool } from '../ahr-create.js'
 import { LVM_MIXED_BLOCK_ARGS } from '../ahr-exec.js'
+import { ahrFstabEntry } from '../ahr-fstab.js'
 import { AHR_FINDMNT_ARGS } from '../ahr-topology.js'
 
 /**
@@ -793,6 +797,46 @@ describe('createAhrPool (Epic 11 + AHR)', () => {
     )
     assert.equal(result.mountpoint, join(mountBase, 't2'), 'the create proceeds at an existing directory leaf')
   })
+
+  // Ruling 2026-11-27: a failed `systemctl daemon-reload` after the line was
+  // written rolls NOTHING back. The pool and its line stay, the mount goes
+  // ahead, the job says what survived and what to run.
+  it('a failed daemon-reload after the line: the pool and line STAY, the mount runs, the job error says what to run', async () => {
+    const executor = creationExecutor([
+      { command: '/usr/bin/systemctl', args: ['daemon-reload'], result: { stdout: '', stderr: 'injected reload failure', exitCode: 1 } },
+    ])
+    executor.addFixture({
+      command: '/usr/sbin/mdadm',
+      args: ['--detail', '--export', '/dev/md/t2-r1'],
+      result: { stdout: `MD_NAME=t2-r1\nMD_UUID=${UUID_R1}\n`, stderr: '', exitCode: 0 },
+    })
+    executor.addFixture({ command: '/usr/bin/realpath', args: [`/dev/disk/by-id/${SMALL}-part1`], result: { stdout: '/dev/sdx1\n', stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: '/usr/bin/realpath', args: [`/dev/disk/by-id/${BIG}-part1`], result: { stdout: '/dev/sdy1\n', stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: '/usr/bin/ls', result: { stdout: '', stderr: '', exitCode: 0 } })
+
+    const mp = join(mountBase, 't2')
+    await assert.rejects(
+      createAhrPool(
+        executor,
+        { name: 't2', tier: 'ahr1', disks: [{ id: BIG, usableBytes: 3 * GIB }, { id: SMALL, usableBytes: 2 * GIB }] },
+        m => progress.push(m),
+        { fstabPath, mdadmConfPath: confPath, mountBase },
+      ),
+      (err: Error) => err.message === `AHR pool create 't2' failed — injected reload failure; the pool is created and mounted at '${mp}'; its line is written in ${fstabPath}; systemd's units are stale — run 'systemctl daemon-reload'; nothing was rolled back`,
+    )
+    // NO teardown verb ran — this is not a rollback.
+    for (const never of ['/usr/sbin/lvremove', '/usr/sbin/vgremove', '/usr/sbin/pvremove'])
+      assert.ok(!executor.calls.some(c => c.command === never), `${never} must not run`)
+    assert.ok(!executor.calls.some(c => c.command === '/usr/sbin/mdadm' && c.args[0] === '--stop'), 'no array was stopped')
+    for (const step of progress) assert.ok(!step.startsWith('Zapping partition table on'), 'no disk was zapped by this path')
+    // What survived: the line, the mounted pool, a warning through PVE's channel.
+    const fstab = await readFile(fstabPath, 'utf8')
+    assert.ok(fstab.includes(`/dev/t2/t2-vol ${mp} btrfs`), fstab)
+    assert.ok(executor.calls.some(c => c.command === '/usr/bin/mount' && c.fdPaths?.[0] === mp), 'the pool mounted')
+    const notify = executor.calls.filter(c => c.command === '/usr/bin/perl').at(-1)!
+    assert.equal(notify.args[2], 'warning')
+    assert.equal(notify.args[3], 'AHR pool created; systemd did not reload')
+  })
 })
 
 /**
@@ -830,8 +874,8 @@ describe('ensureAhrTargetOrdering - the surgical add for a pool that predates is
   })
 
   it('adds the option to that pool line only, and reloads the generator', async () => {
-    const changed = await ensureAhrTargetOrdering(executor, fstabPath, { name: 'lpahr', mountpoint: '/mnt/anas-ahr/lpahr' })
-    assert.equal(changed, true)
+    const ordering = await ensureAhrTargetOrdering(executor, fstabPath, { name: 'lpahr', mountpoint: '/mnt/anas-ahr/lpahr' })
+    assert.deepEqual(ordering, { code: 'added' })
     const after = await readFile(fstabPath, 'utf8')
     assert.ok(after.includes(`/mnt/anas-ahr/lpahr btrfs nofail,subvol=@data,${AHR_ISCSI_ORDERING_OPTION},${AHR_ISCSI_DEVICE_TIMEOUT_OPTION} 0 0`), after)
     // The OTHER AHR pool has no LUN, so its line is byte-identical.
@@ -863,26 +907,62 @@ describe('ensureAhrTargetOrdering - the surgical add for a pool that predates is
   it('is a byte-identical no-op on the second LUN', async () => {
     await ensureAhrTargetOrdering(executor, fstabPath, { name: 'lpahr', mountpoint: '/mnt/anas-ahr/lpahr' })
     const once = await readFile(fstabPath, 'utf8')
-    const changed = await ensureAhrTargetOrdering(executor, fstabPath, { name: 'lpahr', mountpoint: '/mnt/anas-ahr/lpahr' })
-    assert.equal(changed, false)
+    const ordering = await ensureAhrTargetOrdering(executor, fstabPath, { name: 'lpahr', mountpoint: '/mnt/anas-ahr/lpahr' })
+    assert.deepEqual(ordering, { code: 'present' })
     assert.equal(await readFile(fstabPath, 'utf8'), once)
   })
 
   it('finds the line by LV spec when the pool is mounted somewhere else', async () => {
-    const changed = await ensureAhrTargetOrdering(executor, fstabPath, { name: 'lpahr', mountpoint: '/somewhere/else' })
-    assert.equal(changed, true)
+    const ordering = await ensureAhrTargetOrdering(executor, fstabPath, { name: 'lpahr', mountpoint: '/somewhere/else' })
+    assert.deepEqual(ordering, { code: 'added' })
     assert.ok((await readFile(fstabPath, 'utf8')).includes(AHR_ISCSI_ORDERING_OPTION))
   })
 
   it('a pool with no fstab line changes nothing and never throws', async () => {
-    const changed = await ensureAhrTargetOrdering(executor, fstabPath, { name: 'ghost', mountpoint: '/mnt/anas-ahr/ghost' })
-    assert.equal(changed, false)
+    const ordering = await ensureAhrTargetOrdering(executor, fstabPath, { name: 'ghost', mountpoint: '/mnt/anas-ahr/ghost' })
+    assert.deepEqual(ordering, { code: 'no-line' })
     assert.equal(await readFile(fstabPath, 'utf8'), SEED)
   })
 
   it('an unreadable fstab is not fatal - adding a LUN must not fail over ordering', async () => {
-    const changed = await ensureAhrTargetOrdering(executor, join(dir, 'no-such-file'), { name: 'lpahr', mountpoint: '/x' })
-    assert.equal(changed, false)
+    const ordering = await ensureAhrTargetOrdering(executor, join(dir, 'no-such-file'), { name: 'lpahr', mountpoint: '/x' })
+    // An ABSENT file is an honest empty one (nothing to order), not a failure.
+    assert.deepEqual(ordering, { code: 'no-line' })
+  })
+
+  it('a write that cannot happen answers failed with the reason - never a silent "nothing needed"', async () => {
+    // `.bak` a DIRECTORY: the writer's recovery copy cannot be written, so the
+    // edit is refused before a byte changes (the config writer's own rule).
+    await mkdir(`${fstabPath}.bak`)
+    const ordering = await ensureAhrTargetOrdering(executor, fstabPath, { name: 'lpahr', mountpoint: '/mnt/anas-ahr/lpahr' })
+    assert.equal(ordering.code, 'failed')
+    assert.match(ordering.code === 'failed' ? ordering.reason : '', /backup .*\.bak could not be written/)
+    assert.equal(await readFile(fstabPath, 'utf8'), SEED, 'the file kept its bytes')
+  })
+
+  it('a mountpoint on two lines answers failed (the tokens would land on the FOREIGN line)', async () => {
+    // `/mnt/anas-ahr/lpahr/` (trailing slash) BEFORE the pool's own line: the
+    // reviewer reproduced main writing the tokens onto the FOREIGN line.
+    const doubled = [
+      '# static file system information',
+      'UUID=abc / ext4 errors=remount-ro 0 1',
+      '/dev/other/other-vol /mnt/anas-ahr/lpahr/ btrfs nofail 0 0',
+      OLD_LINE,
+      '',
+    ].join('\n')
+    await writeFile(fstabPath, doubled)
+    const ordering = await ensureAhrTargetOrdering(executor, fstabPath, { name: 'lpahr', mountpoint: '/mnt/anas-ahr/lpahr' })
+    assert.equal(ordering.code, 'failed')
+    assert.match(ordering.code === 'failed' ? ordering.reason : '', /more than one \/etc\/fstab line/)
+    assert.equal(await readFile(fstabPath, 'utf8'), doubled, 'the file kept its bytes')
+  })
+
+  it('a daemon-reload that fails after the write answers reload-failed, and the line STAYS', async () => {
+    executor = new MockExecutor()
+    executor.prependFixture({ command: '/usr/bin/systemctl', args: ['daemon-reload'], result: { stdout: '', stderr: 'injected reload failure', exitCode: 1 } })
+    const ordering = await ensureAhrTargetOrdering(executor, fstabPath, { name: 'lpahr', mountpoint: '/mnt/anas-ahr/lpahr' })
+    assert.deepEqual(ordering, { code: 'reload-failed', reason: 'injected reload failure' })
+    assert.ok((await readFile(fstabPath, 'utf8')).includes(AHR_ISCSI_ORDERING_OPTION), 'the line was written and stays')
   })
 })
 
@@ -915,6 +995,476 @@ describe('changeAhrMountpoint — the move never chains a missing parent (cr.52s
     // symlink at `no-parent` as root); the opened-parent rule builds none of it.
     assert.equal(await stat(join(dir, 'no-parent')).then(() => true, () => false), false, 'no chain was created')
     assert.equal(executor.calls.some(c => c.command === '/usr/bin/mount'), false, 'the refused move never mounted at a path it could not make')
+  })
+
+  it('a foreign line spelling the pool mountpoint makes the move refuse — the FOREIGN line is never carried or removed (reviewer-reproduced)', async () => {
+    const moveFstab = join(dir, 'fstab')
+    // `/mnt/old-here/` (a FOREIGN spec) BEFORE the pool's own line at
+    // `/mnt/old-here`: main removed the foreign line and moved the pool onto
+    // it. The owner's duplicate check refuses the whole move instead.
+    const seed = `/dev/other/other-vol /mnt/old-here/ btrfs nofail 0 0\n/dev/tank/tank-vol /mnt/old-here btrfs nofail 0 0\n`
+    await writeFile(moveFstab, seed)
+    const executor = new MockExecutor()
+    for (const command of ['/usr/bin/umount', '/usr/bin/mount', '/usr/bin/systemctl'])
+      executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+    await assert.rejects(
+      changeAhrMountpoint(
+        executor,
+        { name: 'tank', mountpoint: '/mnt/old-here', mounted: false, subvolLayout: true },
+        '/mnt/new-here',
+        () => {},
+        { fstabPath: moveFstab },
+      ),
+      /\/mnt\/old-here is on lines 1 and 2 of \/etc\/fstab/,
+    )
+    assert.equal(await readFile(moveFstab, 'utf8'), seed, 'the file kept its bytes')
+    assert.equal(executor.calls.some(c => c.command === '/usr/bin/mount'), false, 'nothing was mounted')
+  })
+
+  it('a failed daemon-reload after the move: the pool is mounted at the new path, and the returned fact says what is stale (ruling 2026-11-27)', async () => {
+    const moveFstab = join(dir, 'fstab')
+    await writeFile(moveFstab, '/dev/tank/tank-vol /mnt/old-here btrfs nofail 0 0\n')
+    const newMp = join(dir, 'new-here')
+    await mkdir(newMp)
+    const executor = new MockExecutor()
+    for (const command of ['/usr/bin/umount', '/usr/bin/mount'])
+      executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+    executor.prependFixture({ command: '/usr/bin/systemctl', args: ['daemon-reload'], result: { stdout: '', stderr: 'injected reload failure', exitCode: 1 } })
+    const result = await changeAhrMountpoint(
+      executor,
+      { name: 'tank', mountpoint: '/mnt/old-here', mounted: true, subvolLayout: true },
+      newMp,
+      () => {},
+      { fstabPath: moveFstab },
+    )
+    // The move COMPLETES; the reload fact goes back to the route, which turns
+    // it into the job's warning (nothing is rolled back).
+    assert.deepEqual(result, { mountpoint: newMp, reload: { ok: false, message: 'injected reload failure' } })
+    const fstab = await readFile(moveFstab, 'utf8')
+    assert.ok(fstab.includes(`/dev/tank/tank-vol ${newMp} btrfs nofail 0 0`), fstab)
+    assert.ok(!fstab.includes('/mnt/old-here'), fstab)
+    assert.ok(executor.calls.some(c => c.command === '/usr/bin/mount' && c.fdPaths?.[0] === newMp), 'the pool mounted at the new path')
+  })
+
+  it('a DISABLED own line is replaced by ANAS\'s default line at the new path (main\'s bytes) — one line for the volume, never two', async () => {
+    const moveFstab = join(dir, 'fstab')
+    const newMp = join(dir, 'new-here')
+    await mkdir(newMp)
+    await writeFile(moveFstab, `UUID=abc / ext4 errors=remount-ro 0 1\n/dev/tank/tank-vol /mnt/old-here btrfs noatime,nofail,subvol=@data,noauto,x-anas.disabled 0 0\n# tail comment\n`)
+    const executor = new MockExecutor()
+    for (const command of ['/usr/bin/umount', '/usr/bin/mount', '/usr/bin/systemctl'])
+      executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+    const result = await changeAhrMountpoint(
+      executor,
+      { name: 'tank', mountpoint: '/mnt/old-here', mounted: true, subvolLayout: true },
+      newMp,
+      () => {},
+      { fstabPath: moveFstab },
+    )
+    assert.deepEqual(result, { mountpoint: newMp, reload: { ok: true } })
+    // The disabled line is gone and ANAS's default line takes its place: the
+    // volume is on ONE line.
+    assert.equal(
+      await readFile(moveFstab, 'utf8'),
+      `UUID=abc / ext4 errors=remount-ro 0 1\n# tail comment\n/dev/tank/tank-vol ${newMp} btrfs nofail,subvol=@data,x-systemd.before=rtslib-fb-targetctl.service,x-systemd.device-timeout=45s 0 0\n`,
+    )
+  })
+
+  it('a pool whose mountpoint is on more than one line is refused BEFORE the unmount — zero executor calls (reviewer-reproduced)', async () => {
+    const moveFstab = join(dir, 'fstab')
+    // `/mnt/old-here/` (FOREIGN) before the pool's own line at `/mnt/old-here`:
+    // the move used to unmount the pool and only then meet the duplicate refusal.
+    const seed = `/dev/other/other-vol /mnt/old-here/ btrfs nofail 0 0\n/dev/tank/tank-vol /mnt/old-here btrfs nofail 0 0\n`
+    await writeFile(moveFstab, seed)
+    const executor = new MockExecutor()
+    for (const command of ['/usr/bin/umount', '/usr/bin/mount', '/usr/bin/systemctl'])
+      executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+    await assert.rejects(
+      changeAhrMountpoint(
+        executor,
+        { name: 'tank', mountpoint: '/mnt/old-here', mounted: true, subvolLayout: true },
+        join(dir, 'new-here'),
+        () => {},
+        { fstabPath: moveFstab },
+      ),
+      /\/mnt\/old-here is on lines 1 and 2 of \/etc\/fstab/,
+    )
+    assert.deepEqual(executor.calls, [], 'nothing ran — not even the unmount')
+    assert.equal(await readFile(moveFstab, 'utf8'), seed, 'the file kept its bytes')
+  })
+
+  it('a foreign line at the pool mountpoint ABOVE the pool\'s own line: refused BEFORE the unmount, zero executor calls (review3 T2 A8)', async () => {
+    const moveFstab = join(dir, 'fstab')
+    const seed = `/dev/other/other-vol /mnt/old-here ext4 defaults 0 0\n/dev/tank/tank-vol /mnt/old-here btrfs nofail,subvol=@data 0 0\n`
+    await writeFile(moveFstab, seed)
+    const executor = new MockExecutor()
+    for (const command of ['/usr/bin/umount', '/usr/bin/mount', '/usr/bin/systemctl'])
+      executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+    await assert.rejects(
+      changeAhrMountpoint(
+        executor,
+        { name: 'tank', mountpoint: '/mnt/old-here', mounted: true, subvolLayout: true },
+        join(dir, 'new-here'),
+        () => {},
+        { fstabPath: moveFstab },
+      ),
+      /\/mnt\/old-here is on lines 1 and 2 of \/etc\/fstab/,
+    )
+    assert.deepEqual(executor.calls, [], 'nothing ran — not even the unmount')
+    assert.equal(await readFile(moveFstab, 'utf8'), seed, 'the file kept its bytes')
+  })
+
+  it('the pool mountpoint is on two FOREIGN lines and the own line elsewhere: refused BEFORE the unmount, whoever owns the first line (review3 T2)', async () => {
+    const moveFstab = join(dir, 'fstab')
+    const seed = `/dev/other/a /mnt/old-here ext4 defaults 0 0\n/dev/other/b /mnt/old-here ext4 defaults 0 0\n/dev/tank/tank-vol /mnt/elsewhere btrfs nofail,subvol=@data 0 0\n`
+    await writeFile(moveFstab, seed)
+    const executor = new MockExecutor()
+    for (const command of ['/usr/bin/umount', '/usr/bin/mount', '/usr/bin/systemctl'])
+      executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+    await assert.rejects(
+      changeAhrMountpoint(
+        executor,
+        { name: 'tank', mountpoint: '/mnt/old-here', mounted: true, subvolLayout: true },
+        join(dir, 'new-here'),
+        () => {},
+        { fstabPath: moveFstab },
+      ),
+      /\/mnt\/old-here is on lines 1 and 2 of \/etc\/fstab/,
+    )
+    assert.deepEqual(executor.calls, [], 'nothing ran — not even the unmount')
+    assert.equal(await readFile(moveFstab, 'utf8'), seed, 'the file kept its bytes')
+  })
+
+  it('a foreign line at the pool mountpoint and the pool\'s own line elsewhere: the own line moves, the foreign line stays (review3 T2 A10)', async () => {
+    const moveFstab = join(dir, 'fstab')
+    const newMp = join(dir, 'new-here')
+    await mkdir(newMp)
+    await writeFile(moveFstab, `/dev/other/other-vol /mnt/old-here ext4 defaults 0 0\n/dev/tank/tank-vol /mnt/elsewhere btrfs nofail,subvol=@data 0 0\n`)
+    const executor = new MockExecutor()
+    for (const command of ['/usr/bin/umount', '/usr/bin/mount', '/usr/bin/systemctl'])
+      executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+    const result = await changeAhrMountpoint(
+      executor,
+      { name: 'tank', mountpoint: '/mnt/old-here', mounted: true, subvolLayout: true },
+      newMp,
+      () => {},
+      { fstabPath: moveFstab },
+    )
+    assert.deepEqual(result, { mountpoint: newMp, reload: { ok: true } })
+    const text = await readFile(moveFstab, 'utf8')
+    assert.ok(text.includes('/dev/other/other-vol /mnt/old-here ext4 defaults 0 0'), text)
+    assert.ok(text.includes(`/dev/tank/tank-vol ${newMp} btrfs nofail,subvol=@data 0 0`), text)
+    assert.ok(!text.includes('/mnt/elsewhere'), text)
+    assert.equal(text.split('/mnt/old-here').length - 1, 1, 'the foreign line is the only line left at the old mountpoint')
+    assert.equal(text.split(newMp).length - 1, 1, 'the own line is on one line at the new mountpoint')
+  })
+
+  it('own.9 b fold 3: a line at the pool mountpoint that is not the LV path stands for the pool — it is REPLACED as main did, never left behind', async () => {
+    const moveFstab = join(dir, 'fstab')
+    const newMp = join(dir, 'new-here')
+    await mkdir(newMp)
+    // No line of the pool's own; the line at its mountpoint is the same
+    // filesystem under another name (`UUID=`). Main removed it and wrote ANAS's
+    // default line at the new path. Leaving it would mount one volume twice
+    // after a reboot (the UUID= line at the old path, the default at the new).
+    const seed = 'UUID=1234-abcd /mnt/old-here btrfs noatime 0 0\n'
+    await writeFile(moveFstab, seed)
+    const executor = new MockExecutor()
+    for (const command of ['/usr/bin/umount', '/usr/bin/mount', '/usr/bin/systemctl'])
+      executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+    const result = await changeAhrMountpoint(
+      executor,
+      { name: 'tank', mountpoint: '/mnt/old-here', mounted: true, subvolLayout: true },
+      newMp,
+      () => {},
+      { fstabPath: moveFstab },
+    )
+    assert.deepEqual(result, { mountpoint: newMp, reload: { ok: true } })
+    const text = await readFile(moveFstab, 'utf8')
+    // main's transform for the same input: removeMount at the pool's
+    // mountpoint, then the default line at the new path — one volume, one line.
+    assert.equal(text, addMount(removeMount(seed, '/mnt/old-here'), ahrFstabEntry('tank', newMp, true)))
+    // And the bytes, spelled out.
+    assert.equal(
+      text,
+      `/dev/tank/tank-vol ${newMp} btrfs nofail,subvol=@data,x-systemd.before=rtslib-fb-targetctl.service,x-systemd.device-timeout=45s 0 0\n`,
+    )
+    assert.ok(!text.includes('/mnt/old-here'), text)
+    assert.ok(executor.calls.some(c => c.command === '/usr/bin/mount' && c.fdPaths?.[0] === newMp), 'the pool mounted at the new path')
+  })
+
+  it('the pre-check refuses a DISABLED own line on a layout that could not be read, before the unmount — the disabled branch\'s layout throw is unreachable', async () => {
+    const moveFstab = join(dir, 'fstab')
+    const seed = `/dev/tank/tank-vol /mnt/old-here btrfs nofail,subvol=@data,noauto,x-anas.disabled 0 0\n`
+    await writeFile(moveFstab, seed)
+    const executor = new MockExecutor()
+    for (const command of ['/usr/bin/umount', '/usr/bin/mount', '/usr/bin/systemctl'])
+      executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+    await assert.rejects(
+      changeAhrMountpoint(
+        executor,
+        { name: 'tank', mountpoint: '/mnt/old-here', mounted: true, subvolLayout: null },
+        join(dir, 'new-here'),
+        () => {},
+        { fstabPath: moveFstab },
+      ),
+      (err: Error) => err.message === `pool 'tank' is not mounted, so its layout cannot be read, and it has no line of its own in ${moveFstab} to carry — nothing was unmounted. Mount it from the Hybrid RAID view, then try again`,
+    )
+    assert.deepEqual(executor.calls, [], 'nothing ran — not even the unmount')
+    assert.equal(await readFile(moveFstab, 'utf8'), seed, 'the file kept its bytes')
+  })
+
+  /** Run `act` once, when the move's own umount has returned (review3's edit window). */
+  function whenUnmounted(executor: MockExecutor, act: () => void | Promise<void>): void {
+    const exec = executor as unknown as { exec: (c: string, a: string[], o?: unknown) => Promise<unknown> }
+    const real = exec.exec.bind(executor)
+    exec.exec = async (c: string, a: string[], o?: unknown) => {
+      const r = await real(c, a, o)
+      if (c === '/usr/bin/umount')
+        await act()
+      return r
+    }
+  }
+
+  /** Rewrite the file AFTER its `nth` read, once — a window when the pool is not unmounted (the fsp seam). */
+  function editAfterReads(path: string, nth: number, edit: (text: string) => string): () => void {
+    const real = fsp.readFile
+    let seen = 0
+    const faked = async (...args: unknown[]): Promise<unknown> => {
+      const out = await (real as (...a: unknown[]) => Promise<unknown>)(...args)
+      seen += 1
+      if (args[0] === path && seen === nth)
+        await writeFile(path, edit(String(out)))
+      return out
+    }
+    ;(fsp as unknown as { readFile: unknown }).readFile = faked
+    syncBuiltinESMExports()
+    return () => {
+      ;(fsp as unknown as { readFile: unknown }).readFile = real
+      syncBuiltinESMExports()
+    }
+  }
+
+  it('W7: a line appears at the new mountpoint while the pool is unmounted — exists names the new path and the unmount (review3 W7)', async () => {
+    const moveFstab = join(dir, 'fstab')
+    const newMp = join(dir, 'new-here')
+    await mkdir(newMp)
+    await writeFile(moveFstab, '# tail comment\n')
+    const executor = new MockExecutor()
+    for (const command of ['/usr/bin/umount', '/usr/bin/mount', '/usr/bin/systemctl'])
+      executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+    whenUnmounted(executor, () => writeFile(moveFstab, `/dev/other/y ${newMp} ext4 defaults 0 0\n# tail comment\n`))
+    await assert.rejects(
+      changeAhrMountpoint(
+        executor,
+        { name: 'tank', mountpoint: '/mnt/old-here', mounted: true, subvolLayout: true },
+        newMp,
+        () => {},
+        { fstabPath: moveFstab },
+      ),
+      (err: Error) => err.message === `Mount '${newMp}' is already in /etc/fstab; pool 'tank' was already unmounted by this job and stays unmounted — mount it from the Hybrid RAID view at '/mnt/old-here'`,
+    )
+    assert.ok(executor.calls.some(c => c.command === '/usr/bin/umount'), 'the pool was unmounted')
+    assert.equal(executor.calls.some(c => c.command === '/usr/bin/mount'), false, 'nothing was mounted')
+  })
+
+  it('W6: a line appears at the new mountpoint while the own line is being moved — the move refuses, naming the new path and the unmount (review3 W6)', async () => {
+    const moveFstab = join(dir, 'fstab')
+    const newMp = join(dir, 'new-here')
+    await mkdir(newMp)
+    await writeFile(moveFstab, `/dev/tank/tank-vol /mnt/old-here btrfs noatime,nofail,subvol=@data 0 0\n`)
+    const executor = new MockExecutor()
+    for (const command of ['/usr/bin/umount', '/usr/bin/mount', '/usr/bin/systemctl'])
+      executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+    whenUnmounted(executor, () => writeFile(moveFstab, `/dev/other/y ${newMp} ext4 defaults 0 0\n/dev/tank/tank-vol /mnt/old-here btrfs noatime,nofail,subvol=@data 0 0\n`))
+    await assert.rejects(
+      changeAhrMountpoint(
+        executor,
+        { name: 'tank', mountpoint: '/mnt/old-here', mounted: true, subvolLayout: true },
+        newMp,
+        () => {},
+        { fstabPath: moveFstab },
+      ),
+      (err: Error) => err.message === `Mount '${newMp}' is already in /etc/fstab; pool 'tank' was already unmounted by this job and stays unmounted — mount it from the Hybrid RAID view at '/mnt/old-here'`,
+    )
+    assert.equal(executor.calls.some(c => c.command === '/usr/bin/mount'), false, 'nothing was mounted')
+  })
+
+  it('W8: the operator moves the line to the new mountpoint during the unmount — the line at the target IS the one being moved, so the job carries it and mounts (main)', async () => {
+    const moveFstab = join(dir, 'fstab')
+    const newMp = join(dir, 'new-here')
+    await mkdir(newMp)
+    await writeFile(moveFstab, `# head\n/dev/tank/tank-vol /mnt/old-here btrfs noatime,nofail,subvol=@data 0 0\n# tail comment\n`)
+    const executor = new MockExecutor()
+    for (const command of ['/usr/bin/umount', '/usr/bin/mount', '/usr/bin/systemctl'])
+      executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+    whenUnmounted(executor, () => writeFile(moveFstab, `# head\n/dev/tank/tank-vol ${newMp} btrfs noatime,nofail,subvol=@data 0 0\n# tail comment\n`))
+    const result = await changeAhrMountpoint(
+      executor,
+      { name: 'tank', mountpoint: '/mnt/old-here', mounted: true, subvolLayout: true },
+      newMp,
+      () => {},
+      { fstabPath: moveFstab },
+    )
+    assert.deepEqual(result, { mountpoint: newMp, reload: { ok: true } })
+    const text = await readFile(moveFstab, 'utf8')
+    assert.equal(text.split('/dev/tank/tank-vol').length - 1, 1, `the volume is on ONE line: ${text}`)
+    assert.ok(executor.calls.some(c => c.command === '/usr/bin/mount' && c.fdPaths?.[0] === newMp), 'the pool mounted at the new path')
+  })
+
+  it('the operator moves the pool\'s ONLY line to the new mountpoint during the unmount — the file already says it: nothing is written, no reload, the pool mounts', async () => {
+    const moveFstab = join(dir, 'fstab')
+    const newMp = join(dir, 'new-here')
+    await mkdir(newMp)
+    await writeFile(moveFstab, `/dev/tank/tank-vol /mnt/old-here btrfs noatime,nofail,subvol=@data 0 0\n`)
+    const executor = new MockExecutor()
+    for (const command of ['/usr/bin/umount', '/usr/bin/mount', '/usr/bin/systemctl'])
+      executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+    const byHand = `/dev/tank/tank-vol ${newMp} btrfs noatime,nofail,subvol=@data 0 0\n`
+    whenUnmounted(executor, () => writeFile(moveFstab, byHand))
+    const result = await changeAhrMountpoint(
+      executor,
+      { name: 'tank', mountpoint: '/mnt/old-here', mounted: true, subvolLayout: true },
+      newMp,
+      () => {},
+      { fstabPath: moveFstab },
+    )
+    assert.deepEqual(result, { mountpoint: newMp, reload: { ok: true } })
+    assert.equal(await readFile(moveFstab, 'utf8'), byHand, 'the file keeps the operator\'s bytes')
+    assert.ok(!executor.calls.some(c => c.command === '/usr/bin/systemctl'), 'nothing was written, so no reload ran')
+    assert.ok(executor.calls.some(c => c.command === '/usr/bin/mount' && c.fdPaths?.[0] === newMp), 'the pool mounted at the new path')
+  })
+
+  it('W1: an option added to the pool\'s line between the first read and the lock (UNMOUNTED pool) is CARRIED — the decision runs under the lock', async () => {
+    const moveFstab = join(dir, 'fstab')
+    const newMp = join(dir, 'new-here')
+    await mkdir(newMp)
+    await writeFile(moveFstab, `UUID=abc / ext4 errors=remount-ro 0 1\n/dev/tank/tank-vol /mnt/old-here btrfs noatime,nofail,subvol=@data 0 0\n# tail comment\n`)
+    const executor = new MockExecutor()
+    for (const command of ['/usr/bin/umount', '/usr/bin/mount', '/usr/bin/systemctl'])
+      executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+    const undo = editAfterReads(moveFstab, 1, text => text.replace('noatime,nofail', 'noatime,compress=zstd,nofail'))
+    try {
+      const result = await changeAhrMountpoint(
+        executor,
+        { name: 'tank', mountpoint: '/mnt/old-here', mounted: false, subvolLayout: true },
+        newMp,
+        () => {},
+        { fstabPath: moveFstab },
+      )
+      assert.deepEqual(result, { mountpoint: newMp, reload: { ok: true } })
+    }
+    finally {
+      undo()
+    }
+    const text = await readFile(moveFstab, 'utf8')
+    const carried = text.split('\n').find(line => line.includes('/dev/tank/tank-vol') && line.includes(newMp))
+    assert.ok(carried !== undefined && carried.includes('compress=zstd'), `the operator's option is CARRIED: ${text}`)
+    assert.ok(!text.includes('/mnt/old-here'), text)
+  })
+
+  it('a base sentence that ends with a full stop keeps one punctuation mark before the unmount clause', async () => {
+    const moveFstab = join(dir, 'fstab')
+    const newMp = join(dir, 'new-here')
+    await mkdir(newMp)
+    await writeFile(moveFstab, `/dev/tank/tank-vol /mnt/old-here btrfs noatime,nofail,subvol=@data 0 0\n`)
+    const executor = new MockExecutor()
+    for (const command of ['/usr/bin/umount', '/usr/bin/mount', '/usr/bin/systemctl'])
+      executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+    // The backup path becomes a directory during the unmount: the writer answers
+    // backup-failed, whose sentence ends with "Nothing was changed."
+    whenUnmounted(executor, () => mkdirSync(`${moveFstab}.bak`))
+    await assert.rejects(
+      changeAhrMountpoint(
+        executor,
+        { name: 'tank', mountpoint: '/mnt/old-here', mounted: true, subvolLayout: true },
+        newMp,
+        () => {},
+        { fstabPath: moveFstab },
+      ),
+      (err: Error) => err.message === `Could not write the backup ${moveFstab}.bak of ${moveFstab} (EISDIR). Nothing was changed; pool 'tank' was already unmounted by this job and stays unmounted — mount it from the Hybrid RAID view at '/mnt/old-here'`,
+    )
+  })
+
+  it('a line the operator edits during the unmount is CARRIED to the new mountpoint — the decision runs under the lock (main\'s behaviour), never a stale overwrite', async () => {
+    const moveFstab = join(dir, 'fstab')
+    const newMp = join(dir, 'new-here')
+    await mkdir(newMp)
+    const seed = `UUID=abc / ext4 errors=remount-ro 0 1\n/dev/tank/tank-vol /mnt/old-here btrfs noatime,nofail,subvol=@data 0 0\n`
+    const edited = `UUID=abc / ext4 errors=remount-ro 0 1\n/dev/tank/tank-vol /mnt/old-here btrfs noatime,compress=zstd,nofail,subvol=@data 0 0\n`
+    await writeFile(moveFstab, seed)
+    const executor = new MockExecutor()
+    for (const command of ['/usr/bin/umount', '/usr/bin/mount', '/usr/bin/systemctl'])
+      executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+    // The operator's edit lands AFTER the first read, while the umount runs.
+    whenUnmounted(executor, () => writeFile(moveFstab, edited))
+    const result = await changeAhrMountpoint(
+      executor,
+      { name: 'tank', mountpoint: '/mnt/old-here', mounted: true, subvolLayout: true },
+      newMp,
+      () => {},
+      { fstabPath: moveFstab },
+    )
+    assert.deepEqual(result, { mountpoint: newMp, reload: { ok: true } })
+    const text = await readFile(moveFstab, 'utf8')
+    const carried = text.split('\n').find(line => line.includes('/dev/tank/tank-vol') && line.includes(newMp))
+    assert.ok(carried !== undefined && carried.includes('compress=zstd'), `the operator's option is CARRIED: ${text}`)
+    assert.ok(!text.includes('/mnt/old-here'), text)
+    assert.ok(executor.calls.some(c => c.command === '/usr/bin/mount' && c.fdPaths?.[0] === newMp), 'the pool mounted at the new path')
+  })
+
+  it('W10: the operator re-points the pool\'s own line to a third path during the unmount — ONE line for the volume, at the new mountpoint, exactly as main', async () => {
+    const moveFstab = join(dir, 'fstab')
+    const newMp = join(dir, 'new-here')
+    await mkdir(newMp)
+    const head = 'UUID=abc / ext4 errors=remount-ro 0 1\n'
+    const tail = '# tail comment\n'
+    await writeFile(moveFstab, `${head}/dev/tank/tank-vol /mnt/old-here btrfs noatime,nofail,subvol=@data 0 0\n${tail}`)
+    const third = `${head}/dev/tank/tank-vol /mnt/third btrfs noatime,nofail,subvol=@data 0 0\n${tail}`
+    const executor = new MockExecutor()
+    for (const command of ['/usr/bin/umount', '/usr/bin/mount', '/usr/bin/systemctl'])
+      executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+    whenUnmounted(executor, () => writeFile(moveFstab, third))
+    const result = await changeAhrMountpoint(
+      executor,
+      { name: 'tank', mountpoint: '/mnt/old-here', mounted: true, subvolLayout: true },
+      newMp,
+      () => {},
+      { fstabPath: moveFstab },
+    )
+    assert.deepEqual(result, { mountpoint: newMp, reload: { ok: true } })
+    // main's transform, on the same input: it decides under its lock from the
+    // line it FINDS (now at /mnt/third) and moves that one line to the new path.
+    const found = getMount(third, '/mnt/third')
+    if (found === undefined)
+      throw new Error('the fixture must parse the third-path line')
+    const expected = addMount(removeMount(third, '/mnt/third'), { ...found, mountpoint: newMp })
+    const text = await readFile(moveFstab, 'utf8')
+    assert.equal(text, expected, 'the bytes are main\'s transform on the same input')
+    assert.equal(text.split('/dev/tank/tank-vol').length - 1, 1, 'the volume is on ONE line')
+    assert.ok(!text.includes('/mnt/third'), text)
+  })
+
+  it('A15: a line already at the new mountpoint at the first read refuses BEFORE the unmount — zero executor calls', async () => {
+    const moveFstab = join(dir, 'fstab')
+    const newMp = join(dir, 'new-here')
+    const seed = `UUID=abc / ext4 errors=remount-ro 0 1\n/dev/tank/tank-vol /mnt/old-here btrfs noatime,nofail,subvol=@data 0 0\n/dev/other/y ${newMp} ext4 defaults 0 0\n`
+    await writeFile(moveFstab, seed)
+    const executor = new MockExecutor()
+    for (const command of ['/usr/bin/umount', '/usr/bin/mount', '/usr/bin/systemctl'])
+      executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+    await assert.rejects(
+      changeAhrMountpoint(
+        executor,
+        { name: 'tank', mountpoint: '/mnt/old-here', mounted: true, subvolLayout: true },
+        newMp,
+        () => {},
+        { fstabPath: moveFstab },
+      ),
+      (err: Error) => err.message === `Mount '${newMp}' is already in /etc/fstab`,
+    )
+    assert.deepEqual(executor.calls, [], 'nothing ran — not even the unmount')
+    assert.equal(await readFile(moveFstab, 'utf8'), seed, 'the file kept its bytes')
   })
 
   it('a move of a pool whose layout could not be read refuses on an unreadable fstab, naming EISDIR, before anything is unmounted', async () => {

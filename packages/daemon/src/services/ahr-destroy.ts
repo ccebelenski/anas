@@ -3,9 +3,10 @@ import type { CommandExecutor } from '../executor/types.js'
 import type { FindmntNode } from '../parsers/findmnt.js'
 import type { ByIdMap } from '../parsers/lsblk.js'
 import type { LsblkIndex, PartInfo } from './ahr-topology.js'
+import type { RemoveTarget } from './fstab-owner.js'
 import { parseByIdToKernel, parseDiskByIdListing } from '../parsers/disk-by-id.js'
 import { effectiveMountAt, parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
-import { hasExactMountLine, parseFstab, removeExactMountLine, removeMountLinesBySpec } from '../parsers/fstab.js'
+import { hasExactMountLine, parseFstab } from '../parsers/fstab.js'
 import { lvIsCacheTarget, LVS_ARGS, parseLvsReport, parsePvsReport, parseVgsReport, PVS_ARGS, VGS_ARGS } from '../parsers/lvm-report.js'
 import { isMdPvName, matchCachePartitionLabel, UNKNOWN_PV_NAME } from './ahr-cache-state.js'
 import { uncacheAhrLv } from './ahr-cache.js'
@@ -15,8 +16,10 @@ import { clearIntent } from './ahr-intent.js'
 import { unpinArrays } from './ahr-mdadm-conf.js'
 import { ahrLvPath } from './ahr-paths.js'
 import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS, dmName, indexLsblk, isLsblkTree, stripSubvolSuffix } from './ahr-topology.js'
-import { editConfig, readConfig } from './config-writer.js'
+import { readConfig } from './config-writer.js'
 import { fstabFile } from './fstab-file.js'
+import { fstabMounts } from './fstab-owner.js'
+import { mountChangeError } from './mount-change-error.js'
 import { ahrSnapshotsMountpoint } from './share-selfservice.js'
 
 /**
@@ -55,7 +58,6 @@ import { ahrSnapshotsMountpoint } from './share-selfservice.js'
  */
 
 const UMOUNT = '/usr/bin/umount'
-const SYSTEMCTL = '/usr/bin/systemctl'
 const LVS = '/usr/sbin/lvs'
 const VGS = '/usr/sbin/vgs'
 const PVS = '/usr/sbin/pvs'
@@ -145,6 +147,15 @@ export interface AhrDestroyOptions {
  */
 export interface AhrDestroyResult {
   destroyed: string
+  /**
+   * What the `systemctl daemon-reload` after the fstab lines said (the owner
+   * runs it as part of every write that changed the file, own.9). `ok: false`
+   * means it failed or could not run — the destroy is still COMPLETE (the
+   * lines are gone, the stack is down) and the caller says what to run
+   * (operator ruling 2026-11-27). A destroy that removed no line reloads
+   * nothing and is `ok: true`.
+   */
+  reload: { ok: true } | { ok: false, message: string }
   /** Member partitions the label sweep zeroed — no array named them. */
   sweptPartitions?: string[]
   /** Detached member disks the sweep zapped (they carried only this pool). */
@@ -215,6 +226,27 @@ export async function destroyAhrPool(
   const { name } = pool
   const mdadmConfPath = resolveMdadmConfPath(opts.mdadmConfPath)
   const wipedByCaller = pool.disksWipedByCaller === true
+
+  // The fstab lines go through the OWNER, which writes and reloads as one act
+  // (own.9). A reload that failed is REMEMBERED, never a stop: by the time it
+  // runs the lines are gone and stopping would strand a pool with its lines
+  // removed and its volumes intact (operator ruling 2026-11-27). systemd
+  // re-reads the WHOLE file on every reload, so the LAST one this destroy runs
+  // decides: a later success clears an earlier failure.
+  let reloadFailure: string | null = null
+  const removeLine = async (target: RemoveTarget, mountpoint: string): Promise<void> => {
+    const change = await fstabMounts.remove(executor, opts.fstabPath, target)
+    if (change.code === 'absent')
+      return // the goal state — an already-gone line is done
+    if (change.code === 'written') {
+      reloadFailure = change.reload.ok ? null : change.reload.message
+      return
+    }
+    const failed = mountChangeError(change, { mountpoint, fstabPath: opts.fstabPath })
+    if (failed !== null)
+      throw failed
+    throw new Error(`the /etc/fstab owner answered '${change.code}' to a remove for ${mountpoint} — the destroy cannot continue`)
+  }
 
   // --- WHO the pool is, read before anything changes (story ident.3) --------
   // cr3 AHR-CORE-L9: mdadm.conf is read STRICTLY first. The identity reader
@@ -506,14 +538,11 @@ export async function destroyAhrPool(
     updateProgress(`Leaving the /etc/fstab line for ${other.spec} at ${other.mountpoint} alone: it is not the volume of pool '${name}'`)
   for (const mp of ownMountpoints) {
     updateProgress(`Removing /etc/fstab entry for ${mp}`)
-    await editConfig(opts.fstabPath, current => removeMountLinesBySpec(current, lvSpec, mp))
+    await removeLine({ by: 'spec', spec: lvSpec, mountpoint: mp }, mp)
   }
   for (const entry of writtenLines) {
     updateProgress(`Removing the /etc/fstab entry this job wrote for ${entry.mountpoint}`)
-    await editConfig(opts.fstabPath, current => removeExactMountLine(current, entry))
-  }
-  if (ownMountpoints.length > 0 || writtenLines.length > 0) {
-    await run(executor, SYSTEMCTL, ['daemon-reload'])
+    await removeLine({ by: 'line', entry }, entry.mountpoint)
   }
 
   // --- LVM teardown (each layer checked live before acting; the gate above
@@ -710,6 +739,7 @@ export async function destroyAhrPool(
 
   return {
     destroyed: name,
+    reload: reloadFailure === null ? { ok: true } : { ok: false, message: reloadFailure },
     ...(sweptPartitions.length > 0 ? { sweptPartitions } : {}),
     ...(sweptDisks.length > 0 ? { sweptDisks } : {}),
     ...(preservedDisks.length > 0 ? { preservedDisks } : {}),

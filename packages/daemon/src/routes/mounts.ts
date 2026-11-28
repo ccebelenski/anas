@@ -4,6 +4,7 @@ import type { CommandExecutor, ExecResult } from '../executor/types.js'
 import type { JobQueue } from '../jobs/queue.js'
 import type { BoundId, ConfirmStore } from '../safety/confirm.js'
 import type { Advisory, Gate, GuardReads, GuardSpec, Refusal } from '../safety/guard.js'
+import type { ChangeStep, MountChange, MountItem } from '../services/fstab-owner.js'
 import type { IscsiPaths } from '../services/iscsi.js'
 import type { LiveAtTarget } from '../services/mount-match.js'
 import type { CredentialsFileContent, MountTestStages, StoredProbeCredentials } from '../services/mounts.js'
@@ -12,16 +13,16 @@ import { join, resolve as resolvePath } from 'node:path'
 import { AbsolutePath, CreateMountRequest, DeleteMountQuery, MountCifsSec, MountNfsSec, MountStateRequest, MountTestRequest, normalizeMountTarget, sameConfigPath, UpdateMountRequest } from '@anas/shared'
 import { CommandTimeoutError } from '../executor/deadline.js'
 import { classifyKind, parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
-import { addNewMount, ANAS_MARKER, carriesAutomount, carriesInlineSecret, cifsCredentialTokenScan, directMountOptionArgs, disableMount, enableMount, getMount, hasExactLine, hasMount, isCifs, isNfs, linesFor, mountAlreadyInFstab, mountLine, removeExactLine, removeMount, replaceExactLine, replaceMount, serializeMountLine } from '../parsers/fstab.js'
+import { ANAS_MARKER, carriesAutomount, carriesInlineSecret, cifsCredentialTokenScan, directMountOptionArgs, getMount, hasMount, isCifs, isNfs, linesFor, mountAlreadyInFstab, mountLine, serializeMountLine } from '../parsers/fstab.js'
 import { PVE_STORAGE_CFG, readPveMountPathsStrict, readPveTerritoryClaims, readZfsMountpoints } from '../parsers/pve-storage.js'
 import { guardCheck, guardConfirm, guarded, GuardRefusalError, mountClaim, sendRefusal } from '../safety/guard.js'
 import { ahrMountBase } from '../services/ahr-paths.js'
 import { diagnoseBusyPath, enrichBusyError, formatHolders, runFuser, toolNotFound } from '../services/busy-diagnosis.js'
 import { duplicateKeyRefusal } from '../services/config-duplicates.js'
-import { editConfig, writeFileAtomic } from '../services/config-writer.js'
-import { withFileLock } from '../services/file-lock.js'
 import { fstabFile } from '../services/fstab-file.js'
+import { fstabMounts } from '../services/fstab-owner.js'
 import { createIscsiClaimCache, heldByLun, heldByLunRefusal } from '../services/iscsi-held.js'
+import { mountChangeError, withUnmountClause } from '../services/mount-change-error.js'
 import { describeLive, liveAtTarget, specMatchesLive } from '../services/mount-match.js'
 import {
   ahrPinnedSpecs,
@@ -70,7 +71,12 @@ import { ownershipRefusal } from '../services/pve-footprint.js'
 import { zodIssue } from '../validation.js'
 import { requireIdentity } from './identity.js'
 
-const SYSTEMCTL = '/usr/bin/systemctl'
+/**
+ * The bound revision of a mountpoint with NO /etc/fstab line: a Remove may act
+ * on a session mount that has none, and a null revision is an UNBOUND door. A
+ * line hash is 64 hex characters, so this cannot collide with one.
+ */
+const NO_LINE_REVISION = 'no-line'
 const MOUNT = '/usr/bin/mount'
 const UMOUNT = '/usr/bin/umount'
 const LSOF = '/usr/bin/lsof'
@@ -548,33 +554,17 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
    * `<fstab>.bak` — a copy of the file as it was before that edit, 0644 —
    * still holds it. A byte-identical second edit does not refresh it (the
    * writer skips a no-op edit, `next === before`), so the line in the backup
-   * is replaced through the writer's own atomic helper: the old raw line by
-   * the new one (or dropped, after a Remove); every other byte of the backup
-   * stays. When the secret is still in the backup after that (an older
-   * spelling of the line), the job says so with the one command that clears it.
+   * is replaced through the owner's own scrub: the old raw line by the new one
+   * (or dropped, after a Remove); every other byte of the backup stays. When
+   * the secret is still in the backup after that (an older spelling of the
+   * line), the job says so with the one command that clears it.
    */
   async function scrubFstabBackup(oldRaw: string, newRaw: string | null, entry: MountEntry): Promise<string | undefined> {
     const bak = fstabFile.backupPath(fstabPath)
     const secrets = [entry.inlineCredentials?.password, entry.inlineCredentials?.password2, ...(entry.secretOptions ?? [])].filter((v): v is string => typeof v === 'string' && v !== '')
     const clear = `/etc/fstab's backup ${bak} still holds the password this edit took off the line — clear it on the node: cp ${fstabPath} ${bak}`
-    // The backup is the writer's copy of this fstab, so the scrub holds the
-    // writer's own per-file lock while it reads, edits and replaces it.
-    return withFileLock(fstabPath, async () => {
-      let text: string
-      try {
-        text = await readFile(bak, 'utf8')
-      }
-      catch (err) {
-        return (err as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : clear
-      }
-      const holds = (t: string): boolean => hasExactLine(t, oldRaw) || secrets.some(sec => t.includes(sec))
-      if (!holds(text))
-        return undefined
-      const next = newRaw === null ? removeExactLine(text, oldRaw) : replaceExactLine(text, oldRaw, newRaw)
-      if (holds(next))
-        return clear
-      return writeFileAtomic(bak, next).then(() => undefined, () => clear)
-    })
+    const result = await fstabMounts.scrubBackup(fstabPath, oldRaw, newRaw, secrets)
+    return result.code === 'still-holds' ? clear : undefined
   }
 
   /** A state gate: `holds(o)` must be true, else the refusal (the route's 4xx, the job's error). */
@@ -670,19 +660,75 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
   }
 
   /**
-   * Change the one /etc/fstab line of `mp`: refuses, with the file's bytes
-   * kept, when the mountpoint is on more than one line at the moment of the
-   * write; otherwise writes what `change` returns for the current text.
+   * What the job does after the /etc/fstab owner answered a change (own.9):
+   * the same error classes and sentences main threw, built from the owner's
+   * facts. `written` and `unchanged` are the caller's to read (the reload and
+   * the no-op); every other code means nothing was written.
    */
-  async function editMountLine(mp: string, change: (current: string) => string): Promise<void> {
-    await editConfig(fstabPath, (current) => {
-      // Last-moment backstop: a second line for the mountpoint appeared since
-      // the gate read — refuse, the file keeps its bytes.
-      const dup = duplicateFstabLines(current, mp)
-      if (dup)
-        throw new GuardRefusalError(dup)
-      return change(current)
-    })
+  function settleMountChange(result: MountChange, mp: string, confirmed: boolean): Error | null {
+    return mountChangeError(result, { mountpoint: mp, fstabPath, confirmed })
+  }
+
+  /**
+   * `settleMountChange`, told that THIS job already unmounted the mountpoint:
+   * the disable and remove jobs unmount a mounted line BEFORE they touch it,
+   * so an owner answer that wrote nothing must not claim nothing happened. The
+   * `changed` answer gets its own sentence (the unmount stands); every other
+   * code keeps its exact sentence with the unmount named after it. The error's
+   * class, status and code are the ones `settleMountChange` gave.
+   */
+  function settleMountChangeAfterUnmount(result: MountChange, mp: string, confirmed: boolean, unmounted: boolean): Error | null {
+    const failed = settleMountChange(result, mp, confirmed)
+    if (failed === null || !unmounted)
+      return failed
+    const clause = `'${mp}' was already unmounted by this job and stays unmounted`
+    if (result.code === 'changed')
+      return new GuardRefusalError({ status: 409, code: 'STATE_CHANGED', message: `${withUnmountClause(`Mount '${mp}' changed while the job ran — its /etc/fstab line was left as it is`, clause)}. Reload and try again.` })
+    if (failed instanceof GuardRefusalError)
+      return new GuardRefusalError({ ...failed.refusal, message: withUnmountClause(failed.refusal.message, clause) })
+    failed.message = withUnmountClause(failed.message, clause)
+    return failed
+  }
+
+  /** The owner's steps as the job's own progress lines (own.9). */
+  function reloadStep(updateProgress: (message: string) => void): (step: ChangeStep) => void {
+    return (step) => {
+      if (step === 'reloading')
+        updateProgress('Reloading systemd (daemon-reload)')
+    }
+  }
+
+  /**
+   * Whether the line a change is about to take out of service carried an
+   * automount — asked of the item the owner held BEFORE the change, by the
+   * same parser fact the transforms used to capture from the text.
+   */
+  function automountBefore(item: MountItem | null): boolean {
+    return item !== null && carriesAutomount(item.raw, item.mount.mountpoint)
+  }
+
+  /**
+   * The revision a mount change is bound to (own.9: the owner's own item
+   * revision — ONE hash computation, shared with `fstabLineRevision`). update,
+   * enable and disable are gated on a line, so it is always the line's hash;
+   * remove may act on a mount with no line, whose bound value is the constant.
+   */
+  function mountRevision(o: MountObject): string {
+    return fstabLineRevision(o.fstabText, o.mountpoint) ?? NO_LINE_REVISION
+  }
+
+  /**
+   * The job failure when the line was written and `systemctl daemon-reload`
+   * then failed (operator ruling 2026-11-27): the line STAYS — the config is
+   * the state — nothing is rolled back, and the job says what survives and
+   * what to run. A job error carries no warnings of its own (jobs/queue.ts
+   * fails a job with `error.message` only), so the after-steps' warnings ride
+   * the sentence, `; `-joined.
+   */
+  function reloadFailedError(verb: 'update' | 'enable' | 'disable' | 'remove', mp: string, why: string, warnings: string[]): Error {
+    const line = verb === 'remove' ? `the line is removed from ${fstabPath}` : `the line is written in ${fstabPath}`
+    const sentence = `Mount ${verb} '${mp}' failed — ${why}; ${line}; systemd's units are stale — run 'systemctl daemon-reload'; nothing was rolled back`
+    return new Error([sentence, ...warnings].join('; '))
   }
 
   /**
@@ -748,7 +794,9 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
             return { spec: o.live.real.source, fstype: o.live.real.fstype }
           return { spec: 'none', fstype: 'none' }
         },
-        ...(verb === 'update' ? { revision: async (o: MountObject) => fstabLineRevision(o.fstabText, o.mountpoint) } : {}),
+        ...(verb === 'update' || verb === 'enable' || verb === 'disable' || verb === 'remove'
+          ? { revision: async (o: MountObject) => mountRevision(o) }
+          : {}),
         ...(verb === 'remove' ? { scope: async (o: MountObject) => ({ credentialsFile: credentialsFileOf(o) ?? 'none' }) } : {}),
         // `holders` is bound by the busy confirm only (nf.3 D10, `confirmScope`).
         scopeLabels: { credentialsFile: 'the credentials file to remove', holders: 'the holders a forced unmount detaches' },
@@ -1030,7 +1078,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
       // Ruling (j): every gate above runs again before the first act — for a
       // NON-persistent create too (the "already in /etc/fstab" refusal used to
       // be re-checked only inside the persistent path's fstab edit).
-      guarded(spec, pre, async (_slot, { updateProgress }) => {
+      guarded(spec, pre, async (_slot, { updateProgress, bound }) => {
         updateProgress(`Creating mountpoint ${req.mountpoint}`)
         // cr.52s-c: the mountpoint is created THROUGH THE OPENED PARENT (the
         // pinned read-only-handle + O_NOFOLLOW open — `fs.constants.O_PATH` is
@@ -1057,6 +1105,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
         // directory.
         let credsFile: string | undefined
         let mounted = false
+        let change: MountChange | null = null
         try {
           if (req.type === 'cifs' && req.credentials && (req.persistent || req.mountNow)) {
             updateProgress('Writing credentials file')
@@ -1073,7 +1122,10 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
           }
           if (req.persistent) {
             updateProgress('Writing /etc/fstab entry')
-            await editConfig(fstabPath, current => addNewMount(current, entry))
+            change = await fstabMounts.create(executor, fstabPath, entry, { onStep: reloadStep(updateProgress) })
+            const failed = settleMountChange(change, req.mountpoint, bound.confirmed === true)
+            if (failed)
+              throw failed
           }
         }
         catch (err) {
@@ -1138,18 +1190,14 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
           throw new Error(`Mount create '${req.mountpoint}' failed — ${[reason, ...state].join('; ')}. ${closing}`)
         }
         if (req.persistent) {
-          // The reload follows the WRITTEN line. A failed reload leaves the
-          // line (the config is the state) and the live mount — only systemd's
-          // units are stale — so nothing rolls back here (the documented
-          // decision). cr.52s-f F8(c): the job failure then NAMES that
-          // surviving state — what is up, where the line is, what to run —
-          // instead of throwing the raw reload error out of the job.
-          updateProgress('Reloading systemd (daemon-reload)')
-          try {
-            await daemonReload(executor)
-          }
-          catch (reloadErr) {
-            const why = reloadErr instanceof Error ? reloadErr.message : String(reloadErr)
+          // The reload follows the WRITTEN line (own.9: the owner writes and
+          // reloads as one act). A failed reload leaves the line (the config
+          // is the state) and the live mount — only systemd's units are stale
+          // — so nothing rolls back here (the documented decision). cr.52s-f
+          // F8(c): the job failure then NAMES that surviving state — what is
+          // up, where the line is, what to run — instead of throwing the raw
+          // reload error out of the job.
+          if (change?.code === 'written' && !change.reload.ok) {
             const survivors: string[] = []
             if (mounted)
               survivors.push(`the mount is up at '${req.mountpoint}'`)
@@ -1159,7 +1207,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
             if (credsFile !== undefined)
               survivors.push(`the credentials file '${credsFile}' is in place`)
             survivors.push('systemd\'s units are stale — run \'systemctl daemon-reload\'')
-            throw new Error(`Mount create '${req.mountpoint}' failed — ${[why, ...survivors].join('; ')}; nothing was rolled back`)
+            throw new Error(`Mount create '${req.mountpoint}' failed — ${[change.reload.message, ...survivors].join('; ')}; nothing was rolled back`)
           }
         }
         // cr3.mounts L11: a NON-persistent mount has no line to name its
@@ -1274,7 +1322,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
       { ...identity, params: { mountpoint: mp, ...(body.options ? { options: body.options } : {}) } },
       // Ruling (j): id, the line's revision and every gate (the foreign mount
       // check among them, right before anything is written) run again here.
-      guarded(spec, pre, async (o, { updateProgress }) => {
+      guarded(spec, pre, async (o, { updateProgress, bound }) => {
         // VALIDATE-THEN-COMMIT (issue #24): the new secret is proven against the
         // server BEFORE anything is written. Nothing below this point runs on a
         // rejected password, so the live creds file and fstab stay untouched.
@@ -1316,8 +1364,6 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
               throw new Error(`Could not read the credentials file '${ownFile}' before writing it (${code ?? String(err)}) — nothing was changed`)
           }
         }
-        // What the line said before (for the backup scrub, review 4 N1).
-        const oldRaw = mountLine(o.fstabText, mp)?.raw
         let wroteOwnFile = false
         if (body.credentials) {
           // cr3.mounts review 3 (3): a rotation with the full new credentials
@@ -1372,12 +1418,15 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
         // edit. The forced `nofail` is ANAS's rule for the lines it writes;
         // on its own it is not a reason to rewrite a line nobody edited.
         updateProgress('Rewriting /etc/fstab entry')
+        let change: MountChange
         try {
-          await editMountLine(mp, (current) => {
-            if (!hasMount(current, mp))
-              throw new Error(`Mount '${mp}' is not in /etc/fstab`)
-            return replaceMount(current, mp, merged)
+          change = await fstabMounts.replace(executor, fstabPath, mp, merged, {
+            ...(bound.revision !== undefined ? { ifRevision: bound.revision } : {}),
+            onStep: reloadStep(updateProgress),
           })
+          const failed = settleMountChange(change, mp, bound.confirmed === true)
+          if (failed)
+            throw failed
         }
         catch (err) {
           const why = err instanceof Error ? err.message : String(err)
@@ -1402,8 +1451,16 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
         // cr3.mounts review 4 (N1): the writer's backup (`<fstab>.bak`, the
         // file as it was before this edit) still holds the secret this Save
         // moved out of the line — scrubbed (the migrated line takes its place).
+        // own.9: the line before the change is the owner's item held under the
+        // writer's lock, and the line after it is the owner's own read-back —
+        // never a second scan of the file.
+        const oldRaw = change.code === 'written'
+          ? change.before?.raw
+          : change.code === 'unchanged' ? change.item.raw : undefined
         if (migrating && oldRaw !== undefined) {
-          const newRaw = mountLine(await fstabFile.readAbsentAsEmpty(fstabPath), mp)?.raw ?? null
+          const newRaw = change.code === 'unchanged'
+            ? change.item.raw
+            : change.code === 'written' && change.after.code === 'ok' ? change.after.item.raw : null
           const left = await scrubFstabBackup(oldRaw, newRaw, existing)
           if (left)
             editWarnings.push(left)
@@ -1416,8 +1473,11 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
           if (left)
             editWarnings.push(left)
         }
-        updateProgress('Reloading systemd (daemon-reload)')
-        await daemonReload(executor)
+        // own.9 (operator ruling 2026-11-27): a reload that failed after the
+        // line was written keeps the line, runs the after-steps above, and
+        // SKIPS the remount — no unit systemd has not re-read is applied.
+        if (change.code === 'written' && !change.reload.ok)
+          throw reloadFailedError('update', mp, change.reload.message, editWarnings)
         updateProgress(`Remounting ${mp}`)
         await remountEntry(executor, merged)
         return { updated: mp, ...(editWarnings.length > 0 ? { warnings: editWarnings } : {}) }
@@ -1480,11 +1540,19 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
       const job = jobQueue.submit(
         'mount.enable',
         { ...identity, params: { mountpoint: mp } },
-        guarded(spec, pre, async (_o, { updateProgress }) => {
+        guarded(spec, pre, async (_o, { updateProgress, bound }) => {
           updateProgress(`Enabling ${mp} in /etc/fstab`)
-          await editMountLine(mp, current => enableMount(current, mp))
-          updateProgress('Reloading systemd (daemon-reload)')
-          await daemonReload(executor)
+          const change = await fstabMounts.enable(executor, fstabPath, mp, {
+            ...(bound.revision !== undefined ? { ifRevision: bound.revision } : {}),
+            onStep: reloadStep(updateProgress),
+          })
+          const failed = settleMountChange(change, mp, bound.confirmed === true)
+          if (failed)
+            throw failed
+          // own.9 (operator ruling 2026-11-27): the line stays; the job fails
+          // naming the surviving state. An `unchanged` write ran no reload.
+          if (change.code === 'written' && !change.reload.ok)
+            throw reloadFailedError('enable', mp, change.reload.message, [])
           return { enabled: mp }
         }),
         { locks: pre.locks },
@@ -1533,6 +1601,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
       // references run again here, against what the node has now.
       guarded(spec, pre, async (o, ctx) => {
         const { updateProgress } = ctx
+        let unmounted = false
         if (o.mounted) {
           if (lazy)
             await assertNoNewHolders(mp, holders)
@@ -1540,6 +1609,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
           const r = await executor.exec(UMOUNT, lazy ? ['-l', mp] : [mp])
           if (r.exitCode !== 0)
             throw new Error(await unmountFailure(r, mp, lazy))
+          unmounted = true
         }
         // Story cr.24/cr.39: references that appeared after the confirm.
         const warnings = [...ctx.newAdvisories]
@@ -1548,14 +1618,21 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
           // operator's own noauto) to the fstab line and park its automount;
           // KEEP the credentials file.
           updateProgress(`Disabling ${mp} in /etc/fstab`)
-          let automount = false
-          await editMountLine(mp, (current) => {
-            automount = carriesAutomount(current, mp) // the line BEFORE the change
-            return disableMount(current, mp)
+          const change = await fstabMounts.disable(executor, fstabPath, mp, {
+            ...(ctx.bound.revision !== undefined ? { ifRevision: ctx.bound.revision } : {}),
+            onStep: reloadStep(updateProgress),
           })
-          warnings.push(...await stopAutomountIf(automount, mp, updateProgress))
-          updateProgress('Reloading systemd (daemon-reload)')
-          await daemonReload(executor)
+          const failed = settleMountChangeAfterUnmount(change, mp, ctx.bound.confirmed === true, unmounted)
+          if (failed)
+            throw failed
+          // own.9: the automount asked about is the line BEFORE the change —
+          // the item the owner held under the writer's lock (or, for a no-op,
+          // the item the file holds) — and the stop follows the reload the
+          // owner ran as part of the write (operator ruling 2026-11-27).
+          const before = change.code === 'written' ? change.before : change.code === 'unchanged' ? change.item : null
+          warnings.push(...await stopAutomountIf(automountBefore(before), mp, updateProgress))
+          if (change.code === 'written' && !change.reload.ok)
+            throw reloadFailedError('disable', mp, change.reload.message, warnings)
           return { disabled: mp, ...(warnings.length > 0 ? { warnings } : {}) }
         }
         return { unmounted: mp, ...(warnings.length > 0 ? { warnings } : {}) }
@@ -1634,6 +1711,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
       guarded(spec, pre, async (o, ctx) => {
         const { updateProgress } = ctx
         const resultWarnings: string[] = [...ctx.newAdvisories]
+        let unmounted = false
         if (o.mounted) {
           if (lazy)
             await assertNoNewHolders(mp, holders)
@@ -1641,22 +1719,36 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
           const r = await executor.exec(UMOUNT, lazy ? ['-l', mp] : [mp])
           if (r.exitCode !== 0)
             throw new Error(await unmountFailure(r, mp, lazy))
+          unmounted = true
         }
+        let change: MountChange | null = null
         if (o.entry) {
           updateProgress('Removing /etc/fstab entry')
-          let automount = false
-          await editMountLine(mp, (current) => {
-            automount = carriesAutomount(current, mp) // the line BEFORE the change
-            return removeMount(current, mp)
+          change = await fstabMounts.remove(executor, fstabPath, { by: 'mountpoint', mountpoint: mp }, {
+            ...(ctx.bound.revision !== undefined ? { ifRevision: ctx.bound.revision } : {}),
+            onStep: reloadStep(updateProgress),
           })
-          resultWarnings.push(...await stopAutomountIf(automount, mp, updateProgress))
-          updateProgress('Reloading systemd (daemon-reload)')
-          await daemonReload(executor)
+          // own.9 fold (reviewer R3): for a REMOVE, `absent` is the goal state —
+          // the line is already gone (it may have vanished in this job, after
+          // the unmount). Not a failure: no line to remove, so no reload ran
+          // and there is no automount fact to stop or line to scrub; the
+          // after-steps below run as they do for a mount the file never had.
+          if (change.code !== 'absent') {
+            const failed = settleMountChangeAfterUnmount(change, mp, ctx.bound.confirmed === true, unmounted)
+            if (failed)
+              throw failed
+            // own.9: the stop follows the owner's reload (operator ruling
+            // 2026-11-27; node ground truth: the `.automount` unit survives the
+            // reload as not-found, and `systemctl stop` still stops it), and the
+            // automount is the line BEFORE the change, held by the owner.
+            resultWarnings.push(...await stopAutomountIf(automountBefore(change.code === 'written' ? change.before : null), mp, updateProgress))
+          }
         }
         // cr3.mounts review 4 (N1): a removed line that carried an inline
-        // secret leaves it in the writer's backup — scrubbed the same way.
+        // secret leaves it in the writer's backup — scrubbed the same way, with
+        // the old line the owner held under its lock.
         if (o.entry && carriesInlineSecret(o.entry)) {
-          const oldRaw = mountLine(o.fstabText, mp)?.raw
+          const oldRaw = change?.code === 'written' ? change.before?.raw : undefined
           const left = oldRaw === undefined ? undefined : await scrubFstabBackup(oldRaw, null, o.entry)
           if (left)
             resultWarnings.push(left)
@@ -1705,6 +1797,11 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
           if (left)
             resultWarnings.push(left)
         }
+        // own.9 (operator ruling 2026-11-27): the line was removed and the
+        // reload failed — the file is the state, every after-step above ran,
+        // and the job fails naming what changed and what to run.
+        if (change?.code === 'written' && !change.reload.ok)
+          throw reloadFailedError('remove', mp, change.reload.message, resultWarnings)
         return { removed: mp, ...(resultWarnings.length > 0 ? { warnings: resultWarnings } : {}) }
       }),
       { locks: pre.locks },
@@ -1915,13 +2012,6 @@ function busyWarnings(mountpoint: string, holders: Holder[], holdersUnknown: boo
   if (holders.length === 0)
     return []
   return [`Unmounting '${mountpoint}' will be forced (lazy unmount); these holders lose access:`, ...holders.map(holderLine)]
-}
-
-/** systemctl daemon-reload — re-runs the fstab generator after an fstab edit. */
-async function daemonReload(executor: CommandExecutor): Promise<void> {
-  const r = await executor.exec(SYSTEMCTL, ['daemon-reload'])
-  if (r.exitCode !== 0)
-    throw new Error(r.stderr.trim() || `systemctl daemon-reload exited ${r.exitCode}`)
 }
 
 /**

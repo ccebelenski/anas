@@ -1544,6 +1544,10 @@ export async function runNewLunImageRestore(
   // review3 6: what an exit 0 said about the byte count.
   let reportedComplete = false
   let countGap: string | null = null
+  // What the run could not do and the operator must still know. Job progress
+  // is last-write-wins (jobs/queue.ts), so a line written here is gone at the
+  // next step: the result's warnings are what survives the run.
+  const warnings: string[] = []
   // What this run has created so far — the cleanup's work list. `released`:
   // the job's keys were given back for the stream.
   const state = { backingCreated: false, backstoreAttempted: false, released: false }
@@ -1593,11 +1597,24 @@ export async function runNewLunImageRestore(
     }
 
     // The moment the image lands on an AHR pool, that pool's boot ordering
-    // starts to matter (live-proof F2).
+    // starts to matter (live-proof F2). The step never fails the restore; what
+    // it could not do rides the RESULT's warnings (progress alone is lost at
+    // the next step) and the job's progress line while the job runs.
     if (deps.ahr) {
-      const added = await ensureAhrTargetOrdering(executor, deps.ahr.fstabPath, deps.ahr.pool)
-      if (added)
+      const ordering = await ensureAhrTargetOrdering(executor, deps.ahr.fstabPath, deps.ahr.pool)
+      if (ordering.code === 'added') {
         updateProgress(`Ordered the mount of AHR pool '${deps.ahr.pool.name}' before the iSCSI restore service`)
+      }
+      else if (ordering.code === 'reload-failed') {
+        const sentence = `The boot-ordering options for pool '${deps.ahr.pool.name}' were written to its /etc/fstab line, but systemd did not reload (${ordering.reason}) — run 'systemctl daemon-reload'`
+        updateProgress(sentence)
+        warnings.push(sentence)
+      }
+      else if (ordering.code === 'failed') {
+        const sentence = `The boot-ordering options for pool '${deps.ahr.pool.name}' could not be written to its /etc/fstab line (${ordering.reason}) — the iSCSI target may start before the pool is mounted after a reboot`
+        updateProgress(sentence)
+        warnings.push(sentence)
+      }
     }
 
     // ---- 2. The backstore, NOT mapped: a FRESH serial — a copy is a new disk
@@ -1859,6 +1876,8 @@ export async function runNewLunImageRestore(
   }
   if (duration)
     result.duration = duration
+  if (warnings.length > 0)
+    result.warnings = warnings
   return result
 }
 

@@ -422,16 +422,35 @@ describe('cr.39 — mount verbs re-gate in the job (ruling (j))', () => {
     assert.ok(!calls.some(c => c.command === MOUNT), 'mount never ran')
   })
 
-  it('a line enabled by hand after an Enable was accepted refuses the job ("not disabled") — fstab not rewritten', async () => {
+  // own.9: enable now binds the line's revision, so a hand edit is caught by
+  // the revision BEFORE the verb's state gate (the allowed behaviour change:
+  // STATE_CHANGED, and nothing written).
+  it('a line enabled by hand after an Enable was accepted fails STATE_CHANGED — fstab not rewritten', async () => {
     await serve(FSTAB_NFS_DISABLED())
     const { id, release } = await acceptedBehindFullQueue(state(NFS_MP(), 'enable'))
     await writeFile(paths.fstab, mappedFstab(FSTAB))
     release()
     const job = await finished(id)
     assert.equal(job.status, 'failed')
-    assert.equal(job.error?.message, `Mount '${NFS_MP()}' is not disabled`)
+    assert.equal(job.error?.code, 'STATE_CHANGED')
+    assert.equal(job.error?.message, `Mount '${NFS_MP()}' changed since the request was accepted — nothing was done; reload and send the change again`)
     assert.deepEqual(calls.filter(isMutation), [])
     assert.equal(await readFile(paths.fstab, 'utf8'), mappedFstab(FSTAB))
+  })
+
+  // own.9: the same revision binding guards Disable — a line edited after the
+  // request is accepted refuses the job and the hand edit is left alone.
+  it('a line hand-edited after a Disable was accepted fails STATE_CHANGED — fstab not rewritten', async () => {
+    await serve()
+    const { id, release } = await acceptedBehindFullQueue(state(NFS_MP(), 'disable'))
+    await writeFile(paths.fstab, FSTAB_NFS_HAND_EDITED())
+    release()
+    const job = await finished(id)
+    assert.equal(job.status, 'failed')
+    assert.equal(job.error?.code, 'STATE_CHANGED')
+    assert.equal(job.error?.message, `Mount '${NFS_MP()}' changed since the request was accepted — nothing was done; reload and send the change again`)
+    assert.deepEqual(calls.filter(isMutation), [])
+    assert.equal(await readFile(paths.fstab, 'utf8'), FSTAB_NFS_HAND_EDITED())
   })
 
   // -------------------------------------------------------------------------
@@ -847,7 +866,10 @@ describe('cr.39 — mount verbs re-gate in the job (ruling (j))', () => {
     assert.deepEqual(calls.filter(isMutation), [])
   })
 
-  it('remove binds the credentials file it deletes: a line re-pointed at another file before the job fails STATE_CHANGED naming both', async () => {
+  // own.9: remove now binds the line's revision too, so a re-pointed line is
+  // caught by the revision BEFORE the scope check (the allowed behaviour
+  // change: STATE_CHANGED from the revision, and nothing written).
+  it('a line re-pointed at another credentials file before a Remove job fails STATE_CHANGED — nothing written', async () => {
     await serve()
     const { id, release } = await acceptedBehindFullQueue(remove(CIFS_MP()))
     await writeFile(paths.fstab, mappedFstab(rewrite(FSTAB, 'credentials=/etc/anas/creds/anastest.cred', `credentials=${join(paths.creds, 'other.cred')}`)))
@@ -855,7 +877,7 @@ describe('cr.39 — mount verbs re-gate in the job (ruling (j))', () => {
     const job = await finished(id)
     assert.equal(job.status, 'failed')
     assert.equal(job.error?.code, 'STATE_CHANGED')
-    assert.match(job.error!.message, /was: \/etc\/anas\/creds\/anastest\.cred; now: \S+other\.cred\)/)
+    assert.equal(job.error?.message, `Mount '${CIFS_MP()}' changed since you confirmed — nothing was done; reload and confirm again`)
     assert.deepEqual(calls.filter(isMutation), [])
   })
 

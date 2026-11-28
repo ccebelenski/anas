@@ -23,7 +23,7 @@ A file ANAS writes through the config writer has an owner, and every owner is an
 
 The instances: `fstabFile` (`services/fstab-file.ts`), `smbConfFile` (`services/smb-conf-file.ts`, which adds `assertSmbConfLoads`), `exportsFile` (`services/exports-file.ts`). The read rule, the result's vocabulary and the unreadable sentence are written once, in the standard owner. A caller asks the file's own instance and works on what it returns; it never reads the file itself. One table-driven test, `config-file-owners.test.ts`, holds a row of rules per owner.
 
-Not yet covered, known: operations callers still perform around the owner (an edit calls the config writer with a raw path; the mounts code reads and rewrites fstab's backup itself). `/etc/mdadm/mdadm.conf` is written through the config writer and has no owner yet.
+Not yet covered, known: `/etc/samba/smb.conf` is still edited by its route through the config writer; `/etc/mdadm/mdadm.conf` is written through the config writer and has no owner yet; several callers still read the fstab and exports text through the file owner and ask the parser themselves.
 
 ### /etc/fstab
 
@@ -34,13 +34,21 @@ Not yet covered, known: operations callers still perform around the owner (an ed
 | How is a config file written safely? | `editConfig` in `services/config-writer.ts` |
 | Where is the writer's backup of the file? | `fstabFile.backupPath` |
 | Which line is an AHR pool's? | `ahrPoolActiveLine`, `ahrPoolLine` and `ahrPoolLineAt` in `services/ahr-fstab.ts`: three questions, three functions |
+| Which mounts does the file hold, which lines is a mountpoint on, and what revision is a change bound to? | `fstabMounts.list` and `fstabMounts.get` in `services/fstab-owner.ts` |
+| Who adds, replaces, enables, disables or removes a line, adds options to one, reloads systemd afterwards and clears a password out of the writer's backup? | `fstabMounts.create`, `replace`, `enable`, `disable`, `remove`, `addOptions`, `scrubBackup` in `services/fstab-owner.ts` |
+| Who writes a change that is the caller's own decision about several lines (which line stands for an AHR pool when its mountpoint moves)? | `fstabMounts.edit`, which runs the caller's decision on the text the writer holds under its lock |
+| Which error and sentence does an owner's answer become in a job? | `mountChangeError` in `services/mount-change-error.ts` |
 | Are `/mnt/x` and `/mnt/x/` the same path? | `sameConfigPath` in the shared package |
 
 Rules for everything else in the daemon:
 
 - Read the file through the file owner, never directly.
 - Ask about the text, and change it, only through the parser.
-- Write only through `editConfig`. The writer reads the file itself before it writes, to detect a change under it. That read is the writer's own question (a missing file is an empty one to it) and does not go through the file owner.
+- Change the file only through `fstabMounts` (the one caller of `editConfig` for this file). A change writes, then runs `systemctl daemon-reload`, and answers one code (`written` with the line before, the line as re-read and the reload's report; `unchanged`; `exists`; `absent`; `duplicated`; `changed`; `conflict`; `backup-failed`; `write-failed`; `unreadable`). The owner never throws and never builds a sentence.
+- A reload that fails after the write keeps the line: nothing is restored, and the job tells the operator what was written and to run `systemctl daemon-reload` (ruling 2026-11-27). A change that would move no bytes is a success: nothing is written and nothing is reloaded.
+- A change carries the revision it was computed from (the sha256 of the text of every line the mountpoint is on); it is checked again under the writer's lock. Edit, enable, disable and remove are bound to it.
+- What a job does around the line stays in the job, after the owner's write and reload: stopping an automount unit, clearing the backup, removing a credentials file, mounting. A refusal that comes after the job has unmounted something says so.
+- The writer reads the file itself before it writes, to detect a change under it. That read is the writer's own question (a missing file is an empty one to it) and does not go through the file owner.
 - A line is added through `addNewMount` when the mountpoint must not have one yet; the sentence for one that has is `mountAlreadyInFstab`.
 - A caller keeps its own sentences, and may keep its own answer for a missing file. AHR does: it treats a missing fstab as unreadable, so a pool is never remounted on defaults.
 

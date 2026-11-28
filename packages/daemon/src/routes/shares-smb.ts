@@ -480,13 +480,20 @@ export async function smbShareRoutes(
     path: string,
     req: CreateSmbShareRequest | UpdateSmbShareRequest,
     edit: (current: string, keys: SelfServiceKeys | undefined) => string,
-  ): Promise<boolean> {
+  ): Promise<{ wrote: boolean, warnings: string[] }> {
+    const warnings: string[] = []
     if (!touchesSelfService(req))
-      return editSmbConf(current => edit(current, undefined))
+      return { wrote: await editSmbConf(current => edit(current, undefined)), warnings }
     const resolution = await resolveSelfService(executor, path, req, { systemdDir })
-    if (resolution?.ahrPool)
-      await ensureAhrSnapshotsMount(executor, fstabPath, resolution.ahrPool)
-    return editSmbConf(current => edit(current, resolution?.keys))
+    if (resolution?.ahrPool) {
+      const snapshots = await ensureAhrSnapshotsMount(executor, fstabPath, resolution.ahrPool)
+      // The mount goes ahead whatever systemd said (operator ruling 2026-11-27):
+      // the line is written and mounted, and a reload that failed leaves
+      // systemd's units stale for the operator to refresh himself.
+      if (snapshots.wrote && !snapshots.reload.ok)
+        warnings.push(`The Previous Versions snapshots mount at '${snapshots.mountpoint}' is mounted and its line is written in ${fstabPath}, but systemd did not reload (${snapshots.reload.message}) — run 'systemctl daemon-reload'`)
+    }
+    return { wrote: await editSmbConf(current => edit(current, resolution?.keys)), warnings }
   }
 
   /**
@@ -766,8 +773,9 @@ export async function smbShareRoutes(
         // runs ("nothing was done" means nothing).
         if (grantBinding)
           await reverify(grantBinding.spec, grantBinding.pass.bound)
+        let warnings: string[]
         try {
-          await applySelfServiceAndEdit(
+          ({ warnings } = await applySelfServiceAndEdit(
             req.name,
             req.path,
             req,
@@ -782,7 +790,7 @@ export async function smbShareRoutes(
                 throw new GuardRefusalError(slotTakenRefusal(slot, req.name))
               return addShare(current, req, keys)
             },
-          )
+          ))
         }
         catch (err) {
           throw asJobError(err)
@@ -798,9 +806,9 @@ export async function smbShareRoutes(
           const grant = created
             ? await grantFor(created, req.grantAccess, updateProgress, grantBinding?.recursive === true, ctx)
             : { status: 'failed' as const, message: `SMB share '${req.name}' could not be read back after the write`, path: req.path, granted: [], skipped: [], applyToExisting: req.grantAccess.applyToExisting === true }
-          return { created: req.name, grant }
+          return { created: req.name, grant, ...(warnings.length > 0 ? { warnings } : {}) }
         }
-        return { created: req.name }
+        return { created: req.name, ...(warnings.length > 0 ? { warnings } : {}) }
       }),
       // The share's lock still covers the whole job; the bound grant's access
       // claims (the dataset, its ancestors, the pool — cr.33) ride along.
@@ -895,8 +903,9 @@ export async function smbShareRoutes(
         // something it answers to actually changed.
         const before = req.grantAccess ? getShare(await smbConfText(), name) : null
         let wrote: boolean
+        let warnings: string[]
         try {
-          wrote = await applySelfServiceAndEdit(
+          ({ wrote, warnings } = await applySelfServiceAndEdit(
             name,
             // The effective path AGAIN, resolved in the job from fresh state.
             req.path ?? getShare(await smbConfText(), name)?.path ?? '',
@@ -924,7 +933,7 @@ export async function smbShareRoutes(
                 ? addMissingGrantParams(next, name)
                 : next
             },
-          )
+          ))
         }
         catch (err) {
           throw asJobError(err)
@@ -936,13 +945,13 @@ export async function smbShareRoutes(
         if (req.grantAccess) {
           const after = getShare(await smbConfText(), name)
           if (!after)
-            return { updated: name, grant: { status: 'failed' as const, message: `SMB share '${name}' could not be read back after the write`, path: req.path ?? before?.path ?? '', granted: [], skipped: [], applyToExisting: req.grantAccess.applyToExisting === true } }
+            return { updated: name, grant: { status: 'failed' as const, message: `SMB share '${name}' could not be read back after the write`, path: req.path ?? before?.path ?? '', granted: [], skipped: [], applyToExisting: req.grantAccess.applyToExisting === true }, ...(warnings.length > 0 ? { warnings } : {}) }
           // An explicit "apply to existing files" is its own reason to run.
           if (!editRunsGrant(req.grantAccess, before, after))
-            return { updated: name, grant: { status: 'nothing' as const, path: after.path, granted: [], skipped: [], applyToExisting: false } }
-          return { updated: name, grant: await grantFor(after, req.grantAccess, updateProgress, grantBinding?.recursive === true, ctx) }
+            return { updated: name, grant: { status: 'nothing' as const, path: after.path, granted: [], skipped: [], applyToExisting: false }, ...(warnings.length > 0 ? { warnings } : {}) }
+          return { updated: name, grant: await grantFor(after, req.grantAccess, updateProgress, grantBinding?.recursive === true, ctx), ...(warnings.length > 0 ? { warnings } : {}) }
         }
-        return { updated: name }
+        return { updated: name, ...(warnings.length > 0 ? { warnings } : {}) }
       }),
       // The share's lock still covers the whole job; the bound grant's access
       // claims (the dataset, its ancestors, the pool — cr.33) ride along.

@@ -1,13 +1,15 @@
 import type { AhrPool, CreateSmbShareRequest, MountEntry, SnapshotSchedule } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import type { SelfServiceKeys } from '../parsers/smb-conf.js'
+import type { ReloadReport } from './fstab-owner.js'
 import { RetentionBucket } from '@anas/shared'
-import { addMount, directMountOptionArgs, getMount } from '../parsers/fstab.js'
+import { directMountOptionArgs } from '../parsers/fstab.js'
 import { matchMountpoint, readZfsMountpointsFull } from '../parsers/pve-storage.js'
 import { ahrLvPath } from './ahr-paths.js'
 import { SUBVOL_SNAPSHOTS } from './ahr-snapshots.js'
 import { ahrPoolHolding, readAhrPools } from './ahr-topology.js'
-import { editConfig } from './config-writer.js'
+import { fstabMounts } from './fstab-owner.js'
+import { mountChangeError } from './mount-change-error.js'
 import { mountThroughOpenedDir } from './mounts.js'
 import { readAllSchedules } from './snapshot-schedule-units.js'
 
@@ -261,11 +263,22 @@ function ahrSnapshotsFstabEntry(poolName: string): MountEntry {
 const MKDIR = '/usr/bin/mkdir'
 
 /**
+ * What one {@link ensureAhrSnapshotsMount} did. `wrote` says whether THIS
+ * call put the line in the file (and so is the one that owes the reload);
+ * a stored line was written and reloaded by an earlier call, so the caller
+ * has nothing to say about systemd for it.
+ */
+export type SnapshotsMountOutcome
+  = | { mountpoint: string, wrote: false }
+    | { mountpoint: string, wrote: true, reload: ReloadReport }
+
+/**
  * Ensure the pool's ONE read-only `@snapshots` fstab mount exists and is
  * mounted — idempotent (a second enable on the same pool rewrites nothing:
- * `hasMount` answers, and an already-mounted point is not mounted again).
- * The mount STAYS when the feature is later turned off: it is read-only,
- * harmless, and enable/disable must not count mounts (DESIGN ruling).
+ * the owner answers `exists`, and an already-mounted point is not mounted
+ * again). The mount STAYS when the feature is later turned off: it is
+ * read-only, harmless, and enable/disable must not count mounts (DESIGN
+ * ruling).
  *
  * The mountpoint directory is created before mounting: `mount` does not
  * create it, the snapshots base is a SIBLING of the pool mount base (nothing
@@ -279,20 +292,28 @@ export async function ensureAhrSnapshotsMount(
   executor: CommandExecutor,
   fstabPath: string,
   poolName: string,
-): Promise<void> {
+): Promise<SnapshotsMountOutcome> {
   const mountpoint = ahrSnapshotsMountpoint(poolName)
   // The line the mount will carry: the one already in fstab when there is one
   // (as stored — an operator's edit of it is the configuration), else the one
-  // written now.
-  let line: MountEntry = ahrSnapshotsFstabEntry(poolName)
-  await editConfig(fstabPath, (current) => {
-    const stored = getMount(current, mountpoint)
-    if (stored) {
-      line = stored
-      return current
-    }
-    return addMount(current, line)
-  })
+  // written now. The owner writes and reloads as ONE act (own.9).
+  const entry = ahrSnapshotsFstabEntry(poolName)
+  const change = await fstabMounts.create(executor, fstabPath, entry)
+  let line: MountEntry
+  let reload: ReloadReport | null = null
+  if (change.code === 'written') {
+    line = entry
+    reload = change.reload
+  }
+  else if (change.code === 'exists') {
+    line = change.item.mount
+  }
+  else {
+    const failed = mountChangeError(change, { mountpoint, fstabPath })
+    if (failed !== null)
+      throw failed
+    throw new Error(`the /etc/fstab owner answered '${change.code}' for the Previous Versions snapshots mount at '${mountpoint}', which this function cannot place a line for`)
+  }
   const probe = await executor.exec(FINDMNT, ['-n', '-o', 'TARGET', mountpoint])
   if (probe.exitCode !== 0) {
     // A line the operator DISABLED stays disabled (as `mount <mountpoint>`
@@ -312,8 +333,15 @@ export async function ensureAhrSnapshotsMount(
       mounted = { exitCode: 1, stderr: err instanceof Error ? err.message : String(err) }
     }
     if (mounted.exitCode !== 0) {
+      // A reload that already failed is the second half of the same failure:
+      // the line is in the file but systemd has not re-read it, so the mount
+      // unit does not exist. Say both — the mount error alone would hide it.
+      const reloadNote = reload !== null && !reload.ok
+        ? `; systemd also did not reload after its line was written in ${fstabPath} (${reload.message}) — run 'systemctl daemon-reload'`
+        : ''
       throw new Error(`the Previous Versions snapshots mount at '${mountpoint}' failed to mount: `
-        + `${mounted.stderr.trim() || `mount exited ${mounted.exitCode}`}`)
+        + `${mounted.stderr.trim() || `mount exited ${mounted.exitCode}`}${reloadNote}`)
     }
   }
+  return reload === null ? { mountpoint, wrote: false } : { mountpoint, wrote: true, reload }
 }
