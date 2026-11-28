@@ -22,6 +22,7 @@ import { duplicateKeyRefusal } from '../services/config-duplicates.js'
 import { fstabFile } from '../services/fstab-file.js'
 import { fstabMounts } from '../services/fstab-owner.js'
 import { createIscsiClaimCache, heldByLun, heldByLunRefusal } from '../services/iscsi-held.js'
+import { mdadmConf } from '../services/mdadm-conf-owner.js'
 import { mountChangeError, withUnmountClause } from '../services/mount-change-error.js'
 import { describeLive, liveAtTarget, specMatchesLive } from '../services/mount-match.js'
 import {
@@ -55,7 +56,6 @@ import {
   pveStorageFor,
   readCredentialsSecrets,
   readEffectiveOptions,
-  readMdadmConfText,
   removeCredentialsFileIfUnreferenced,
   removeEmptyMountpointDir,
   removeMountpointLeafThroughOpenedParent,
@@ -99,11 +99,12 @@ export interface MountsRouteOptions {
   /** storage.cfg location for read-only PVE tagging (undefined = default). */
   storagePath?: string
   /**
-   * mdadm.conf location for read-only AHR-pin tagging (undefined = the default
-   * / ANAS_MDADM_CONF). A pinned pool's LV spec is matched against the fstab
-   * entry so AHR persistence stays hands-off in Mounts (§2.6).
+   * mdadm.conf location for read-only AHR-pin tagging (the server always
+   * resolves it: ANAS_MDADM_CONF, else the node's file). A pinned pool's LV
+   * spec is matched against the fstab entry so AHR persistence stays hands-off
+   * in Mounts (§2.6).
    */
-  mdadmConfPath?: string
+  mdadmConfPath: string
   /**
    * iSCSI read-layer path overrides (story iscsi.6) — Unmount and Remove refuse
    * while a LUN's image file sits under the mountpoint. Real host paths by
@@ -281,12 +282,16 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
    * custom-mountpoint pool is still refused.
    */
   const ahrGate: Gate<MountObject> = async (o, reads) => {
-    if (!mdadmConfPath)
-      return null
     const ahrSpecs = await mountReads.ahrSpecs(reads)
-    if (ahrSpecs.size === 0)
+    if (ahrSpecs.code === 'unreadable') {
+      // own.11: the pins are the ONLY record of which specs are AHR pools, so
+      // an unreadable conf cannot clear this mountpoint — the change is
+      // refused, never allowed as if the node had no pools.
+      return { status: 400, code: 'VALIDATION_ERROR', message: `mdadm.conf is unreadable (${ahrSpecs.path}) — '${o.mountpoint}' cannot be checked against the Hybrid RAID pools, so the change is refused until it can be read` }
+    }
+    if (ahrSpecs.specs.size === 0)
       return null
-    const row = buildBaseInventory((await mountReads.findmnt(reads)) ?? '', o.fstabText, new Map(), ahrSpecs).find(r => sameConfigPath(r.mountpoint, o.mountpoint))
+    const row = buildBaseInventory((await mountReads.findmnt(reads)) ?? '', o.fstabText, new Map(), ahrSpecs.specs).find(r => sameConfigPath(r.mountpoint, o.mountpoint))
     if (!row?.ahrManaged)
       return null
     return { status: 400, code: 'VALIDATION_ERROR', message: `Mount '${o.mountpoint}' is an ANAS Hybrid RAID (AHR) pool — manage it from the Hybrid RAID view, not the Mounts feature` }
@@ -923,9 +928,21 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
     }
   }
 
-  /** AHR pin specs from the ANAS-managed mdadm.conf (empty when unconfigured). */
-  async function readAhrSpecs(): Promise<Set<string>> {
-    return mdadmConfPath ? ahrPinnedSpecs(await readMdadmConfText(mdadmConfPath)) : new Set<string>()
+  /**
+   * AHR pin specs from the ANAS-managed mdadm.conf — the real file: the
+   * route's override, else the daemon's default /etc path. Three answers:
+   * an absent conf is honestly no pins; an unreadable one is its own code, so
+   * the mutation gate can refuse instead of reading it as "no pools".
+   */
+  type AhrSpecsRead
+    = | { code: 'ok', specs: Set<string> }
+      | { code: 'unreadable', path: string, reason: string }
+
+  async function readAhrSpecs(): Promise<AhrSpecsRead> {
+    const read = await mdadmConf.read(mdadmConfPath)
+    if (read.code === 'unreadable')
+      return read
+    return { code: 'ok', specs: read.code === 'ok' ? ahrPinnedSpecs(read.doc) : new Set<string>() }
   }
 
   // --- GET /mounts — inventory --------------------------------------------
@@ -934,7 +951,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
     // table is `null`, and the rows say unknown (`buildInventory`), never
     // "not mounted"; the list itself says so too (`tableUnreadable`,
     // additive), because a mount that is not in fstab cannot be listed.
-    const [findmntText, fstabText, pveMountPaths, ahrSpecs] = await Promise.all([
+    const [findmntText, fstabText, pveMountPaths, ahrRead] = await Promise.all([
       readFindmntTable(executor),
       fstabFile.readAbsentAsEmpty(fstabPath),
       // cr3.mounts follow-up (4): strict — an unreadable storage.cfg is null,
@@ -942,7 +959,9 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
       readPveMountPathsStrict(storagePath ?? PVE_STORAGE_CFG),
       readAhrSpecs(),
     ])
-    const rows = buildInventory(findmntText, fstabText, pveMountPaths, ahrSpecs)
+    // The LIST keeps the documented fail-open (an unreadable conf shows no AHR
+    // tags); only the mutation gate refuses on it.
+    const rows = buildInventory(findmntText, fstabText, pveMountPaths, ahrRead.code === 'ok' ? ahrRead.specs : new Set<string>())
     await probeInventoryHealth(executor, rows)
     // Story iscsi.6: which mounts a LUN's image file sits under, so Unmount and
     // Remove can be greyed with the reason attached. ONE claims read for the

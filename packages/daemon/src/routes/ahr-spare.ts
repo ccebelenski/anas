@@ -32,6 +32,8 @@ export interface AhrSpareRouteOptions {
   diskIdentityCache: DiskIdentityCache
   /** AhrExpansionIntent store directory (attach/remove refuse mid-expansion). */
   intentDir: string
+  /** The server's resolved mdadm.conf path — every AHR read here asks the same file. */
+  mdadmConfPath: string
 }
 
 /**
@@ -49,14 +51,14 @@ export interface AhrSpareRouteOptions {
  * executor owns spare coverage of new bands.
  */
 export async function ahrSpareRoutes(server: FastifyInstance, opts: AhrSpareRouteOptions) {
-  const { executor, jobQueue, confirmStore, diskIdentityCache, intentDir } = opts
+  const { executor, jobQueue, confirmStore, diskIdentityCache, intentDir, mdadmConfPath } = opts
 
   // ---- the guard (story cr.38 session A, WAVE3-DESIGN §2.3 "spare add /
   // remove": the intent gate was request-time only). One gate list per verb
   // at the route and again in the job; the job holds the pool's key
   // exclusive and the spare disk's key. No spare verb asks the LUN question,
   // so the guard's LIO reads stay unused.
-  const guard = ahrGuard({ executor, intentDir, iscsiPaths: () => ({}) })
+  const guard = ahrGuard({ executor, intentDir, iscsiPaths: () => ({}), mdadmConfPath })
 
   /** 409 while an expansion intent exists — band geometry is in flight (this pool's intent only, ident.3). */
   const spareIntentGate = guard.intentGate('spares can be changed once it completes or is abandoned')
@@ -98,7 +100,7 @@ export async function ahrSpareRoutes(server: FastifyInstance, opts: AhrSpareRout
           const pool = await base.read(reads)
           if (!pool)
             return null
-          const inventory = await reads.once('inventory', () => collectDisks(executor, diskIdentityCache))
+          const inventory = await reads.once('inventory', () => collectDisks(executor, diskIdentityCache, {}, mdadmConfPath))
           return { ...pool, disk: inventory.find(d => d.id === diskId) ?? null }
         },
       },
@@ -176,7 +178,7 @@ export async function ahrSpareRoutes(server: FastifyInstance, opts: AhrSpareRout
       // The pool and the disk as the JOB read them. diskCache: the service
       // re-checks the disk is STILL available right before it wipes it
       // (ident.3 (a)) — a second line behind the gate the guard just re-ran.
-      guarded(spec, pre, async (live, { updateProgress }) => attachSpare(executor, { pool: live, diskId, diskSizeBytes: live.disk!.size }, updateProgress, { diskCache: diskIdentityCache })),
+      guarded(spec, pre, async (live, { updateProgress }) => attachSpare(executor, { pool: live, diskId, diskSizeBytes: live.disk!.size }, updateProgress, { diskCache: diskIdentityCache, mdadmConfPath })),
       { locks: pre.locks },
     )
     reply.code(202)
@@ -249,7 +251,7 @@ export async function ahrSpareRoutes(server: FastifyInstance, opts: AhrSpareRout
     const job = jobQueue.submit(
       'ahr.spare.remove',
       { ...identity, params: { pool: poolName, diskId } },
-      guarded(spec, pre, async (live, { updateProgress }) => removeSpare(executor, { pool: live, diskId }, updateProgress)),
+      guarded(spec, pre, async (live, { updateProgress }) => removeSpare(executor, { pool: live, diskId }, updateProgress, { mdadmConfPath })),
       { locks: pre.locks },
     )
     reply.code(202)

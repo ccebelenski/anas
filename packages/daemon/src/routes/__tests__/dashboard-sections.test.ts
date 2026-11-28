@@ -126,6 +126,7 @@ describe('cr.35 GET /v1/status with zpool hung', () => {
       diskIdentityCache: new DiskIdentityCache(executor),
       smbConfPath: join(dir, 'smb.conf'),
       exportsPath: join(dir, 'exports'),
+      mdadmConfPath: join(dir, 'mdadm.conf'),
       systemdDir: join(dir, 'systemd'),
       fstabPath: join(dir, 'fstab'),
       sectionBudgetMs,

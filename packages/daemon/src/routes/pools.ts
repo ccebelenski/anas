@@ -845,9 +845,12 @@ export async function poolRoutes(
      * keeps the failure path testable without a ten-second test.
      */
     vdevRemoveSettleMs?: number
+    /** The server's resolved mdadm.conf path — the disk inventory's AHR membership asks the same file. */
+    mdadmConfPath?: string
   },
 ) {
   const { executor, jobQueue, confirmStore } = opts
+  const mdadmConfPath = opts.mdadmConfPath
   const fstabPath = opts.fstabPath ?? fstabFile.configuredPath()
   const vdevRemoveSettleMs = opts.vdevRemoveSettleMs ?? VDEV_REMOVE_SETTLE_MS
   const pveCfgPath = opts.pveStoragePath ?? PVE_STORAGE_CFG
@@ -942,7 +945,7 @@ export async function poolRoutes(
   async function composableDiskProblems(ids: string[]): Promise<ComposableCheck> {
     let inventory: Disk[]
     try {
-      const read = await collectDiskInventory(executor, diskIdentityCache, iscsiPaths)
+      const read = await collectDiskInventory(executor, diskIdentityCache, iscsiPaths, mdadmConfPath)
       // cr3: a disk ANAS could not judge is a read that failed (409
       // unreadable), not a disk the request got wrong — `zpool status`
       // unread leaves every disk `unknown`, this node's LUN serials unread
@@ -1016,7 +1019,7 @@ export async function poolRoutes(
 
     let inventory: Disk[]
     try {
-      inventory = await collectDisks(executor, diskIdentityCache, iscsiPaths)
+      inventory = await collectDisks(executor, diskIdentityCache, iscsiPaths, mdadmConfPath)
     }
     catch (err: unknown) {
       const detail = err instanceof Error && err.message ? err.message : String(err)

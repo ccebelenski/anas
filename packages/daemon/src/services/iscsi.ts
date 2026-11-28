@@ -62,6 +62,8 @@ export { normalizePlugin }
 export interface IscsiPaths {
   /** configfs target root; defaults to `/sys/kernel/config/target`. */
   configfsRoot?: string
+  /** The server's resolved mdadm.conf path — the AHR ownership read asks the same file. */
+  mdadmConfPath?: string
   /** `/sys/class/block` root (a zvol LUN's size). */
   blockRoot?: string
   /** LIO's persisted config; defaults to `/etc/rtslib-fb-target/saveconfig.json`. */
@@ -181,6 +183,8 @@ export interface IscsiReadContext {
    */
   configfsRoot?: string
   saveconfigPath?: string
+  /** The served topology's mdadm.conf path — the file LUN owner read asks the same one. */
+  mdadmConfPath?: string
 }
 
 /** A stub verdict with the facts it was reached from — the `stubLuns[]` row. */
@@ -378,6 +382,7 @@ export async function readIscsiContext(
     stubs: new Map(),
     configfsRoot: paths.configfsRoot ?? CONFIGFS_TARGET_ROOT,
     saveconfigPath: paths.saveconfigPath ?? LIO_SAVECONFIG_PATH,
+    ...(paths.mdadmConfPath !== undefined ? { mdadmConfPath: paths.mdadmConfPath } : {}),
   }
 
   const hasTargets = live.targets.length > 0 || (persisted?.targets.length ?? 0) > 0
@@ -437,7 +442,7 @@ export async function readIscsiContext(
   })
   if (needsAhr) {
     try {
-      const topology = await readAhrTopology(executor)
+      const topology = await readAhrTopology(executor, paths.mdadmConfPath)
       // The whole topology rides in: the owner query weighs the readable pools
       // AND every unreadable record that has a mountpoint (ahr.r1 step 3, D2).
       inputs.ahrTopology = topology
@@ -479,6 +484,7 @@ export async function readIscsiContext(
     stubs: new Map(),
     configfsRoot: paths.configfsRoot ?? CONFIGFS_TARGET_ROOT,
     saveconfigPath: paths.saveconfigPath ?? LIO_SAVECONFIG_PATH,
+    ...(paths.mdadmConfPath !== undefined ? { mdadmConfPath: paths.mdadmConfPath } : {}),
   }
 }
 

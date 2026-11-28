@@ -97,10 +97,12 @@ export interface ScrubRouteOptions {
   jobQueue: JobQueue
   /** systemd unit dir for the `anas-scrub` units (tests override). */
   systemdDir?: string
+  /** The server's resolved mdadm.conf path — the AHR pool read asks the same file. */
+  mdadmConfPath?: string
 }
 
 export async function scrubRoutes(server: FastifyInstance, opts: ScrubRouteOptions) {
-  const { executor, jobQueue } = opts
+  const { executor, jobQueue, mdadmConfPath } = opts
   const systemdDir = opts.systemdDir ?? DEFAULT_SYSTEMD_DIR
 
   /**
@@ -133,7 +135,7 @@ export async function scrubRoutes(server: FastifyInstance, opts: ScrubRouteOptio
    * honestly no pools.
    */
   async function ahrPools(): Promise<AhrPool[]> {
-    return readAhrPools(executor)
+    return readAhrPools(executor, mdadmConfPath)
   }
 
   /** The 503 a read that could not see the AHR topology answers (the routes/ahr.ts sentence). */

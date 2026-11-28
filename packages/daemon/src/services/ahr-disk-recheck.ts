@@ -62,8 +62,9 @@ export async function requireComposableNow(
   executor: CommandExecutor,
   diskCache: DiskIdentityCache,
   ids: string[],
+  mdadmConfPath?: string,
 ): Promise<void> {
-  const inventory = await collectDisks(executor, diskCache)
+  const inventory = await collectDisks(executor, diskCache, {}, mdadmConfPath)
   // cr3: an unreadable row is not "the selection changed" — say what it is.
   const unknown = ids.filter(id => inventory.some(d => d.id === id && isDiskStatusUnknown(d)))
   if (unknown.length > 0)

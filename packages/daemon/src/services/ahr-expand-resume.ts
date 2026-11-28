@@ -69,14 +69,14 @@ export interface PlanBundle {
  * carries THIS pool's member label, and every md superblock inside them is one
  * of the pool's own arrays (or there is none yet).
  */
-async function halfJoinedProblem(executor: CommandExecutor, pool: AhrPool, id: string, status: string): Promise<string | null> {
+async function halfJoinedProblem(executor: CommandExecutor, pool: AhrPool, id: string, status: string, mdadmConfPath?: string): Promise<string | null> {
   const refused = `disk '${id}' is no longer available (status: ${status}) and does not carry only this expansion's own '${pool.name}' slices — it may have been reused while the expansion was halted`
   const tree = await readDiskTree(executor, `/dev/disk/by-id/${id}`)
   if (!tree || tree.parts.length === 0)
     return refused
   if (tree.parts.some(p => p.partlabel === null || matchPartitionLabel(pool.name, p.partlabel) === null || p.number === null))
     return refused
-  const identity = await readAhrPoolIdentity(executor, pool.name)
+  const identity = await readAhrPoolIdentity(executor, pool.name, { ...(mdadmConfPath !== undefined ? { mdadmConfPath } : {}) })
   for (const part of tree.parts) {
     if (await classifyPartition(executor, identity, `/dev/disk/by-id/${id}-part${part.number}`) === 'foreign')
       return refused
@@ -97,6 +97,7 @@ export async function resolveApproved(
   pool: AhrPool,
   approvedIds: string[],
   requireAvailable: boolean,
+  mdadmConfPath?: string,
 ): Promise<{ approved: AhrLayoutDisk[], problems: string[], unreadable: string[] }> {
   const approved: AhrLayoutDisk[] = []
   const problems: string[] = []
@@ -104,7 +105,7 @@ export async function resolveApproved(
   // too (the resume paths report those), and returned for the route's 409.
   const unreadable: string[] = []
   const needInventory = approvedIds.some(id => !pool.disks.some(d => d.id === id))
-  const inventory = needInventory ? await collectDisks(executor, diskCache) : []
+  const inventory = needInventory ? await collectDisks(executor, diskCache, {}, mdadmConfPath) : []
   for (const id of approvedIds) {
     // The inventory is the only source of logical sector size (AhrDisk carries
     // none), and it is loaded whenever a disk is JOINING — which is exactly
@@ -135,7 +136,7 @@ export async function resolveApproved(
       // Resume: re-check that the disk is still the one the expansion took.
       const problem = inv.handsOff
         ? `disk '${id}' is hands-off: ${inv.handsOffReason ?? inv.handsOff}`
-        : await halfJoinedProblem(executor, pool, id, `${inv.status}${inv.poolName ? `, pool '${inv.poolName}'` : ''}`)
+        : await halfJoinedProblem(executor, pool, id, `${inv.status}${inv.poolName ? `, pool '${inv.poolName}'` : ''}`, mdadmConfPath)
       if (problem !== null) {
         problems.push(problem)
         continue
@@ -212,9 +213,9 @@ export function computePlan(pool: AhrPool, approved: AhrLayoutDisk[], replaced: 
  * The executor enforces the same invariant independently — this layer is the
  * belt, that one is the braces.
  */
-async function withInFlightSyncSteps(executor: CommandExecutor, pool: AhrPool, bundle: PlanBundle): Promise<PlanBundle> {
+async function withInFlightSyncSteps(executor: CommandExecutor, pool: AhrPool, bundle: PlanBundle, mdadmConfPath?: string): Promise<PlanBundle> {
   const planned = new Set(bundle.plan.steps.filter(s => s.kind === 'reshape-wait').map(s => s.target))
-  const bands = (await syncingAhrBands(executor, pool.name))
+  const bands = (await syncingAhrBands(executor, pool.name, mdadmConfPath))
     .filter(band => !planned.has(`md/${pool.name}-r${band}`))
   if (bands.length === 0)
     return bundle
@@ -239,9 +240,9 @@ async function withInFlightSyncSteps(executor: CommandExecutor, pool: AhrPool, b
  * Bands already carrying a pv-resize in the plan are skipped — a fresh expand
  * plans its own, and duplicating them would only re-run a no-op step.
  */
-async function withPvCatchUpSteps(executor: CommandExecutor, pool: AhrPool, bundle: PlanBundle): Promise<PlanBundle> {
+async function withPvCatchUpSteps(executor: CommandExecutor, pool: AhrPool, bundle: PlanBundle, mdadmConfPath?: string): Promise<PlanBundle> {
   const planned = new Set(bundle.plan.steps.filter(s => s.kind === 'pv-resize').map(s => s.target))
-  const bands = (await underSizedPvBands(executor, pool.name))
+  const bands = (await underSizedPvBands(executor, pool.name, mdadmConfPath))
     .filter(band => !planned.has(`md/${pool.name}-r${band}`))
   if (bands.length === 0)
     return bundle
@@ -261,6 +262,8 @@ export interface ExpansionDeps {
   intentDir: string
   /** The inventory cache the job's composability gate reads (cr.38). */
   diskCache: DiskIdentityCache
+  /** mdadm.conf location (ANAS_MDADM_CONF, else the node's file) — the guard's pool read and the array-create pin. */
+  mdadmConfPath?: string
 }
 
 /** The expansion job's guard object (cr.38): the pool as it is now, with its expansion intent. */
@@ -298,7 +301,7 @@ export function expansionGuard(
 ): { spec: GuardSpec<ExpansionObject>, pass: GuardPass<ExpansionObject> } {
   const { executor, intentDir, diskCache } = deps
   const { pool, intent, operation, replace } = args
-  const guard = ahrGuard({ executor, intentDir, iscsiPaths: () => ({}) })
+  const guard = ahrGuard({ executor, intentDir, iscsiPaths: () => ({}), mdadmConfPath: deps.mdadmConfPath })
   const submittedArrays = poolArrayUuids(pool)
   const idOf = (o: AhrPool) => {
     const now = new Set(poolArrayUuids(o))
@@ -310,7 +313,7 @@ export function expansionGuard(
   const revisionOf = (i: AhrExpansionIntent | null) => i ? `${i.id}:${i.state}` : null
 
   const composableGate: Gate<ExpansionObject> = async (o) => {
-    const { problems } = await resolveApproved(executor, diskCache, o, o.intent?.approvedDisks ?? intent.approvedDisks, false)
+    const { problems } = await resolveApproved(executor, diskCache, o, o.intent?.approvedDisks ?? intent.approvedDisks, false, deps.mdadmConfPath)
     return problems.length > 0
       ? { status: 409, code: 'CONFLICT', message: `${problems.join('; ')} — nothing more was done to pool '${o.name}'. Reattach or free the disk and Resume, or Abandon the expansion.` }
       : null
@@ -386,7 +389,7 @@ export function submitExpansion(
     confirmed?: boolean
   },
 ): JobRef {
-  const { executor, jobQueue, intentDir } = deps
+  const { executor, jobQueue, intentDir, mdadmConfPath } = deps
   const { pool, bundle, intent, identity, operation, params, replace, confirmed } = args
   const { spec, pass } = expansionGuard(deps, { pool, intent, operation, replace, confirmed })
   let started = false
@@ -399,8 +402,8 @@ export function submitExpansion(
     }
     const input = { pool: live, intent, plan: bundle.plan }
     const outcome = replace
-      ? await executeReplace(executor, { ...input, oldDiskId: replace.oldDiskId, newDiskId: replace.newDiskId }, ctx.updateProgress, { intentDir, hooks })
-      : await executeExpansion(executor, input, ctx.updateProgress, { intentDir, hooks })
+      ? await executeReplace(executor, { ...input, oldDiskId: replace.oldDiskId, newDiskId: replace.newDiskId }, ctx.updateProgress, { intentDir, hooks, ...(mdadmConfPath !== undefined ? { mdadmConfPath } : {}) })
+      : await executeExpansion(executor, input, ctx.updateProgress, { intentDir, hooks, ...(mdadmConfPath !== undefined ? { mdadmConfPath } : {}) })
     if (!outcome.ok) {
       // A refusal from a reguard keeps its own code (IDENTITY_MISMATCH,
       // STATE_CHANGED, CONFLICT); any other failure is the step's message.
@@ -460,7 +463,7 @@ export async function resumeExpansion(input: ResumeExpansionInput): Promise<Resu
 
   // §5.3: resume = recompute-and-continue. Plan is recomputed from the CURRENT
   // topology + the intent's approved disk set; realized steps are executor no-ops.
-  const { approved, problems } = await resolveApproved(executor, diskCache, pool, intent.approvedDisks, false)
+  const { approved, problems } = await resolveApproved(executor, diskCache, pool, intent.approvedDisks, false, input.mdadmConfPath)
   if (problems.length > 0)
     return { ok: false, reason: 'missing-disk', message: `${problems.join('; ')} — a missing disk is never treated as intent (§5.3); reattach it or Abandon the expansion.` }
 
@@ -480,7 +483,7 @@ export async function resumeExpansion(input: ResumeExpansionInput): Promise<Resu
   try {
     // Complete the recomputed plan with whatever an in-flight sync still owes
     // (issue #4) — a mid-reshape resume otherwise plans NOTHING at all.
-    bundle = await withInFlightSyncSteps(executor, pool, bundle)
+    bundle = await withInFlightSyncSteps(executor, pool, bundle, input.mdadmConfPath)
   }
   catch (err) {
     // md's sync state could not be read, so we cannot tell whether a reshape
@@ -492,7 +495,7 @@ export async function resumeExpansion(input: ResumeExpansionInput): Promise<Resu
   // their capacity handed up to LVM (issue #13). Fail-open by construction:
   // underSizedPvBands returns [] when it cannot read, so an unreadable `pvs`
   // leaves the plan exactly as it was rather than blocking a resume.
-  bundle = await withPvCatchUpSteps(executor, pool, bundle)
+  bundle = await withPvCatchUpSteps(executor, pool, bundle, input.mdadmConfPath)
 
   const running: AhrExpansionIntent = { ...intent, state: 'running' }
   try {
@@ -504,7 +507,7 @@ export async function resumeExpansion(input: ResumeExpansionInput): Promise<Resu
     throw err
   }
 
-  const job = submitExpansion({ executor, jobQueue, intentDir, diskCache }, {
+  const job = submitExpansion({ executor, jobQueue, intentDir, diskCache, ...(input.mdadmConfPath !== undefined ? { mdadmConfPath: input.mdadmConfPath } : {}) }, {
     pool,
     bundle,
     intent: running,

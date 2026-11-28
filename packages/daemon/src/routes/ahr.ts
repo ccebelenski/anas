@@ -50,9 +50,11 @@ export async function ahrRoutes(
     jobQueue?: JobQueue
     /** iSCSI read-layer path overrides (story iscsi.6) — the heldByLun field. */
     iscsiPaths?: IscsiPaths
+    /** The server's resolved mdadm.conf path — every AHR read here asks the same file. */
+    mdadmConfPath?: string
   },
 ) {
-  const { executor, diskIdentityCache, intentDir, jobQueue } = opts
+  const { executor, diskIdentityCache, intentDir, jobQueue, mdadmConfPath } = opts
   const iscsiPaths = opts.iscsiPaths ?? {}
 
   /**
@@ -105,7 +107,7 @@ export async function ahrRoutes(
   server.get('/ahr', async (_request, reply) => {
     let topology: AhrTopology
     try {
-      topology = await readAhrTopology(executor)
+      topology = await readAhrTopology(executor, mdadmConfPath)
     }
     catch (err) {
       if (err instanceof AhrTopologyUnreadableError)
@@ -128,7 +130,7 @@ export async function ahrRoutes(
     try {
       // One door, asked by name (ahr.r1): a pool holding an unread array — or
       // a stray that could be this one — throws its own 503, never a 404.
-      pool = ahrPoolNamed(await readAhrTopology(executor), nameParsed.data)
+      pool = ahrPoolNamed(await readAhrTopology(executor, mdadmConfPath), nameParsed.data)
     }
     catch (err) {
       if (err instanceof AhrTopologyUnreadableError)
@@ -155,7 +157,7 @@ export async function ahrRoutes(
     // 'available' disks are eligible — in-use, foreign-labeled, pool-member,
     // and system disks are rejected by name with their reason (GT-12: these
     // exclusions are safety-critical, not cosmetic).
-    const inventory = await collectDisks(executor, diskIdentityCache)
+    const inventory = await collectDisks(executor, diskIdentityCache, {}, mdadmConfPath)
     const problems: string[] = []
     const unreadable: string[] = []
     // logicalSectorSize rides along so the preview can label a mixed 4Kn/512e

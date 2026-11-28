@@ -1217,13 +1217,13 @@ export async function resolveFileBackingDir(
     // is inside PVE's footprint is unknown — an AHR pool still answers for
     // itself; anything else refuses rather than read unknown as "not PVE's".
     if (c.ownershipUnknown) {
-      const ahr = await ahrPoolFor(executor, backing)
+      const ahr = await ahrPoolFor(executor, backing, ctx.mdadmConfPath)
       if (ahr)
         return { ok: { dir: backing, pool: ahr.name, ahr } }
       return { refusal: ownershipUnknownRefusal(backing) }
     }
     if (c.kind === 'foreign') {
-      const ahr = await ahrPoolFor(executor, backing)
+      const ahr = await ahrPoolFor(executor, backing, ctx.mdadmConfPath)
       if (ahr)
         return { ok: { dir: backing, pool: ahr.name, ahr } }
       return {
@@ -1295,7 +1295,7 @@ export async function resolveFileBackingDir(
   }
 
   // An AHR pool name: its mountpoint is the directory — while it is mounted.
-  const ahr = await ahrPoolByName(executor, backing)
+  const ahr = await ahrPoolByName(executor, backing, ctx.mdadmConfPath)
   if (ahr) {
     if (!ahr.mounted) {
       return {
@@ -1353,8 +1353,8 @@ export interface ResolvedFileDir {
  * the caller's refusal carries the read's sentence (503 at the route, a failed
  * job in the job) instead of the misleading "not on storage ANAS manages".
  */
-async function ahrPoolFor(executor: CommandExecutor, path: string): Promise<ResolvedAhrPool | null> {
-  const pool = ahrPoolHolding(path, await readAhrPools(executor))
+async function ahrPoolFor(executor: CommandExecutor, path: string, mdadmConfPath?: string): Promise<ResolvedAhrPool | null> {
+  const pool = ahrPoolHolding(path, await readAhrPools(executor, mdadmConfPath))
   if (!pool)
     return null
   return { name: pool.name, mountpoint: pool.mountpoint }
@@ -1377,8 +1377,9 @@ async function ahrPoolFor(executor: CommandExecutor, path: string): Promise<Reso
 async function ahrPoolByName(
   executor: CommandExecutor,
   name: string,
+  mdadmConfPath?: string,
 ): Promise<{ name: string, mountpoint: string, mounted: boolean } | null> {
-  const pool = (await readAhrPools(executor)).find(p => p.name === name)
+  const pool = (await readAhrPools(executor, mdadmConfPath)).find(p => p.name === name)
   return pool ? { name: pool.name, mountpoint: pool.mountpoint, mounted: pool.mounted } : null
 }
 
@@ -1874,6 +1875,7 @@ export async function lunBackingClaims(
   executor: CommandExecutor,
   backing: { kind: string, backingPath: string, dataset?: string },
   mode: LockMode,
+  mdadmConfPath?: string,
 ): Promise<LockClaim[]> {
   if (backing.kind === 'zvol') {
     const dataset = volumeOf(backing)
@@ -1881,7 +1883,7 @@ export async function lunBackingClaims(
     return zfsDatasetClaims(guid?.guid, dataset, mode)
   }
   if (backing.kind === 'file')
-    return (await pathSourceClaims(executor, [dirname(backing.backingPath)], readAhrTopology)).claims
+    return (await pathSourceClaims(executor, [dirname(backing.backingPath)], readAhrTopology, mdadmConfPath)).claims
   return []
 }
 

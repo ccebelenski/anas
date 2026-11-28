@@ -1479,6 +1479,39 @@ describe('mount routes — AHR pool persistence is hands-off', () => {
     // Rejected as a LOCAL fs, NOT as AHR — proof the look-alike was not seized.
     assert.match((res.json() as { error: { message: string } }).error.message, /not an ANAS-managed filesystem/)
   })
+
+  // own.11 R10: the gate's read is three-answer. An ABSENT conf is honestly
+  // "no pins" and changes nothing; an UNREADABLE one cannot clear any
+  // mountpoint, so every change is refused with its own sentence — never the
+  // remote-only sentence that "no pins" would let through.
+  it('an ABSENT mdadm.conf keeps the old answer: no pins, the look-alike falls to the remote-only guard', async () => {
+    await rm(mdadmConfPath)
+    // The LIST reads fail-open too (no AHR tags from a file that is not there).
+    const list = await server!.inject({ method: 'GET', url: '/v1/mounts' })
+    assert.equal(list.statusCode, 200)
+    const { data } = list.json() as { data: MountSummary[] }
+    assert.equal(data.find(r => r.mountpoint === '/srv/tank-data')!.ahrManaged, false)
+    const res = await server!.inject({ method: 'DELETE', url: `/v1/mounts/${enc('/mnt/foo')}`, headers: IDENTITY_HEADERS })
+    assert.equal(res.statusCode, 400)
+    assert.match((res.json() as { error: { message: string } }).error.message, /not an ANAS-managed filesystem/)
+  })
+
+  it('an UNREADABLE mdadm.conf refuses every mount change with its own sentence', async () => {
+    await rm(mdadmConfPath)
+    await mkdir(mdadmConfPath) // a directory where the file should be: EISDIR
+    const res = await server!.inject({ method: 'DELETE', url: `/v1/mounts/${enc('/mnt/foo')}`, headers: IDENTITY_HEADERS })
+    assert.equal(res.statusCode, 400)
+    const { error } = res.json() as { error: { code: string, message: string } }
+    assert.equal(error.code, 'VALIDATION_ERROR')
+    assert.equal(
+      error.message,
+      `mdadm.conf is unreadable (${mdadmConfPath}) — '/mnt/foo' cannot be checked against the Hybrid RAID pools, so the change is refused until it can be read`,
+    )
+    // The LIST still answers 200 with the documented fail-open (it is a read,
+    // not a change); the refusal is the mutation gate's.
+    const list = await server!.inject({ method: 'GET', url: '/v1/mounts' })
+    assert.equal(list.statusCode, 200)
+  })
 })
 
 // ============================================================================
@@ -1591,6 +1624,7 @@ async function createEditServer(
     confirmStore: new ConfirmStore(),
     fstabPath,
     credsDir,
+    mdadmConfPath: join(dir, 'no-mdadm.conf'),
     storagePath: join(dir, 'no-storage.cfg'),
     ...(mountTestStages !== undefined ? { mountTestStages } : {}),
   })

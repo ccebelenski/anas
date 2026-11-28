@@ -43,6 +43,8 @@ export interface AhrSnapshotRouteOptions {
   fstabPath?: string
   /** iSCSI read-layer path overrides (story iscsi.6) — the rollback refusal. */
   iscsiPaths?: IscsiPaths
+  /** The server's resolved mdadm.conf path — every AHR read here asks the same file. */
+  mdadmConfPath: string
 }
 
 /**
@@ -62,7 +64,7 @@ export interface AhrSnapshotRouteOptions {
  * mutations are jobs (202); delete/rollback are confirm-gated (Principle 14).
  */
 export async function ahrSnapshotRoutes(server: FastifyInstance, opts: AhrSnapshotRouteOptions) {
-  const { executor, jobQueue, confirmStore, intentDir, subvolRuntimeDir, fstabPath } = opts
+  const { executor, jobQueue, confirmStore, intentDir, subvolRuntimeDir, fstabPath, mdadmConfPath } = opts
   const svc = { runtimeDir: subvolRuntimeDir, ...(fstabPath !== undefined ? { fstabPath } : {}) }
 
   /**
@@ -81,7 +83,7 @@ export async function ahrSnapshotRoutes(server: FastifyInstance, opts: AhrSnapsh
       reply.code(400).send({ error: { code: 'VALIDATION_ERROR', message: `Invalid pool name: ${parsed.error.issues[0]?.message}` } })
       return null
     }
-    const pool = (await readAhrPools(executor)).find(p => p.name === parsed.data)
+    const pool = (await readAhrPools(executor, mdadmConfPath)).find(p => p.name === parsed.data)
     if (!pool) {
       reply.code(404).send({ error: { code: 'NOT_FOUND', message: `AHR pool '${parsed.data}' not found` } })
       return null
@@ -111,7 +113,7 @@ export async function ahrSnapshotRoutes(server: FastifyInstance, opts: AhrSnapsh
   // (§4.2), so a rollback never runs under a snapshot verb and two snapshot
   // verbs never wait for each other.
 
-  const guard = ahrGuard({ executor, intentDir, iscsiPaths })
+  const guard = ahrGuard({ executor, intentDir, iscsiPaths, mdadmConfPath })
 
   /** The pool's snapshots, once per guard run; an unmounted pool lists none. */
   const snapshotsOnce = (pool: AhrPool, reads: GuardReads) => reads.once(`ahr-snapshots:${pool.name}`, () => listAhrSnapshots(executor, pool, svc))

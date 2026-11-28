@@ -14,13 +14,15 @@ import { parseFindmnt } from '../parsers/findmnt.js'
 import { LVS_ARGS, parseLvsReport, parsePvsReport, parseVgsReport, PVS_ARGS, VGS_ARGS } from '../parsers/lvm-report.js'
 import { matchAhrArrayName, mdadmDetailExportArgs, parseMdadmDetailExport } from '../parsers/mdadm-detail.js'
 import { MDSTAT_CAT_ARGS, parseMdstat } from '../parsers/mdstat.js'
-import { LVM_MIXED_BLOCK_ARGS, UPDATE_INITRAMFS_BUDGET_MS } from './ahr-exec.js'
+import { LVM_MIXED_BLOCK_ARGS } from './ahr-exec.js'
 import { ahrDataOffsetArg, ahrDataOffsetBytes, planDiskPartitions } from './ahr-geometry.js'
 import { classifyRetiredPartitionWithReason, examineMember, mayZapRetiredDisk, readAhrPoolIdentity, requirePoolVg, retiredDiskKeptSentence } from './ahr-identity.js'
 import { clearIntent, defaultAhrIntentDir, writeIntent } from './ahr-intent.js'
 import { AHR_SIZE_GRANULARITY_BYTES, floorToGranularity, fmtBytes, fmtKnownBytes, isPvUnderSized } from './ahr-layout.js'
-import { pinArrays } from './ahr-mdadm-conf.js'
+import { mdadmChangeRefusal } from './ahr-mdadm-conf.js'
 import { AHR_FINDMNT_ARGS, stripSubvolSuffix } from './ahr-topology.js'
+import { mdadmFile } from './mdadm-conf-file.js'
+import { mdadmConf } from './mdadm-conf-owner.js'
 import { pveNotify } from './pve-notify.js'
 import { UDEVADM, UDEVADM_SETTLE_BUDGET_MS, udevSettleArgs } from './udev-settle.js'
 
@@ -62,7 +64,6 @@ const REALPATH = '/usr/bin/realpath'
  */
 const PARTITION_APPEAR_ATTEMPTS = 10
 const PARTITION_APPEAR_INTERVAL_MS = 200
-const UPDATE_INITRAMFS = '/usr/sbin/update-initramfs'
 const PVCREATE = '/usr/sbin/pvcreate'
 const PVRESIZE = '/usr/sbin/pvresize'
 const VGEXTEND = '/usr/sbin/vgextend'
@@ -155,6 +156,8 @@ export interface ExpansionOptions {
   pollIntervalMs?: number
   /** Structured step-transition log sink (default console — journald, §7.1). */
   log?: (line: string) => void
+  /** mdadm.conf location the array-create pin writes (the server's resolved path). */
+  mdadmConfPath?: string
 }
 
 export interface ExpansionOutcome {
@@ -300,10 +303,10 @@ export interface ResolvedArray {
  * the shared one ({@link readAhrPoolIdentity}). An unreadable mdstat still
  * throws: "no arrays" must never be concluded from a read that failed.
  */
-export async function resolveAhrArrays(executor: CommandExecutor, poolName: string): Promise<Map<number, ResolvedArray>> {
+export async function resolveAhrArrays(executor: CommandExecutor, poolName: string, mdadmConfPath?: string): Promise<Map<number, ResolvedArray>> {
   const mdstatText = await execChecked(executor, CAT, MDSTAT_CAT_ARGS)
   const out = new Map<number, ResolvedArray>()
-  const identity = await readAhrPoolIdentity(executor, poolName, { mdstatText })
+  const identity = await readAhrPoolIdentity(executor, poolName, { mdstatText, ...(mdadmConfPath !== undefined ? { mdadmConfPath } : {}) })
   for (const a of identity.arrays)
     out.set(a.band, { band: a.band, kernelName: a.kernelName, dev: a.dev, md: a.mdstat, detail: a.detail })
   return out
@@ -667,9 +670,9 @@ async function waitForArrayIdle(executor: CommandExecutor, ctx: WaitContext): Pr
  *
  * Observation only — /proc/mdstat + `--detail --export`, no mutation.
  */
-export async function syncingAhrBands(executor: CommandExecutor, poolName: string): Promise<number[]> {
+export async function syncingAhrBands(executor: CommandExecutor, poolName: string, mdadmConfPath?: string): Promise<number[]> {
   const bands: number[] = []
-  for (const [band, resolved] of await resolveAhrArrays(executor, poolName)) {
+  for (const [band, resolved] of await resolveAhrArrays(executor, poolName, mdadmConfPath)) {
     const { md } = resolved
     if ((md.sync !== null && md.sync.action !== 'check') || md.syncDelayed || md.syncPending)
       bands.push(band)
@@ -714,12 +717,12 @@ export async function syncingAhrBands(executor: CommandExecutor, poolName: strin
  * Fail-open: an unreadable `pvs`, or a report without the dev_size column,
  * yields no bands — this may never invent work it cannot justify.
  */
-export async function underSizedPvBands(executor: CommandExecutor, poolName: string): Promise<number[]> {
+export async function underSizedPvBands(executor: CommandExecutor, poolName: string, mdadmConfPath?: string): Promise<number[]> {
   const res = await executor.exec(PVS, PVS_ARGS)
   if (res.exitCode !== 0)
     return []
   const pvs = parsePvsReport(res.stdout)
-  const arrays = await resolveAhrArrays(executor, poolName)
+  const arrays = await resolveAhrArrays(executor, poolName, mdadmConfPath)
   const bands: number[] = []
   for (const [band, resolved] of arrays) {
     const pv = pvs.find(p => p.name === resolved.dev || p.name === `/dev/md/${poolName}-r${band}`)
@@ -846,6 +849,33 @@ interface StepContext {
   pollIntervalMs: number
   degradedNotified: Set<string>
   hooks?: ExpansionHooks
+  /** mdadm.conf location the array-create pin writes (the server's resolved path). */
+  mdadmConfPath?: string
+}
+
+/**
+ * Pin ONE new array through the OWNER and refresh the initramfs — the ONE
+ * place both array-create paths write the conf (own.11). A write that was
+ * refused fails the step (the intent halts, as a pin that could not be written
+ * always did); a
+ * written pin whose initramfs failed keeps the existing log line, NOTIFIES,
+ * and continues — an expansion is not a create and must not halt over a stale
+ * boot copy (operator ruling 2026-11-28).
+ */
+async function pinArrayAndRefreshInitramfs(executor: CommandExecutor, ctx: StepContext, name: string, uuid: string): Promise<void> {
+  const confPath = mdadmFile.resolvedPath({ explicit: ctx.mdadmConfPath })
+  const change = await mdadmConf.pin(executor, confPath, [{ name, uuid }])
+  if (change.code === 'unchanged')
+    return
+  if (change.code !== 'written')
+    throw new Error(mdadmChangeRefusal(change, confPath))
+  if (change.initramfs !== null && !change.initramfs.ok) {
+    ctx.log(`ahr.expand pool=${ctx.pool.name} warn=update-initramfs-failed detail=${change.initramfs.message}`)
+    const sentence = `AHR pool '${ctx.pool.name}' expansion: the new array ${name} is pinned in ${confPath}, but the initramfs was not refreshed (${change.initramfs.message}) — run 'update-initramfs -u' before the next reboot; the expansion continues`
+    await pveNotify(executor, 'warning', 'AHR expansion: the initramfs was not refreshed', sentence).catch(() => {
+      // Best-effort: a notification failure must never fail the expansion.
+    })
+  }
 }
 
 /** Parse a `md/<pool>-r<band>` step target, verifying the pool matches. */
@@ -930,7 +960,7 @@ async function runStep(ctx: StepContext, step: AhrExpansionStep): Promise<boolea
     case 'array-grow': {
       const { band } = bandFromTarget(step.target, pool.name)
       const pb = previewBand(ctx, band)
-      const arrays = await resolveAhrArrays(executor, pool.name)
+      const arrays = await resolveAhrArrays(executor, pool.name, ctx.mdadmConfPath)
       const resolved = arrays.get(band)
       if (!resolved)
         throw new Error(`array ${pool.name}-r${band} not found — cannot grow an array that does not exist`)
@@ -951,7 +981,7 @@ async function runStep(ctx: StepContext, step: AhrExpansionStep): Promise<boolea
         await detachBandSpares(executor, pool.name, band, resolved, spares)
         // NO --backup-file, ever (§5.1/GT-6): offsets carry the critical section.
         await execChecked(executor, MDADM, ['--grow', resolved.dev, `--raid-devices=${pb.memberCount}`])
-        const post = (await resolveAhrArrays(executor, pool.name)).get(band)
+        const post = (await resolveAhrArrays(executor, pool.name, ctx.mdadmConfPath)).get(band)
         if (post)
           await ensureBandSpares(ctx, band, post.dev, spares, new Set(post.md.members.map(m => m.device)))
       }
@@ -963,7 +993,7 @@ async function runStep(ctx: StepContext, step: AhrExpansionStep): Promise<boolea
       const pb = previewBand(ctx, band)
       if (pb.level === null)
         throw new Error(`plan preview band ${band} has no level for array-convert (planner bug)`)
-      const arrays = await resolveAhrArrays(executor, pool.name)
+      const arrays = await resolveAhrArrays(executor, pool.name, ctx.mdadmConfPath)
       const resolved = arrays.get(band)
       if (!resolved)
         throw new Error(`array ${pool.name}-r${band} not found — cannot convert an array that does not exist`)
@@ -988,7 +1018,7 @@ async function runStep(ctx: StepContext, step: AhrExpansionStep): Promise<boolea
       else {
         await execChecked(executor, MDADM, ['--grow', resolved.dev, `--raid-devices=${pb.memberCount}`])
       }
-      const post = (await resolveAhrArrays(executor, pool.name)).get(band)
+      const post = (await resolveAhrArrays(executor, pool.name, ctx.mdadmConfPath)).get(band)
       if (post)
         await ensureBandSpares(ctx, band, post.dev, spares, new Set(post.md.members.map(m => m.device)))
       return false
@@ -999,7 +1029,7 @@ async function runStep(ctx: StepContext, step: AhrExpansionStep): Promise<boolea
       const pb = previewBand(ctx, band)
       if (pb.level === null)
         throw new Error(`plan preview band ${band} has no level for array-create (planner bug)`)
-      const before = await resolveAhrArrays(executor, pool.name)
+      const before = await resolveAhrArrays(executor, pool.name, ctx.mdadmConfPath)
       let resolved = before.get(band)
       let created = false
       let members: BandMember[] = []
@@ -1017,12 +1047,9 @@ async function runStep(ctx: StepContext, step: AhrExpansionStep): Promise<boolea
         const inside = await examineMember(executor, members[0].partByIdPath)
         const insideName = inside.name ? matchAhrArrayName(inside.name) : null
         if (inside.uuid !== null && insideName?.pool === pool.name && insideName.band === band) {
-          await pinArrays([{ name, uuid: inside.uuid }])
-          const r = await executor.exec(UPDATE_INITRAMFS, ['-u'], { timeoutMs: UPDATE_INITRAMFS_BUDGET_MS })
-          if (r.exitCode !== 0)
-            ctx.log(`ahr.expand pool=${pool.name} warn=update-initramfs-failed detail=${r.stderr.trim()}`)
+          await pinArrayAndRefreshInitramfs(executor, ctx, name, inside.uuid)
           ctx.log(`ahr.expand pool=${pool.name} step=array-create target=${step.target} pin=recovered uuid=${inside.uuid}`)
-          resolved = (await resolveAhrArrays(executor, pool.name)).get(band)
+          resolved = (await resolveAhrArrays(executor, pool.name, ctx.mdadmConfPath)).get(band)
         }
       }
       if (!resolved) {
@@ -1054,11 +1081,8 @@ async function runStep(ctx: StepContext, step: AhrExpansionStep): Promise<boolea
         const uuid = parseMdadmDetailExport(await execChecked(executor, MDADM, mdadmDetailExportArgs(`/dev/md/${name}`))).uuid
         if (!uuid)
           throw new Error(`could not read the md UUID of the new array ${name} — refusing to continue without its identity`)
-        await pinArrays([{ name, uuid }])
-        const r = await executor.exec(UPDATE_INITRAMFS, ['-u'], { timeoutMs: UPDATE_INITRAMFS_BUDGET_MS })
-        if (r.exitCode !== 0)
-          ctx.log(`ahr.expand pool=${pool.name} warn=update-initramfs-failed detail=${r.stderr.trim()}`)
-        resolved = (await resolveAhrArrays(executor, pool.name)).get(band)
+        await pinArrayAndRefreshInitramfs(executor, ctx, name, uuid)
+        resolved = (await resolveAhrArrays(executor, pool.name, ctx.mdadmConfPath)).get(band)
       }
 
       // §11 expansion coupling: a new band extends every attached spare that
@@ -1069,7 +1093,7 @@ async function runStep(ctx: StepContext, step: AhrExpansionStep): Promise<boolea
       let extended = 0
       if (spares.length > 0) {
         if (!resolved)
-          resolved = (await resolveAhrArrays(executor, pool.name)).get(band)
+          resolved = (await resolveAhrArrays(executor, pool.name, ctx.mdadmConfPath)).get(band)
         if (!resolved)
           throw new Error(`array ${pool.name}-r${band} not found after create — cannot extend the pool's hot spares onto it`)
         const memberKernels = new Set(resolved.md.members.map(m => m.device))
@@ -1087,7 +1111,7 @@ async function runStep(ctx: StepContext, step: AhrExpansionStep): Promise<boolea
 
     case 'reshape-wait': {
       const { band } = bandFromTarget(step.target, pool.name)
-      const arrays = await resolveAhrArrays(executor, pool.name)
+      const arrays = await resolveAhrArrays(executor, pool.name, ctx.mdadmConfPath)
       const resolved = arrays.get(band)
       if (!resolved)
         throw new Error(`array ${pool.name}-r${band} not found for reshape-wait`)
@@ -1105,7 +1129,7 @@ async function runStep(ctx: StepContext, step: AhrExpansionStep): Promise<boolea
 
     case 'pv-create': {
       const { band } = bandFromTarget(step.target, pool.name)
-      const arrays = await resolveAhrArrays(executor, pool.name)
+      const arrays = await resolveAhrArrays(executor, pool.name, ctx.mdadmConfPath)
       const resolved = arrays.get(band)
       if (!resolved)
         throw new Error(`array ${pool.name}-r${band} not found for pv-create`)
@@ -1121,7 +1145,7 @@ async function runStep(ctx: StepContext, step: AhrExpansionStep): Promise<boolea
 
     case 'pv-resize': {
       const { band } = bandFromTarget(step.target, pool.name)
-      const arrays = await resolveAhrArrays(executor, pool.name)
+      const arrays = await resolveAhrArrays(executor, pool.name, ctx.mdadmConfPath)
       const resolved = arrays.get(band)
       if (!resolved)
         throw new Error(`array ${pool.name}-r${band} not found for pv-resize`)
@@ -1143,7 +1167,7 @@ async function runStep(ctx: StepContext, step: AhrExpansionStep): Promise<boolea
       const createBands = ctx.plan.steps
         .filter(s => s.kind === 'pv-create')
         .map(s => bandFromTarget(s.target, pool.name).band)
-      const arrays = await resolveAhrArrays(executor, pool.name)
+      const arrays = await resolveAhrArrays(executor, pool.name, ctx.mdadmConfPath)
       const pvs = parsePvsReport(await execChecked(executor, PVS, PVS_ARGS))
       const toAdd: string[] = []
       for (const band of createBands) {
@@ -1332,6 +1356,7 @@ export async function executeExpansion(
     pollIntervalMs: opts.pollIntervalMs ?? 3000,
     degradedNotified: new Set(),
     ...(opts.hooks ? { hooks: opts.hooks } : {}),
+    ...(opts.mdadmConfPath !== undefined ? { mdadmConfPath: opts.mdadmConfPath } : {}),
   }
 
   const steps = input.plan.steps.map(s => ({ ...s }))
@@ -1347,7 +1372,7 @@ export async function executeExpansion(
   // ---- 1. The completion invariant (issue #4) -----------------------------
   let holdBands: number[]
   try {
-    holdBands = await syncingAhrBands(executor, pool.name)
+    holdBands = await syncingAhrBands(executor, pool.name, opts.mdadmConfPath)
   }
   catch (err) {
     const message = err instanceof Error ? err.message : String(err)
@@ -1473,7 +1498,7 @@ export async function executeReplace(
     for (const band of oldBands) {
       // cr.38: each band's swap is an act on the pool — under the locks, gated now.
       await reguard()
-      const arrays = await resolveAhrArrays(executor, pool.name)
+      const arrays = await resolveAhrArrays(executor, pool.name, opts.mdadmConfPath)
       const resolved = arrays.get(band)
       if (!resolved)
         throw new Error(`array ${pool.name}-r${band} not found for replace`)
@@ -1523,7 +1548,7 @@ export async function executeReplace(
       // The outgoing member is marked faulty once the copy lands — detach it.
       if (oldPart) {
         await reguard()
-        const post = await resolveAhrArrays(executor, pool.name)
+        const post = await resolveAhrArrays(executor, pool.name, opts.mdadmConfPath)
         const still = post.get(band)?.md.members.find(m => m.device === oldPart.name)
         if (still) {
           const r = await executor.exec(MDADM, [resolved.dev, '--remove', `/dev/${oldPart.name}`])
@@ -1561,7 +1586,7 @@ export async function executeReplace(
         // cleared, and the GPT goes only when every partition is the pool's.
         // Since nf.1 a partition the operator cut in the disk's free tail can
         // be a ZFS leaf; zapping the table erased it.
-        const identity = await readAhrPoolIdentity(executor, pool.name)
+        const identity = await readAhrPoolIdentity(executor, pool.name, { ...(opts.mdadmConfPath !== undefined ? { mdadmConfPath: opts.mdadmConfPath } : {}) })
         const facts: { path: string, verdict: RetireVerdict, reason: string | null }[] = []
         for (const part of oldDisk.parts) {
           const path = part.number !== null ? partByIdPath(oldDiskId, part.number) : `/dev/${part.name}`
@@ -1679,7 +1704,7 @@ export async function executeReadd(
   executor: CommandExecutor,
   input: { pool: AhrPool, diskId: string },
   updateProgress: (message: string) => void,
-  opts: { pollIntervalMs?: number, log?: (line: string) => void, hooks?: Pick<ExpansionHooks, 'release' | 'reguard'> } = {},
+  opts: { pollIntervalMs?: number, log?: (line: string) => void, hooks?: Pick<ExpansionHooks, 'release' | 'reguard'>, mdadmConfPath?: string } = {},
 ): Promise<{ bands: ReaddBandResult[] }> {
   const { pool, diskId } = input
   const hooks = opts.hooks
@@ -1690,7 +1715,7 @@ export async function executeReadd(
   if (!disk)
     throw new Error(`disk '${diskId}' is not present — re-add needs the returned device attached`)
 
-  const arrays = await resolveAhrArrays(executor, pool.name)
+  const arrays = await resolveAhrArrays(executor, pool.name, opts.mdadmConfPath)
   const candidates: { band: number, array: ResolvedArray, partPath: string, partKernel: string }[] = []
   const rejects: string[] = []
   // eslint-disable-next-line e18e/prefer-array-to-sorted -- toSorted() is ES2023; this package targets ES2022 (no such lib member)
@@ -1729,7 +1754,7 @@ export async function executeReadd(
       // rebuild), against the array as it is NOW: re-resolved, its slice's
       // identity checked again, a slot md already took back left alone.
       await hooks.reguard()
-      const now = (await resolveAhrArrays(executor, pool.name)).get(c.band)
+      const now = (await resolveAhrArrays(executor, pool.name, opts.mdadmConfPath)).get(c.band)
       if (!now)
         throw new Error(`array ${label} is no longer assembled — nothing was re-added to it`)
       const uuidNow = await sliceArrayUuid(executor, c.partPath)

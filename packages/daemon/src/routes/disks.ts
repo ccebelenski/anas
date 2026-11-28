@@ -258,8 +258,9 @@ export async function collectDisks(
   executor: CommandExecutor,
   diskIdentityCache: DiskIdentityCache,
   iscsiPaths: IscsiPaths = {},
+  mdadmConfPath?: string,
 ): Promise<Disk[]> {
-  return (await collectDiskInventory(executor, diskIdentityCache, iscsiPaths)).disks
+  return (await collectDiskInventory(executor, diskIdentityCache, iscsiPaths, mdadmConfPath)).disks
 }
 
 /**
@@ -328,6 +329,7 @@ export async function collectDiskInventory(
   executor: CommandExecutor,
   diskIdentityCache: DiskIdentityCache,
   iscsiPaths: IscsiPaths = {},
+  mdadmConfPath?: string,
 ): Promise<DiskInventory> {
   const [lsblkResult, byIdResult, byPartuuidResult, statusResult, ahrRead, servedSerials, systemMountPools] = await Promise.all([
     // cr3.followup 9(a): a lsblk that could not be started is a failed read
@@ -354,7 +356,7 @@ export async function collectDiskInventory(
     // `zpool status` makes it (membershipUnreadable below), and the disk list
     // still answers. A TIMEOUT still propagates (cr.35r, mirroring the
     // zpool-status read beside it): a hung read is a 503.
-    readAhrPools(executor).then(
+    readAhrPools(executor, mdadmConfPath).then(
       (pools): { pools: AhrPool[] } => ({ pools }),
       (err: unknown): { unreadable: string } => {
         if (err instanceof CommandTimeoutError)
@@ -738,13 +740,13 @@ export function handsOffContext(
 
 export async function diskRoutes(
   server: FastifyInstance,
-  opts: { executor: CommandExecutor, diskIdentityCache: DiskIdentityCache, iscsiPaths?: IscsiPaths },
+  opts: { executor: CommandExecutor, diskIdentityCache: DiskIdentityCache, iscsiPaths?: IscsiPaths, mdadmConfPath?: string },
 ) {
-  const { executor, diskIdentityCache, iscsiPaths } = opts
+  const { executor, diskIdentityCache, iscsiPaths, mdadmConfPath } = opts
 
   /** Fetch all disk data: lsblk, by-id mapping, and pool membership. */
   async function fetchDisks(): Promise<Disk[]> {
-    return collectDisks(executor, diskIdentityCache, iscsiPaths)
+    return collectDisks(executor, diskIdentityCache, iscsiPaths, mdadmConfPath)
   }
 
   server.get('/disks', async (_request, _reply) => {

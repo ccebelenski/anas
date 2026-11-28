@@ -359,6 +359,7 @@ describe('GET /v1/status — AHR warnings (story 11.10, AHR-DESIGN §10)', () =>
       diskIdentityCache: new DiskIdentityCache(executor),
       smbConfPath: join(tmp, 'smb.conf'),
       exportsPath: join(tmp, 'exports'),
+      mdadmConfPath: join(tmp, 'mdadm.conf'),
       systemdDir: join(tmp, 'systemd'),
       fstabPath: join(tmp, 'fstab'),
     })
@@ -703,6 +704,7 @@ lrwxrwxrwx 1 root root   9 Jul 22 22:43 scsi-0QEMU_QEMU_HARDDISK_BLANK -> ../../
       diskIdentityCache: new DiskIdentityCache(executor),
       smbConfPath: join(tmp, 'smb.conf'),
       exportsPath: join(tmp, 'exports'),
+      mdadmConfPath: join(tmp, 'mdadm.conf'),
       systemdDir: join(tmp, 'systemd'),
       fstabPath: join(tmp, 'fstab'),
     })

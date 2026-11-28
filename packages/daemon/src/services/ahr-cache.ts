@@ -403,6 +403,8 @@ async function readPvs(executor: CommandExecutor): Promise<LvmPv[]> {
 /** Structured log sink (default stdout → journald, §7.1). */
 export interface CacheOptions {
   log?: (line: string) => void
+  /** The server's resolved mdadm.conf path — the band-count read asks the same file. */
+  mdadmConfPath?: string
   /**
    * Test seam for the cr.50 detach heal: the wait between `partx -d`
    * attempts. Defaults to `PARTITION_GONE_INTERVAL_MS`.
@@ -678,6 +680,7 @@ export async function dropMissingCachePv(
     inVg: LvmPv[]
     updateProgress: (message: string) => void
     log: (line: string) => void
+    mdadmConfPath?: string
   },
 ): Promise<void> {
   const { pool, inVg, updateProgress, log } = ctx
@@ -687,7 +690,7 @@ export async function dropMissingCachePv(
   const bandPvCount = inVg.filter(p => isMdPvName(p.name)).length
   // cr3 review2 2: the bands the pins name count too (a band absent from
   // mdstat is still a band); an unreadable conf is a doubt — no vgreduce.
-  const bandCount = await readPoolBandCount(pool.name, pool.arrays.length)
+  const bandCount = await readPoolBandCount(pool.name, pool.arrays.length, ctx.mdadmConfPath)
   if (bandCount === null) {
     throw new Error(
       `the pool's band count could not be read (mdadm.conf), so a missing physical volume of '${pool.name}' cannot be told from a stopped band's — `
@@ -907,7 +910,7 @@ export async function detachAhrCache(
   // business touching (guest philosophy: we own what we labelled, nothing else).
   const namedCache = inVg.filter(p => sliceDevices.has(p.name))
   if (missing.length > 0)
-    await dropMissingCachePv(executor, { pool, inVg, updateProgress, log })
+    await dropMissingCachePv(executor, { pool, inVg, updateProgress, log, ...(opts.mdadmConfPath !== undefined ? { mdadmConfPath: opts.mdadmConfPath } : {}) })
   if (namedCache.length > 0) {
     updateProgress(`Removing ${namedCache.length} cache device${namedCache.length === 1 ? '' : 's'} from volume group '${pool.name}'`)
     await run(executor, VGREDUCE, [...LVM_MIXED_BLOCK_ARGS, pool.name, ...namedCache.map(p => p.name)])
@@ -1119,7 +1122,7 @@ export async function recoverFailedAhrCache(
     }
   }
   if (vgReduced)
-    await dropMissingCachePv(executor, { pool, inVg, updateProgress, log })
+    await dropMissingCachePv(executor, { pool, inVg, updateProgress, log, ...(opts.mdadmConfPath !== undefined ? { mdadmConfPath: opts.mdadmConfPath } : {}) })
 
   // 3. The fact that decides what the operator is told. Read AFTER the
   //    uncache: the write that trips btrfs can land during the failure window.

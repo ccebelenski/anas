@@ -122,10 +122,10 @@ export interface ConsistencyFacts {
  */
 export async function readConsistencyFacts(
   executor: CommandExecutor,
-  readAhrTopology: (executor: CommandExecutor) => Promise<AhrTopology>,
-  opts: { pveStorageCfg?: string } = {},
+  readAhrTopology: (executor: CommandExecutor, mdadmConfPath?: string) => Promise<AhrTopology>,
+  opts: { pveStorageCfg?: string, mdadmConfPath?: string } = {},
 ): Promise<ConsistencyFacts> {
-  const { mounts, ahr } = await readFilesystemFacts(executor, readAhrTopology)
+  const { mounts, ahr } = await readFilesystemFacts(executor, readAhrTopology, opts.mdadmConfPath)
   // Per-source ownership is the ONE footprint service's answer (pvepool.1
   // review fixes): it assembles storage.cfg + the ZFS mountpoint list (with the
   // ANAS_STORAGE_CFG env override this route honours everywhere else) + the
@@ -170,7 +170,8 @@ function firstLine(text: string): string {
  */
 export async function readFilesystemFacts(
   executor: CommandExecutor,
-  readAhrTopology: (executor: CommandExecutor) => Promise<AhrTopology>,
+  readAhrTopology: (executor: CommandExecutor, mdadmConfPath?: string) => Promise<AhrTopology>,
+  mdadmConfPath?: string,
 ): Promise<FilesystemFacts> {
   let mounts = new Map<string, FindmntNode>()
   let mountsUnreadable: string | undefined
@@ -188,7 +189,7 @@ export async function readFilesystemFacts(
   let ahr: AhrTopology | null = null
   let ahrUnreadableReason: string | undefined
   try {
-    ahr = await readAhrTopology(executor)
+    ahr = await readAhrTopology(executor, mdadmConfPath)
   }
   catch (err) {
     ahr = null
@@ -509,9 +510,10 @@ function liveReason(source: string, node: FindmntNode): string {
 export async function deriveArchiveConsistency(
   executor: CommandExecutor,
   archives: { path: string }[],
-  readAhrTopology: (executor: CommandExecutor) => Promise<AhrTopology>,
+  readAhrTopology: (executor: CommandExecutor, mdadmConfPath?: string) => Promise<AhrTopology>,
+  mdadmConfPath?: string,
 ): Promise<BackupArchiveConsistency[]> {
-  const facts = await readConsistencyFacts(executor, readAhrTopology)
+  const facts = await readConsistencyFacts(executor, readAhrTopology, { ...(mdadmConfPath !== undefined ? { mdadmConfPath } : {}) })
   return archives.map(a => deriveConsistency(a.path, facts))
 }
 

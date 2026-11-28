@@ -21,9 +21,9 @@ A file ANAS writes through the config writer has an owner, and every owner is an
 | What does the file hold, and what does a failed read mean? | `read(path)`: `{ code: 'ok', text }`, `{ code: 'absent' }` (the file is not there: ENOENT, ENOTDIR), or `{ code: 'unreadable', path, reason }` |
 | The text, for a caller to whom a missing file is an empty one | `readAbsentAsEmpty(path)`; it throws `ConfigFileUnreadableError` when the file is there and cannot be read, and the server answers that as 503 with its sentence |
 
-The instances: `fstabFile` (`services/fstab-file.ts`), `smbConfFile` (`services/smb-conf-file.ts`, which adds `smbConfCandidateLoads`), `exportsFile` (`services/exports-file.ts`). The read rule, the result's vocabulary and the unreadable sentence are written once, in the standard owner. A caller asks the file's own instance and works on what it returns; it never reads the file itself. One table-driven test, `config-file-owners.test.ts`, holds a row of rules per owner.
+The instances: `fstabFile` (`services/fstab-file.ts`), `smbConfFile` (`services/smb-conf-file.ts`, which adds `smbConfCandidateLoads`), `exportsFile` (`services/exports-file.ts`), `mdadmFile` (`services/mdadm-conf-file.ts`). The read rule, the result's vocabulary and the unreadable sentence are written once, in the standard owner. A caller asks the file's own instance and works on what it returns; it never reads the file itself. One table-driven test, `config-file-owners.test.ts`, holds a row of rules per owner.
 
-Not yet covered, known: `/etc/mdadm/mdadm.conf` is written through the config writer and has no owner yet; several callers still read the fstab and exports text through the file owner and ask the parser themselves.
+Not yet covered, known: `/etc/mdadm/mdadm.conf` has its owner but no row yet in `config-file-owners.test.ts`; several callers still read the fstab and exports text through the file owner and ask the parser themselves.
 
 ### /etc/fstab
 
@@ -108,3 +108,30 @@ Rules for everything else in the daemon:
 - The NFS route imports neither the config writer, `exportsFile` nor the parser's finders.
 
 Enforced by the exports row of `config-file-owners.test.ts` and by `resource-boundary.test.ts`.
+
+### /etc/mdadm/mdadm.conf
+
+| Question | Who answers it |
+|---|---|
+| Which file is it, and what does it mean when it is missing or cannot be read? | `mdadmFile` in `services/mdadm-conf-file.ts` (the standard owner) |
+| What does the text say, and how is the text changed? | `parsers/mdadm-conf.ts` |
+| What does the file hold, as a parsed document? | `mdadmConf.read` in `services/mdadm-conf-owner.ts`: the document, absent, or unreadable |
+| Can the file take a new pool's lines? | `mdadmConf.canTakePool`: the write target resolves, the file can be read, and no PROGRAM line that is not ANAS's is in it |
+| Who pins and unpins a pool's arrays and installs the monitor hook? | `mdadmConf.pin`, `unpin`, `installHook`, `pinAndInstallHook` in `services/mdadm-conf-owner.ts` |
+| Which pool does an ARRAY line belong to? | `ahrArrayLinePool` in `services/mdadm-conf-owner.ts`: the device `/dev/md/<pool>-r<N>` first, then a `name=` token |
+| Which file does an edit write when the path is a symbolic link? | `writableConfPath` in `services/mdadm-conf-owner.ts`: the link's target, so the link stays a link; a link that does not resolve is never written |
+| What do the AHR jobs say about a change? | `services/ahr-mdadm-conf.ts`: sentences and progress lines only |
+| How is one reload command run and reported? | `runReload` in `services/service-reload.ts`, shared with the fstab owner |
+
+Rules for everything else in the daemon:
+
+- The server resolves the path once and hands it to every route and job. Mock mode gets its own copy; no call under the server falls back to the node's file.
+- Read the file through `mdadmConf.read`. Each reader keeps its own answer for a missing or unreadable file: the name check, the create check, the destroy pre-flight and the Mounts gate refuse on an unreadable file; the pool identity and the boot ladder read it as no pins, which makes them act on fewer arrays; the Mounts lists show no AHR tags.
+- Change the file only through `mdadmConf` (the one caller of `editConfig` for this file). What moved in the file decides what runs afterwards: an ARRAY line that changed, appeared or went runs `update-initramfs -u`, because early boot assembles from the copy in the initramfs; ANAS's PROGRAM line appearing or going runs `systemctl try-restart mdmonitor.service`, because the monitor reads that line only when it starts (ground truth 2026-11-28: the monitor starts when the node's first array appears, before the line is written). A save that changes nothing runs neither and writes no backup.
+- A change answers one code (`written` with the count of ARRAY lines moved, what happened to the PROGRAM line and each reload's report; `unchanged`; `foreign`; `invalid`; `link-unresolved`; `conflict`; `backup-failed`; `write-failed`; `unreadable`). The owner never throws and never builds a sentence.
+- A reload that fails after the write leaves the text in place and is reported (ruling 2026-11-28). Nothing is rolled back over it.
+- A PROGRAM line that is not ANAS's is never replaced, and a pool is not created on a node that has one.
+- The monitor is never signalled: SIGHUP ends `mdadm --monitor` and nothing restarts it (ground truth 2026-11-28).
+- The owner reads the main file only. mdadm also loads `/etc/mdadm/mdadm.conf.d`; ANAS does not read that directory.
+
+Enforced by `resource-boundary.test.ts` and the owner's contract test, `services/__tests__/mdadm-conf-owner.test.ts`.

@@ -130,6 +130,8 @@ export interface OwnershipReadOpts {
    * `readAhrPools` over the executor when absent — a test serves its own.
    */
   ahrPools?: () => Promise<{ mountpoint: string, mounted: boolean }[]>
+  /** The server's resolved mdadm.conf path — the default AHR pool read asks the same file. */
+  mdadmConfPath?: string
   /**
    * cr3.nodefix D1: does PVE own this ZFS filesystem (the boot tree, a
    * storage root, a guest volume, a dir storage's dataset)? `null` when that
@@ -649,7 +651,7 @@ function readAclRoots(o: OwnershipReadOpts): Promise<{ roots: WalkRoot[], widene
     if ('unreadable' in posix)
       return posix
     const ahr = await withinDeadline(o, 'the AHR pools', async () => {
-      const pools = await (o.ahrPools ?? (() => readAhrPools(o.executor)))()
+      const pools = await (o.ahrPools ?? (() => readAhrPools(o.executor, o.mdadmConfPath)))()
       return pools.filter(p => p.mounted).map(p => p.mountpoint)
     })
     if ('unreadable' in ahr)

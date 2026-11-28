@@ -262,6 +262,8 @@ export interface CloudRouteOptions {
   fstabPath?: string
   /** PVE storage.cfg for the consistency derivation (env/default when absent). */
   storagePath?: string
+  /** The server's resolved mdadm.conf path — the AHR reads ask the same file. */
+  mdadmConfPath?: string
   /**
    * The cloud sync task names referencing `name` (the delete refusal's hard
    * 409 names them). Defaults to the REAL task store (rclone.2); the override
@@ -283,7 +285,7 @@ export interface CloudRouteOptions {
 }
 
 export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptions) {
-  const { executor, jobQueue, paths } = opts
+  const { executor, jobQueue, paths, mdadmConfPath } = opts
   const available = opts.rcloneAvailable ?? rcloneIsInstalled
   const systemdDir = opts.systemdDir ?? DEFAULT_SYSTEMD_DIR
   const fstabPath = opts.fstabPath ?? fstabFile.configuredPath()
@@ -1259,7 +1261,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
 
     // cr.55 (W5): the ONE builder the unit tests use too; the secret list the
     // answer is masked with is read by the service itself at the boundary.
-    const deps = cloudPreviewDeps(task, paths, fstabPath, opts.storagePath ? { pveStorageCfg: opts.storagePath } : undefined)
+    const deps = cloudPreviewDeps(task, paths, fstabPath, (opts.storagePath || mdadmConfPath) ? { ...(opts.storagePath ? { pveStorageCfg: opts.storagePath } : {}), ...(mdadmConfPath ? { mdadmConfPath } : {}) } : undefined)
     let ready: string | undefined
     try {
       ready = await guard503(reply, async () => {
@@ -1321,7 +1323,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
       // the source guard's bounded `realpath -e`), printed with the configured
       // one. Both fail open, so this never blanks the window.
       readSourceGuardFacts(executor, fstabPath, [task.source])
-        .then(facts => readCloudSourceView(executor, task.source, facts.realpaths.get(task.source) ?? task.source, opts.storagePath ? { pveStorageCfg: opts.storagePath } : {}))
+        .then(facts => readCloudSourceView(executor, task.source, facts.realpaths.get(task.source) ?? task.source, { ...(opts.storagePath ? { pveStorageCfg: opts.storagePath } : {}), ...(mdadmConfPath ? { mdadmConfPath } : {}) }))
         .catch(() => undefined),
     ])
     const consistency = view?.consistency
@@ -1510,7 +1512,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
     // hold (the source edited onto another filesystem while the run waited).
     const sourceTask = direct ? await readTask(systemdDir, name) : null
     const source = sourceTask
-      ? await pathSourceClaims(executor, [sourceTask.source], readAhrTopology)
+      ? await pathSourceClaims(executor, [sourceTask.source], readAhrTopology, mdadmConfPath)
       : { claims: [], unlocked: [], unread: [], resolved: new Map() }
     // cr.41 (§4.2 task key, cr.33b constraint): ONLY the DIRECT run holds the
     // task's key — shared — because it is the one that reads the task and does
@@ -1573,7 +1575,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
           // recompute: a read that succeeds now is not that path having moved.
           // An EDITED path is another path, and still recomputed.
           const routeUnread = new Set(source.unread)
-          const needed = await pathSourceClaims(executor, [task.source].filter(p => !routeUnread.has(p)), readAhrTopology)
+          const needed = await pathSourceClaims(executor, [task.source].filter(p => !routeUnread.has(p)), readAhrTopology, mdadmConfPath)
           const moved = unheldClaimsRefusal(
             `Cloud sync task '${name}'`,
             sourcePathsMoved({ name: 'source', plural: false }, sourceTask ? [sourceTask.source] : [], [task.source]),
@@ -1589,7 +1591,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
               task,
               paths,
               fstabPath,
-              ...(opts.storagePath ? { consistencyOptions: { pveStorageCfg: opts.storagePath } } : {}),
+              ...((opts.storagePath || mdadmConfPath) ? { consistencyOptions: { ...(opts.storagePath ? { pveStorageCfg: opts.storagePath } : {}), ...(mdadmConfPath ? { mdadmConfPath } : {}) } } : {}),
               onSpawn: cancel.onSpawn,
               checkCancel: next => assertRunNotCancelled(cancel, next),
               // rclone.6: the run's live detail rides on the job itself, beside

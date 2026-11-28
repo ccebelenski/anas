@@ -22,6 +22,8 @@ export interface AhrCacheRouteOptions {
   diskIdentityCache: DiskIdentityCache
   /** AhrExpansionIntent store directory (both verbs refuse mid-expansion). */
   intentDir: string
+  /** The server's resolved mdadm.conf path — every AHR read here asks the same file. */
+  mdadmConfPath: string
 }
 
 const BLKID = '/usr/sbin/blkid'
@@ -74,7 +76,7 @@ const CACHE_EXCLUSIVE_OPERATIONS = ['ahr.cache.attach', 'ahr.cache.detach'] as c
  * had just made live.
  */
 export async function ahrCacheRoutes(server: FastifyInstance, opts: AhrCacheRouteOptions) {
-  const { executor, jobQueue, diskIdentityCache, intentDir } = opts
+  const { executor, jobQueue, diskIdentityCache, intentDir, mdadmConfPath } = opts
 
   // ---- the guard (story cr.38 session A, WAVE3-DESIGN §2.3 "cache attach"
   // and "cache detach / event": intent and state were request-time only;
@@ -85,7 +87,7 @@ export async function ahrCacheRoutes(server: FastifyInstance, opts: AhrCacheRout
   // one pool now also serialise on that key, and the second one's re-run
   // gates see what the first did.
   // No cache verb asks the LUN question, so the guard's LIO reads stay unused.
-  const guard = ahrGuard({ executor, intentDir, iscsiPaths: () => ({}) })
+  const guard = ahrGuard({ executor, intentDir, iscsiPaths: () => ({}), mdadmConfPath })
 
   /** Parse the pool-name param, or 400 → null (the guard's view answers the 404). */
   function parsePoolName(raw: string, reply: FastifyReply): string | null {
@@ -159,7 +161,7 @@ export async function ahrCacheRoutes(server: FastifyInstance, opts: AhrCacheRout
    */
   async function pickCacheDisks(pool: AhrPool, requestedIds: string[], reads: GuardReads): Promise<CachePick> {
     const reclaimable = new Set(pool.cache?.state === 'absent' ? pool.cache.devices : [])
-    const inventory = await reads.once('inventory', () => collectDisks(executor, diskIdentityCache))
+    const inventory = await reads.once('inventory', () => collectDisks(executor, diskIdentityCache, {}, mdadmConfPath))
     const problems: string[] = []
     const unreadable: string[] = []
     const selected: CachePick['selected'] = []
@@ -314,6 +316,7 @@ export async function ahrCacheRoutes(server: FastifyInstance, opts: AhrCacheRout
           rotationalIds: live.pick.selected.filter(d => d.rotational).map(d => d.id),
         },
         updateProgress,
+        { mdadmConfPath },
       )),
       { locks: pre.locks },
     )
@@ -369,7 +372,7 @@ export async function ahrCacheRoutes(server: FastifyInstance, opts: AhrCacheRout
     const job = jobQueue.submit(
       'ahr.cache.detach',
       { ...identity, params: { pool: poolName } },
-      guarded(spec, pre, async (live, { updateProgress }) => detachAhrCache(executor, { pool: live }, updateProgress)),
+      guarded(spec, pre, async (live, { updateProgress }) => detachAhrCache(executor, { pool: live }, updateProgress, { mdadmConfPath })),
       { locks: pre.locks },
     )
     reply.code(202)
@@ -477,6 +480,7 @@ export async function ahrCacheRoutes(server: FastifyInstance, opts: AhrCacheRout
             executor,
             { pool: live, sliceLabel: bodyParsed.data.slice ?? null, reason: 'failed' },
             updateProgress,
+            { mdadmConfPath },
           )
         }
         catch (err) {
@@ -579,7 +583,7 @@ export async function ahrCacheRoutes(server: FastifyInstance, opts: AhrCacheRout
       // sweep's catch answered the same way, and the boot rung re-checks.
       let device: Awaited<ReturnType<typeof cacheDeviceVerdict>>
       try {
-        device = await cacheDeviceVerdict(executor, { name: pool.name, bandCount: await readPoolBandCount(pool.name, pool.arrays.length) }, { timeoutMs: CACHE_EVENT_READ_BUDGET_MS })
+        device = await cacheDeviceVerdict(executor, { name: pool.name, bandCount: await readPoolBandCount(pool.name, pool.arrays.length, mdadmConfPath) }, { timeoutMs: CACHE_EVENT_READ_BUDGET_MS })
       }
       catch (err) {
         device = { verdict: 'unknown', detail: err instanceof Error ? err.message : String(err) }

@@ -960,7 +960,7 @@ export async function iscsiMutationRoutes(server: FastifyInstance, opts: IscsiMu
         const b = await backingOf(o, reads)
         return [
           iscsiTargetClaim(iqn),
-          ...('refusal' in b ? [] : await lunBackingClaims(executor, { kind: req.kind, backingPath: b.ok.path, ...(b.ok.dataset ? { dataset: b.ok.dataset } : {}) }, 'shared')),
+          ...('refusal' in b ? [] : await lunBackingClaims(executor, { kind: req.kind, backingPath: b.ok.path, ...(b.ok.dataset ? { dataset: b.ok.dataset } : {}) }, 'shared', paths.mdadmConfPath)),
         ]
       },
     }
@@ -1097,7 +1097,7 @@ export async function iscsiMutationRoutes(server: FastifyInstance, opts: IscsiMu
       // the job runs.
       locks: async ({ lun }) => [
         ...lunClaims(iqn, lun?.serial ?? null),
-        ...(lun ? await lunBackingClaims(executor, lun, zvolSizeGrow(lun, req) ? 'exclusive' : 'shared') : []),
+        ...(lun ? await lunBackingClaims(executor, lun, zvolSizeGrow(lun, req) ? 'exclusive' : 'shared', paths.mdadmConfPath) : []),
       ],
     })
     const pre = await guardCheck(spec)
@@ -1240,7 +1240,7 @@ export async function iscsiMutationRoutes(server: FastifyInstance, opts: IscsiMu
       // destroy` of the volume, as `zfs.destroy` takes it), shared otherwise.
       locks: async ({ lun }) => [
         ...lunClaims(iqn, lun?.serial ?? null),
-        ...(lun ? await lunBackingClaims(executor, lun, destroyBacking && lun.kind === 'zvol' ? 'exclusive' : 'shared') : []),
+        ...(lun ? await lunBackingClaims(executor, lun, destroyBacking && lun.kind === 'zvol' ? 'exclusive' : 'shared', paths.mdadmConfPath) : []),
       ],
     })
     const pre = await guardCheck(spec)

@@ -1,7 +1,7 @@
 import type { MockFixture } from '../../executor/mock.js'
 import assert from 'node:assert/strict'
 import { mkdirSync } from 'node:fs'
-import fsp, { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import fsp, { mkdir, mkdtemp, readFile, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10,6 +10,7 @@ import { MockExecutor } from '../../executor/mock.js'
 import { addMount, getMount, removeMount } from '../../parsers/fstab.js'
 import { VGS_ARGS } from '../../parsers/lvm-report.js'
 import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
+import { ROLLED_BACK_MARKER } from '../ahr-create-status.js'
 import { AHR_ISCSI_DEVICE_TIMEOUT_OPTION, AHR_ISCSI_ORDERING_OPTION, changeAhrMountpoint, createAhrPool, ensureAhrTargetOrdering, remountAhrPool } from '../ahr-create.js'
 import { LVM_MIXED_BLOCK_ARGS } from '../ahr-exec.js'
 import { ahrFstabEntry } from '../ahr-fstab.js'
@@ -105,6 +106,13 @@ describe('createAhrPool (Epic 11 + AHR)', () => {
     return executor
   }
 
+  /** Nothing destructive ran before a refusal — the rule every pre-wipe check keeps. */
+  const refusesBeforeWiping = (executor: MockExecutor): void => {
+    for (const command of ['/usr/sbin/wipefs', '/usr/sbin/sgdisk'])
+      assert.ok(!executor.calls.some(c => c.command === command), `${command} must not run before the refusal`)
+    assert.ok(!executor.calls.some(c => c.command === '/usr/sbin/mdadm' && c.args[0] === '--create'), 'no mdadm --create before the refusal')
+  }
+
   it('2-disk AHR-1: the exact end-to-end argv sequence', async () => {
     const executor = creationExecutor()
     executor.addFixture({
@@ -178,8 +186,10 @@ describe('createAhrPool (Epic 11 + AHR)', () => {
       // The fresh array is wiped before ANYTHING ELSE reads it (issue #17):
       // stale LVM PV labels sit at the md data offset, INSIDE the members.
       { command: '/usr/sbin/wipefs', args: ['-a', '/dev/md/t2-r1'] },
-      // Pin THEN initramfs (ARRAY_PIN_REQUIRES_INITRAMFS).
+      // Pin + hook in one write, then the reloads the movement earns: the
+      // initramfs, then the monitor restart (own.11, PROGRAM line changed).
       { command: '/usr/sbin/update-initramfs', args: ['-u'] },
+      { command: '/usr/bin/systemctl', args: ['try-restart', 'mdmonitor.service'] },
       // Every LVM call carries allow_mixed_block_sizes (issue #8): AHR bands
       // legitimately differ in logical block size on mixed media, and LVM
       // refuses that by default — after the disks are already wiped.
@@ -388,6 +398,122 @@ describe('createAhrPool (Epic 11 + AHR)', () => {
     assert.equal(executor.calls.length, 0) // nothing was touched
   })
 
+  // own.11 (b): the pre-wipe mdadm.conf check asks the OWNER what the write
+  // target can take. Before lane (a) a conf path under a regular file read as
+  // ABSENT (so the check passed) and the write then failed AFTER the wipe; the
+  // owner's writableConfPath answers `unreadable` for it, so the check now
+  // refuses before the first destructive command, as a dangling symlink does.
+  describe('the pre-wipe mdadm.conf check (own.11)', () => {
+    function refuseWorld(): MockExecutor {
+      const executor = creationExecutor()
+      executor.addFixture({ command: '/usr/sbin/mdadm', args: ['--detail', '--export', '/dev/md/t2-r1'], result: { stdout: `MD_NAME=t2-r1\nMD_UUID=${UUID_R1}\n`, stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: '/usr/bin/realpath', result: { stdout: '/dev/sdx1\n', stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: '/usr/bin/ls', result: { stdout: '', stderr: '', exitCode: 0 } })
+      return executor
+    }
+
+    it('a conf path under a regular file refuses the create before any command that wipes', async () => {
+      const blocker = join(dir, 'blocker')
+      await writeFile(blocker, 'not a directory')
+      const under = join(blocker, 'mdadm.conf')
+      const executor = refuseWorld()
+      await assert.rejects(
+        createAhrPool(
+          executor,
+          { name: 't2', tier: 'ahr1', disks: [{ id: BIG, usableBytes: 3 * GIB }, { id: SMALL, usableBytes: 2 * GIB }] },
+          m => progress.push(m),
+          { fstabPath, mdadmConfPath: under, mountBase },
+        ),
+        { message: `cannot read mdadm.conf (ENOTDIR) — refusing to create a pool whose monitor hook could not be checked` },
+      )
+      refusesBeforeWiping(executor)
+    })
+
+    it('a dangling symlink at the conf path refuses with the new sentence, before any command that wipes', async () => {
+      const target = join(dir, 'missing.conf')
+      const link = join(dir, 'link-mdadm.conf')
+      await symlink(target, link)
+      const executor = refuseWorld()
+      await assert.rejects(
+        createAhrPool(
+          executor,
+          { name: 't2', tier: 'ahr1', disks: [{ id: BIG, usableBytes: 3 * GIB }, { id: SMALL, usableBytes: 2 * GIB }] },
+          m => progress.push(m),
+          { fstabPath, mdadmConfPath: link, mountBase },
+        ),
+        { message: `${link} is a symbolic link whose target cannot be resolved (ENOENT) — an AHR pool cannot be created here until mdadm.conf can be written; nothing was touched` },
+      )
+      refusesBeforeWiping(executor)
+    })
+  })
+
+  // Operator ruling 2026-11-28: a reload that fails AFTER mdadm.conf was
+  // written leaves the text and finishes the pool; the job fails with a
+  // survivors sentence and nothing is rolled back. This replaces "a failed
+  // update-initramfs tears the new pool down".
+  describe('a failed mdadm.conf reload finishes the pool and fails the job (own.11)', () => {
+    const DISKS = [{ id: BIG, usableBytes: 3 * GIB }, { id: SMALL, usableBytes: 2 * GIB }]
+    const create = (executor: MockExecutor) => createAhrPool(
+      executor,
+      { name: 't2', tier: 'ahr1', disks: DISKS },
+      m => progress.push(m),
+      { fstabPath, mdadmConfPath: confPath, mountBase },
+    )
+    /** The argv sequence of a create that runs to the mount. */
+    function completingWorld(priority: MockFixture[] = []): MockExecutor {
+      const executor = creationExecutor(priority)
+      executor.addFixture({ command: '/usr/sbin/mdadm', args: ['--detail', '--export', '/dev/md/t2-r1'], result: { stdout: `MD_NAME=t2-r1\nMD_UUID=${UUID_R1}\n`, stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: '/usr/bin/realpath', args: [`/dev/disk/by-id/${SMALL}-part1`], result: { stdout: '/dev/sdx1\n', stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: '/usr/bin/realpath', args: [`/dev/disk/by-id/${BIG}-part1`], result: { stdout: '/dev/sdy1\n', stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: '/usr/bin/ls', result: { stdout: '', stderr: '', exitCode: 0 } })
+      return executor
+    }
+    /** The pool is FINISHED: the stack below the failed reload ran, and nothing was torn down. */
+    function finishedNotRolledBack(executor: MockExecutor): void {
+      assert.ok(executor.calls.some(c => c.command === '/usr/sbin/pvcreate'), 'LVM ran after the failed initramfs')
+      assert.ok(executor.calls.some(c => c.command === '/usr/sbin/vgcreate'))
+      assert.ok(executor.calls.some(c => c.command === '/usr/sbin/mkfs.btrfs'))
+      assert.ok(executor.calls.some(c => c.command === '/usr/bin/mount'), 'the pool was mounted')
+      assert.ok(!progress.some(m => m.startsWith('Rollback:')), 'no rollback ran')
+      for (const never of ['/usr/sbin/lvremove', '/usr/sbin/vgremove', '/usr/sbin/pvremove'])
+        assert.ok(!executor.calls.some(c => c.command === never), `${never} must not run`)
+      assert.ok(!executor.calls.some(c => c.command === '/usr/sbin/mdadm' && c.args[0] === '--stop'), 'no array was stopped')
+    }
+
+    it('update-initramfs fails: the pool is finished, nothing rolled back, the job rejects with the survivors sentence, the pins stay', async () => {
+      const executor = completingWorld([{ command: '/usr/sbin/update-initramfs', result: { stdout: '', stderr: 'boom', exitCode: 1 } }])
+      await assert.rejects(create(executor), {
+        message: `AHR pool create 't2' failed — boom; the pool is created and mounted at '${join(mountBase, 't2')}'; its arrays are pinned in ${confPath}; the initramfs was not refreshed, so the next boot may assemble the arrays under other names — run 'update-initramfs -u'; nothing was rolled back`,
+      })
+      finishedNotRolledBack(executor)
+      assert.ok((await readFile(confPath, 'utf8')).includes(UUID_R1), 'the pins stay after the failed initramfs')
+      assert.equal(executor.calls.filter(c => c.command === '/usr/bin/perl').at(-1)!.args[3], 'AHR pool created; the initramfs was not refreshed')
+    })
+
+    it('mdmonitor restart fails: the pool is finished, nothing rolled back, the job rejects with the monitor survivors sentence', async () => {
+      const executor = completingWorld([{ command: '/usr/bin/systemctl', args: ['try-restart', 'mdmonitor.service'], result: { stdout: '', stderr: 'boom', exitCode: 1 } }])
+      await assert.rejects(create(executor), {
+        message: `AHR pool create 't2' failed — boom; the pool is created and mounted at '${join(mountBase, 't2')}'; the monitor hook is written in ${confPath}; mdmonitor was not restarted, so array events do not reach ANAS until it restarts — run 'systemctl restart mdmonitor.service'; nothing was rolled back`,
+      })
+      finishedNotRolledBack(executor)
+      assert.ok((await readFile(confPath, 'utf8')).includes(UUID_R1), 'the pins and hook stay after the failed monitor restart')
+      assert.equal(executor.calls.filter(c => c.command === '/usr/bin/perl').at(-1)!.args[3], 'AHR pool created; mdmonitor was not restarted')
+    })
+
+    it('both the initramfs and the fstab reload fail: ONE job error with both sentences joined by " | ", one notification each', async () => {
+      const executor = completingWorld([
+        { command: '/usr/sbin/update-initramfs', result: { stdout: '', stderr: 'boom', exitCode: 1 } },
+        { command: '/usr/bin/systemctl', args: ['daemon-reload'], result: { stdout: '', stderr: 'fstab boom', exitCode: 1 } },
+      ])
+      const fstabSentence = `AHR pool create 't2' failed — fstab boom; the pool is created and mounted at '${join(mountBase, 't2')}'; its line is written in ${fstabPath}; systemd's units are stale — run 'systemctl daemon-reload'; nothing was rolled back`
+      const initramfsSentence = `AHR pool create 't2' failed — boom; the pool is created and mounted at '${join(mountBase, 't2')}'; its arrays are pinned in ${confPath}; the initramfs was not refreshed, so the next boot may assemble the arrays under other names — run 'update-initramfs -u'; nothing was rolled back`
+      await assert.rejects(create(executor), { message: `${fstabSentence} | ${initramfsSentence}` })
+      finishedNotRolledBack(executor)
+      const warnings = executor.calls.filter(c => c.command === '/usr/bin/perl' && c.args[2] === 'warning').map(c => c.args[3])
+      assert.deepEqual(warnings, ['AHR pool created; systemd did not reload', 'AHR pool created; the initramfs was not refreshed'])
+    })
+  })
+
   // --- Automatic rollback of a failed create (issue #11) --------------------
   // Create WIPES the selected disks as its first destructive act, so from that
   // instant the disks hold only what this attempt built — which is what makes
@@ -498,8 +624,8 @@ describe('createAhrPool (Epic 11 + AHR)', () => {
       await assert.rejects(create(executor), /Device or resource busy[\s\S]*rolled back/)
 
       const steps = rollbackSteps()
-      // Nothing was pinned yet (pinArrays runs after ALL bands), so the unpin +
-      // initramfs step must correctly NO-OP rather than fail.
+      // Nothing was pinned yet (the pins are written after ALL bands), so the
+      // unpin + initramfs step must correctly NO-OP rather than fail.
       assert.equal(await readFile(confPath, 'utf8').catch(() => ''), '')
       assert.ok(!steps.includes('Unpinning arrays from mdadm.conf'))
       // The disks are still scrubbed — partitions and the one built band.
@@ -626,8 +752,10 @@ describe('createAhrPool (Epic 11 + AHR)', () => {
         { pv_name: '/dev/sdz4', vg_name: 't3', vg_size: '1g' },
       ] }] })
       const executor = t3Executor([
-        // update-initramfs fails AFTER the wipe + arrays + pins, BEFORE vgcreate.
-        { command: '/usr/sbin/update-initramfs', result: { stdout: '', stderr: 'update-initramfs: failure', exitCode: 1 } },
+        // pvcreate fails AFTER the wipe + arrays + pins, BEFORE vgcreate (own.11:
+        // a failed update-initramfs no longer rolls back, so this case drives the
+        // rollback from the LVM step instead).
+        { command: '/usr/sbin/pvcreate', result: { stdout: '', stderr: 'pvcreate: failure', exitCode: 1 } },
         // vgs answers EMPTY to the create's OWN name check (the VG appears
         // after it), then FOREIGN to the rollback.
         { command: '/usr/sbin/vgs', results: [
@@ -638,7 +766,7 @@ describe('createAhrPool (Epic 11 + AHR)', () => {
       ])
 
       await assert.rejects(create(executor), (err: Error) => {
-        assert.match(err.message, /^update-initramfs: failure/)
+        assert.match(err.message, /^pvcreate: failure/)
         // The rollback REFUSED, naming the VG and the foreign PV — not silent.
         assert.match(err.message, /rollback ALSO FAILED: volume group 't3' contains physical volumes? \/dev\/sdz3, \/dev\/sdz4/)
         return true
@@ -716,6 +844,96 @@ describe('createAhrPool (Epic 11 + AHR)', () => {
       await assert.rejects(create(executor), /timed out[\s\S]*rolled back/)
       assert.ok(rollbackSteps().includes(`Unmounting ${mp}`))
       assert.deepEqual(executor.calls.filter(c => c.command === '/usr/bin/umount').at(-1)!.args, ['--', mp])
+    })
+
+    // own.11: a pvcreate failure drives the rollback AFTER the pins and the hook
+    // were written. What the rollback's own unpin of mdadm.conf leaves behind is
+    // said EXACTLY: pins it could not remove (and the pool name they keep
+    // claimed for a retry), or a reload that failed after the removal.
+    describe('the rollback\'s own unpin of mdadm.conf', () => {
+      const STOCK = '# mdadm.conf\nHOMEHOST <system>\nMAILADDR root\n'
+
+      /** The 2-disk/1-band world; `priority` fixtures win, as in creationExecutor. */
+      function t2World(priority: MockFixture[] = []): MockExecutor {
+        const executor = creationExecutor(priority)
+        executor.addFixture({ command: '/usr/sbin/mdadm', args: ['--detail', '--export', '/dev/md/t2-r1'], result: { stdout: `MD_NAME=t2-r1\nMD_UUID=${UUID_R1}\n`, stderr: '', exitCode: 0 } })
+        executor.addFixture({ command: '/usr/bin/realpath', result: { stdout: '/dev/sdx1\n', stderr: '', exitCode: 0 } })
+        executor.addFixture({ command: '/usr/bin/ls', result: { stdout: '', stderr: '', exitCode: 0 } })
+        return executor
+      }
+
+      const createT2 = (executor: MockExecutor) => createAhrPool(
+        executor,
+        { name: 't2', tier: 'ahr1', disks: [{ id: BIG, usableBytes: 3 * GIB }, { id: SMALL, usableBytes: 2 * GIB }] },
+        m => progress.push(m),
+        { fstabPath, mdadmConfPath: confPath, mountBase },
+      )
+
+      /** Runs `hook` ONCE, just before the first call of `command`; everything else answers through `inner`. */
+      function withHook(inner: MockExecutor, command: string, hook: () => Promise<void>): MockExecutor {
+        let fired = false
+        const wrapped = Object.create(inner) as MockExecutor
+        wrapped.exec = async (cmd, args, opts) => {
+          if (cmd === command && !fired) {
+            fired = true
+            await hook()
+          }
+          return inner.exec(cmd, args, opts)
+        }
+        return wrapped
+      }
+
+      it('the rollback\'s unpin answers backup-failed: the pins survive, the error names them and the name they keep claimed, and the retry is refused', async () => {
+        await writeFile(confPath, STOCK)
+        const inner = t2World([{ command: '/usr/sbin/pvcreate', result: { stdout: '', stderr: 'pvcreate: failure', exitCode: 1 } }])
+        // Between the create's pin and the LVM step the backup path becomes a
+        // DIRECTORY: the rollback's unpin then cannot write its recovery copy.
+        const executor = withHook(inner, '/usr/sbin/pvcreate', async () => {
+          await unlink(`${confPath}.bak`)
+          await mkdir(`${confPath}.bak`)
+        })
+        const stalePins = `AHR pool 't2' is destroyed, but its ARRAY pins could not be removed from ${confPath} (Could not write the backup ${confPath}.bak of ${confPath} (EISDIR). Nothing was changed.) — remove the pool's ARRAY lines by hand, then run 'update-initramfs -u'`
+        await assert.rejects(createT2(executor), {
+          message: `pvcreate: failure${ROLLED_BACK_MARKER}; ${stalePins}; the name 't2' stays in use until those lines are removed`,
+        })
+        assert.ok((await readFile(confPath, 'utf8')).includes(UUID_R1), 'the ARRAY lines survived the failed unpin')
+
+        // The marker's "create can be retried" is NOT true while those lines
+        // stand: the name check reads mdadm.conf and refuses the same create,
+        // before anything wipes — exactly what the added note tells the operator.
+        await rm(`${confPath}.bak`, { recursive: true })
+        progress.length = 0
+        const retry = t2World()
+        await assert.rejects(createT2(retry), {
+          message: `the pool name 't2' is already in use on this node — nothing was touched: mdadm.conf already pins arrays named 't2-r<N>'`,
+        })
+        refusesBeforeWiping(retry)
+      })
+
+      it('the rollback\'s unpin writes and its own update-initramfs fails: the operator bytes are kept, the error says the initramfs is stale', async () => {
+        await writeFile(confPath, STOCK)
+        const executor = t2World([
+          { command: '/usr/sbin/pvcreate', result: { stdout: '', stderr: 'pvcreate: failure', exitCode: 1 } },
+          // The create's own refresh (the pin) succeeds; the rollback's fails.
+          { command: '/usr/sbin/update-initramfs', results: [{ stdout: '', stderr: '', exitCode: 0 }, { stdout: '', stderr: 'rb-boom', exitCode: 1 }] },
+        ])
+        await assert.rejects(createT2(executor), (err: Error) => {
+          assert.ok(!/ALSO FAILED/.test(err.message), 'the rollback itself did not fail')
+          assert.match(err.message, /its ARRAY pins are removed from .*mdadm\.conf, but the initramfs was not refreshed \(rb-boom\) — run 'update-initramfs -u'/)
+          assert.ok(!err.message.includes('stays in use'), 'the pins are gone — the name is not claimed')
+          return true
+        })
+        assert.equal(await readFile(confPath, 'utf8'), STOCK, 'pins and hook are removed, the operator bytes kept')
+      })
+
+      it('a pin that wrote NOTHING at the create (backup-failed before one byte): the reason leads the error and no unpin note follows', async () => {
+        await writeFile(confPath, STOCK)
+        await mkdir(`${confPath}.bak`)
+        const executor = t2World()
+        await assert.rejects(createT2(executor), {
+          message: `Could not write the backup ${confPath}.bak of ${confPath} (EISDIR). Nothing was changed.${ROLLED_BACK_MARKER}`,
+        })
+      })
     })
   })
 

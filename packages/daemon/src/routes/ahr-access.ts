@@ -35,9 +35,11 @@ export async function ahrAccessRoutes(
     confirmStore: ConfirmStore
     iscsiPaths?: IscsiPaths
     accessService?: AccessService
+    /** The server's resolved mdadm.conf path — the pool read asks the same file. */
+    mdadmConfPath?: string
   },
 ) {
-  const { executor, jobQueue, confirmStore } = opts
+  const { executor, jobQueue, confirmStore, mdadmConfPath } = opts
   const access = opts.accessService ?? createAccessService({ executor, iscsiPaths: opts.iscsiPaths ?? {} })
 
   /**
@@ -50,7 +52,7 @@ export async function ahrAccessRoutes(
     if (!parsed.success)
       return { ok: false, failure: { status: 400, body: { error: { code: 'VALIDATION_ERROR', message: `Invalid pool name: ${parsed.error.issues[0]?.message}` } } } }
     const name = parsed.data
-    const pool = (await readAhrPools(executor)).find(p => p.name === name)
+    const pool = (await readAhrPools(executor, mdadmConfPath)).find(p => p.name === name)
     if (!pool)
       return { ok: false, failure: { status: 404, body: { error: { code: 'NOT_FOUND', message: `AHR pool '${name}' not found` } } } }
     if (!pool.mounted || !pool.mountpoint.startsWith('/'))

@@ -75,6 +75,7 @@ const OWNERS: readonly string[] = [
   'services/fstab-owner.ts', // the /etc/fstab owner: its one writer, its reload and its backup scrub
   'services/smb-conf-file.ts', // the smb.conf owner: Samba's candidate check writes a private temp
   'services/smb-conf-owner.ts', // the smb.conf owner (own.10): its one writer, its candidate gate and its reload
+  'services/mdadm-conf-owner.ts', // the mdadm.conf owner (own.11): its symlink-resolved writer and its two reloads
 ]
 
 interface Exception {
@@ -109,11 +110,7 @@ const EXCEPTIONS: Exception[] = [
   { file: 'server.ts', family: 'unclassified', fs: ['copyFileSync', 'mkdirSync', 'readFile', 'readFileSync', 'writeFileSync'], writer: [], lock: [] },
   { file: 'services/access-walk.ts', family: 'unclassified', fs: ['lstat'], writer: [], lock: [] },
   { file: 'services/access.ts', family: 'unclassified', fs: ['access', 'constants', 'lstat', 'open', 'readFile', 'readlink'], writer: [], lock: [] },
-  { file: 'services/ahr-boot-scan.ts', family: 'config-file', fs: ['readFile'], writer: [], lock: [] },
-  { file: 'services/ahr-destroy.ts', family: 'config-file', fs: [], writer: ['readConfig'], lock: [] },
-  { file: 'services/ahr-identity.ts', family: 'config-file', fs: [], writer: ['readConfig'], lock: [] },
   { file: 'services/ahr-intent.ts', family: 'anas-store', fs: ['mkdir', 'readFile', 'readdir', 'rm'], writer: ['writeFileAtomic'], lock: ['withFileLock'] },
-  { file: 'services/ahr-mdadm-conf.ts', family: 'config-file', fs: ['lstat', 'realpath'], writer: ['editConfig', 'readConfig'], lock: [] },
   { file: 'services/ahr-snapshots.ts', family: 'unclassified', fs: ['lstat', 'mkdir', 'rmdir'], writer: [], lock: [] },
   { file: 'services/backup-repos.ts', family: 'anas-store', fs: ['chmod', 'mkdir', 'readFile', 'rm'], writer: ['writeFileAtomic'], lock: ['withFileLock'] },
   { file: 'services/backup-restore-files.ts', family: 'unclassified', fs: ['*', 'open', 'unlink'], writer: [], lock: [] },
@@ -127,7 +124,7 @@ const EXCEPTIONS: Exception[] = [
   { file: 'services/iscsi-quarantine.ts', family: 'unclassified', fs: ['stat', 'unlink'], writer: [], lock: [] },
   { file: 'services/iscsi-served.ts', family: 'unclassified', fs: ['stat'], writer: [], lock: [] },
   { file: 'services/iscsi.ts', family: 'unclassified', fs: ['stat'], writer: [], lock: [] },
-  { file: 'services/mounts.ts', family: 'config-file', fs: ['chmod', 'constants', 'lstat', 'mkdir', 'mkdtemp', 'open', 'readFile', 'readdir', 'readlink', 'realpath', 'rename', 'rm', 'rmdir', 'writeFile'], writer: ['readConfig', 'writeFileAtomic'], lock: [] },
+  { file: 'services/mounts.ts', family: 'config-file', fs: ['chmod', 'constants', 'lstat', 'mkdir', 'mkdtemp', 'open', 'readFile', 'readdir', 'readlink', 'realpath', 'rename', 'rm', 'rmdir', 'writeFile'], writer: ['writeFileAtomic'], lock: [] },
   { file: 'services/pve-firewall.ts', family: 'source', fs: ['readFile'], writer: [], lock: [] },
   { file: 'services/rclone-config.ts', family: 'anas-store', fs: ['chmod', 'mkdir', 'readFile', 'rm'], writer: ['writeFileAtomic'], lock: ['withFileLock'] },
   { file: 'services/rclone-probe.ts', family: 'anas-store', fs: ['chmod', 'mkdtemp', 'readFile', 'readdir', 'rm', 'stat', 'writeFile'], writer: [], lock: [] },
@@ -339,7 +336,7 @@ describe('the resource boundary: only an owner reaches a file', () => {
     const left: Record<string, number> = {}
     for (const e of EXCEPTIONS)
       left[e.family] = (left[e.family] ?? 0) + 1
-    assert.deepEqual(left, { 'unclassified': 26, 'source': 9, 'config-file': 6, 'anas-store': 6, 'task-unit': 9 })
+    assert.deepEqual(left, { 'unclassified': 26, 'source': 9, 'config-file': 2, 'anas-store': 6, 'task-unit': 9 })
   })
 
   it('every name the config writer exports is an operation unless it is listed as free', () => {

@@ -1,7 +1,7 @@
 import type { AhrDestroyTarget } from '../ahr-destroy.js'
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
@@ -9,6 +9,7 @@ import { AhrPool } from '@anas/shared'
 import { MockExecutor } from '../../executor/mock.js'
 import { destroyAhrPool } from '../ahr-destroy.js'
 import { classifyRetiredPartition, readAhrPoolIdentity } from '../ahr-identity.js'
+import { mdadmDestroyWarnings } from '../ahr-mdadm-conf.js'
 import { AHR_LSBLK_ARGS } from '../ahr-topology.js'
 
 /**
@@ -197,6 +198,8 @@ function liveStackExecutor(): MockExecutor {
   executor.addFixture({ command: '/usr/sbin/lvs', result: { stdout: report('lv', []), stderr: '', exitCode: 0 } })
   executor.addFixture({ command: '/usr/sbin/vgs', result: { stdout: report('vg', []), stderr: '', exitCode: 0 } })
   executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: report('pv', []), stderr: '', exitCode: 0 } })
+  // The unpin retires ANAS's hook and restarts mdmonitor (own.11), as on a node.
+  executor.addFixture({ command: '/usr/bin/systemctl', result: { stdout: '', stderr: '', exitCode: 0 } })
   return executor
 }
 
@@ -240,6 +243,7 @@ const FULL_TEARDOWN_ACTS = [
   { command: '/usr/sbin/sgdisk', args: ['--zap-all', `/dev/disk/by-id/${SMALL}`] },
   { command: '/usr/sbin/sgdisk', args: ['--zap-all', `/dev/disk/by-id/${BIG}`] },
   { command: '/usr/sbin/update-initramfs', args: ['-u'] },
+  { command: '/usr/bin/systemctl', args: ['try-restart', 'mdmonitor.service'] },
 ]
 
 /**
@@ -305,6 +309,111 @@ describe('destroyAhrPool (Epic 11 + AHR)', () => {
     assert.ok(conf.includes(UUID_FOREIGN))
     assert.ok(!conf.includes('PROGRAM /usr/local/bin/anas-md-event'))
     assert.ok(conf.includes('hand comment survives'))
+  })
+
+  // own.11 (b): the unpin goes through the owner and NEVER throws — the pool is
+  // torn down by now, so the rest of the destroy (the intent clear) ALWAYS runs
+  // and the unpin's failure is a FACT carried to the job (the fstab ruling).
+  it('a refused unpin (a directory at <conf>.bak): the intent is still cleared and the result carries the refusal', async () => {
+    await writeFile(fstabPath, FSTAB_SEED)
+    await writeFile(confPath, CONF_SEED)
+    const intentDir = join(dir, 'intent')
+    await mkdir(intentDir)
+    await writeFile(join(intentDir, 't2.json'), '{}')
+    await mkdir(`${confPath}.bak`)
+    const executor = fullStackExecutor()
+
+    const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath, intentDir })
+
+    assert.equal(existsSync(join(intentDir, 't2.json')), false, 'the intent was cleared despite the refused unpin')
+    assert.deepEqual(result.mdadmConf, { code: 'backup-failed', backup: `${confPath}.bak`, reason: 'EISDIR' })
+    assert.deepEqual(
+      mdadmDestroyWarnings('t2', confPath, result.mdadmConf!),
+      [`AHR pool 't2' is destroyed, but its ARRAY pins could not be removed from ${confPath} (Could not write the backup ${confPath}.bak of ${confPath} (EISDIR). Nothing was changed.) — remove the pool's ARRAY lines by hand, then run 'update-initramfs -u'`],
+    )
+  })
+
+  it('a failed update-initramfs after the unpin: the intent is cleared and the result carries the report', async () => {
+    await writeFile(fstabPath, FSTAB_SEED)
+    await writeFile(confPath, CONF_SEED)
+    const intentDir = join(dir, 'intent')
+    await mkdir(intentDir)
+    await writeFile(join(intentDir, 't2.json'), '{}')
+    const executor = fullStackExecutor()
+    executor.prependFixture({ command: '/usr/sbin/update-initramfs', args: ['-u'], result: { stdout: '', stderr: 'boom', exitCode: 1 } })
+
+    const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath, intentDir })
+
+    assert.equal(existsSync(join(intentDir, 't2.json')), false, 'the intent was cleared despite the failed initramfs')
+    assert.equal(result.mdadmConf?.code, 'written')
+    if (result.mdadmConf?.code === 'written') {
+      assert.equal(result.mdadmConf.initramfs?.ok, false)
+      assert.equal(result.mdadmConf.initramfs?.message, 'boom')
+    }
+    assert.deepEqual(
+      mdadmDestroyWarnings('t2', confPath, result.mdadmConf!),
+      [`AHR pool 't2' is destroyed and its ARRAY pins are removed from ${confPath}, but the initramfs was not refreshed (boom) — run 'update-initramfs -u'`],
+    )
+  })
+
+  it('BOTH reloads fail after the unpin: two warnings, the initramfs first, then the monitor', async () => {
+    await writeFile(fstabPath, FSTAB_SEED)
+    await writeFile(confPath, CONF_SEED)
+    const intentDir = join(dir, 'intent')
+    await mkdir(intentDir)
+    await writeFile(join(intentDir, 't2.json'), '{}')
+    const executor = fullStackExecutor()
+    executor.prependFixture({ command: '/usr/bin/systemctl', args: ['try-restart', 'mdmonitor.service'], result: { stdout: '', stderr: 'mboom', exitCode: 1 } })
+    executor.prependFixture({ command: '/usr/sbin/update-initramfs', args: ['-u'], result: { stdout: '', stderr: 'iboom', exitCode: 1 } })
+
+    const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath, intentDir })
+
+    assert.equal(existsSync(join(intentDir, 't2.json')), false, 'the intent was cleared despite both failed reloads')
+    assert.equal(result.mdadmConf?.code, 'written', 'the pins and the hook DID move')
+    assert.deepEqual(
+      mdadmDestroyWarnings('t2', confPath, result.mdadmConf!),
+      [
+        `AHR pool 't2' is destroyed and its ARRAY pins are removed from ${confPath}, but the initramfs was not refreshed (iboom) — run 'update-initramfs -u'`,
+        `AHR pool 't2' is destroyed and the monitor hook is removed from ${confPath}, but mdmonitor was not restarted (mboom) — run 'systemctl restart mdmonitor.service'`,
+      ],
+      'both reloads are said, initramfs first — every failed one after the write is a fact',
+    )
+  })
+
+  it('an UNREADABLE conf at the unpin (mode 000 landing after the identity read): no throw, the intent is cleared, the refusal carried', async () => {
+    await writeFile(fstabPath, FSTAB_SEED)
+    await writeFile(confPath, CONF_SEED)
+    const intentDir = join(dir, 'intent')
+    await mkdir(intentDir)
+    await writeFile(join(intentDir, 't2.json'), '{}')
+    // The identity read needs the conf; the unpin comes after the last zap.
+    // Arm on the first sgdisk: by then the reads are done, the unpin is not.
+    const inner = fullStackExecutor()
+    let armed = false
+    const executor = Object.create(inner) as MockExecutor
+    executor.exec = async (cmd, args, opts) => {
+      if (!armed && cmd === '/usr/sbin/sgdisk') {
+        armed = true
+        await chmod(confPath, 0o000)
+      }
+      return inner.exec(cmd, args, opts)
+    }
+    try {
+      const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath, intentDir })
+      assert.equal(existsSync(join(intentDir, 't2.json')), false, 'the intent was cleared despite the unreadable conf')
+      assert.deepEqual(result.mdadmConf, { code: 'unreadable', path: confPath, reason: 'EACCES' })
+      assert.ok(
+        !executor.calls.some(c => c.command === '/usr/sbin/update-initramfs'),
+        'a conf that could not be read pins nothing changed — no reload ran',
+      )
+      assert.deepEqual(
+        mdadmDestroyWarnings('t2', confPath, result.mdadmConf!),
+        [`AHR pool 't2' is destroyed, but its ARRAY pins could not be removed from ${confPath} (${confPath} could not be checked before the write (EACCES) — mdadm.conf was not written) — remove the pool's ARRAY lines by hand, then run 'update-initramfs -u'`],
+      )
+    }
+    finally {
+      await chmod(confPath, 0o644)
+    }
   })
 
   it('a failed daemon-reload does NOT stop the destroy: every teardown act runs and the result carries the failure (ruling 2026-11-27)', async () => {
@@ -413,6 +522,7 @@ describe('destroyAhrPool (Epic 11 + AHR)', () => {
       // pool's VG when destroy started (ident.3) — so it is zapped with the rest.
       { command: '/usr/sbin/sgdisk', args: ['--zap-all', `/dev/disk/by-id/${CACHE}`] },
       { command: '/usr/sbin/update-initramfs', args: ['-u'] },
+      { command: '/usr/bin/systemctl', args: ['try-restart', 'mdmonitor.service'] },
     ])
   })
 
@@ -685,6 +795,7 @@ describe('destroyAhrPool (Epic 11 + AHR)', () => {
         { command: '/usr/sbin/mdadm', args: ['--zero-superblock', `/dev/disk/by-id/${DETACHED}-part2`] },
         { command: '/usr/sbin/sgdisk', args: ['--zap-all', `/dev/disk/by-id/${DETACHED}`] },
         { command: '/usr/sbin/update-initramfs', args: ['-u'] },
+        { command: '/usr/bin/systemctl', args: ['try-restart', 'mdmonitor.service'] },
       ])
       // What the sweep did is REPORTED — the operator learns a disk membership
       // never mentioned was scrubbed.
@@ -832,7 +943,7 @@ describe('destroyAhrPool — identity, not names (ident.3)', () => {
         { kernel: 'sde', parts: ['t2-d1-b1'] },
       ]),
     )
-    for (const command of ['/usr/sbin/pvremove', '/usr/sbin/sgdisk', '/usr/sbin/update-initramfs', '/usr/sbin/mdadm'])
+    for (const command of ['/usr/sbin/pvremove', '/usr/sbin/sgdisk', '/usr/sbin/update-initramfs', '/usr/sbin/mdadm', '/usr/bin/systemctl'])
       executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
     return executor
   }
@@ -849,6 +960,7 @@ describe('destroyAhrPool — identity, not names (ident.3)', () => {
       { command: '/usr/sbin/sgdisk', args: ['--zap-all', `/dev/disk/by-id/${SMALL}`] },
       { command: '/usr/sbin/sgdisk', args: ['--zap-all', `/dev/disk/by-id/${BIG}`] },
       { command: '/usr/sbin/update-initramfs', args: ['-u'] },
+      { command: '/usr/bin/systemctl', args: ['try-restart', 'mdmonitor.service'] },
     ])
     assert.ok(!executor.calls.some(c => c.args.includes('/dev/md9') && c.command !== '/usr/sbin/mdadm'), 'no LVM act on the foreign PV')
     assert.ok(!executor.calls.some(c => c.command === '/usr/sbin/mdadm' && c.args[0] === '--stop' && c.args[1] === '/dev/md9'))
@@ -1405,6 +1517,7 @@ describe('destroyAhrPool — a multi-segment LV is removed once, in one job (cr.
         ...TEARDOWN_TAIL,
         ...MD_TAIL,
         { command: '/usr/sbin/update-initramfs', args: ['-u'] },
+        { command: '/usr/bin/systemctl', args: ['try-restart', 'mdmonitor.service'] },
       ])
       assert.equal(progress.filter(p => p === 'Removing logical volume t2/t2-vol').length, 1)
     })

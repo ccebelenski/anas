@@ -30,10 +30,11 @@ import { matchAhrArrayName } from '../parsers/mdadm-detail.js'
 import { buildAhrCacheState, cacheFailedAdvisory, foreignVgPvAdvisory } from './ahr-cache-state.js'
 import { isSubvolLayoutMount } from './ahr-fstab.js'
 import { matchPartitionLabel } from './ahr-geometry.js'
-import { canonicalMdUuid, isOwnedArray, pinnedUuids, poolBandCount, poolPvNames, readMdadmConfDoc, readMdadmConfDocStrict, resolveMdadmConfPath } from './ahr-identity.js'
+import { canonicalMdUuid, isOwnedArray, pinnedUuids, poolBandCount, poolPvNames, readMdadmConfDoc, readMdadmConfDocStrict } from './ahr-identity.js'
 import { readPoolIntent } from './ahr-intent.js'
 import { AHR_MIN_DISKS, floorToGranularity, isPvUnderSized } from './ahr-layout.js'
 import { AhrTopologyUnreadableError, firstStderrLine, readMdArrays, unreadArrayHolders } from './ahr-md.js'
+import { mdadmFile } from './mdadm-conf-file.js'
 import { UDEVADM } from './udev-settle.js'
 
 /**
@@ -863,7 +864,7 @@ async function buildAhrTopology(
   // unread array. (With nothing unread, row 5 has nothing to protect and the
   // fail-open fallback below keeps today's behavior.)
   if (md.unread.length > 0 && strictConf.doc === null)
-    throw new AhrConfUnreadableError(resolveMdadmConfPath(mdadmConfPath), strictConf.failure, md.unread)
+    throw new AhrConfUnreadableError(mdadmFile.resolvedPath({ explicit: mdadmConfPath }), strictConf.failure, md.unread)
   const mdadmConfDoc = strictConf.doc ?? await readMdadmConfDoc(mdadmConfPath)
   // The per-pool rule (ahr.r1 rows 6-13, the ONE owner ahr-md.ts): which
   // pool names cannot rule the unread arrays out of themselves, and why.
@@ -1673,8 +1674,9 @@ export async function collectAhrWarnings(
   executor: CommandExecutor,
   intentDir?: string,
   decorate: AhrPoolDecorator = p => p,
+  mdadmConfPath?: string,
 ): Promise<DashboardWarning[]> {
-  const { pools } = await readAhrTopology(executor)
+  const { pools } = await readAhrTopology(executor, mdadmConfPath)
   const withIntents = await Promise.all(pools.map(async (pool): Promise<AhrPool> => {
     try {
       const { intent } = await readPoolIntent(pool, intentDir)

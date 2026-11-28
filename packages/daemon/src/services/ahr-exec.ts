@@ -39,12 +39,6 @@ export interface RunOptions {
 }
 
 /**
- * cr.34 (WAVE3-DESIGN §6.3): `update-initramfs -u` rebuilds every installed
- * kernel's image — tens of seconds each, more on a slow boot disk; 10 min.
- */
-export const UPDATE_INITRAMFS_BUDGET_MS = 600_000
-
-/**
  * Shared AHR exec helper: run a command, throw its stderr on non-zero exit.
  * Its only service import is busy-diagnosis, which reads the iSCSI claims;
  * no module on that path imports this helper back, so every AHR service can

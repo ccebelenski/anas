@@ -131,6 +131,12 @@ describe('removeArray — surgical remove-by-UUID', () => {
   it('is a no-op for an absent UUID (foreign lines never touched)', () => {
     assert.equal(serializeMdadmConfDoc(removeArray(parseMdadmConfDoc(fixture), UUID_A)), fixture)
   })
+
+  it('removes EVERY line for the UUID — a hand-duplicated scan leaves no residue', () => {
+    const pin = `ARRAY /dev/md/tank-r1 metadata=1.2 UUID=${UUID_A}\n`
+    const duplicated = `${pin}${pin}${fixture}`
+    assert.equal(serializeMdadmConfDoc(removeArray(parseMdadmConfDoc(duplicated), UUID_A)), fixture)
+  })
 })
 
 describe('PROGRAM — exactly one, never stolen', () => {

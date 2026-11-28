@@ -57,6 +57,7 @@ import { DiskIdentityCache } from './services/disk-identity-cache.js'
 import { exportsFile } from './services/exports-file.js'
 import { fstabFile } from './services/fstab-file.js'
 import { deviceStatSeamFromEnv } from './services/iscsi-served.js'
+import { mdadmFile } from './services/mdadm-conf-file.js'
 import { defaultRcloneConfigPaths, RCLONE, rcloneBaseArgs } from './services/rclone-config.js'
 import { defaultRemotesPaths } from './services/replication-remotes.js'
 import { createTransport, defaultMembersFile } from './services/replication-transport.js'
@@ -336,8 +337,9 @@ export function createServer(opts?: ServerOptions) {
   // AHR mutation-layer paths (Epic 11 + AHR): mdadm.conf (surgical ARRAY-pin
   // edits) and the pool mount base. Env-overridable for tests/stunt; dev mock
   // uses throwaway temps so a stray write never touches the host.
-  const mdadmConfPath = process.env.ANAS_MDADM_CONF
-    ?? (opts?.mock ? join(tmpdir(), `anas-mock-mdadm-${process.pid}.conf`) : undefined)
+  const mdadmConfPath = mdadmFile.resolvedPath({
+    mockPath: opts?.mock ? () => join(tmpdir(), `anas-mock-mdadm-${process.pid}.conf`) : undefined,
+  })
   const ahrMountBase = process.env.ANAS_AHR_MOUNT_BASE
     ?? (opts?.mock ? join(tmpdir(), `anas-mock-ahr-${process.pid}`) : undefined)
   // cr.52s-f F6 made the AHR create door refuse a mountpoint whose parent does
@@ -828,6 +830,8 @@ export function createServer(opts?: ServerOptions) {
     mock.addFixture({ command: '/usr/sbin/pvremove', result: { stdout: '', stderr: '', exitCode: 0 } })
     mock.addFixture({ command: '/usr/sbin/mkfs.btrfs', result: { stdout: '', stderr: '', exitCode: 0 } })
     mock.addFixture({ command: '/usr/sbin/update-initramfs', result: { stdout: '', stderr: '', exitCode: 0 } })
+    // own.11: the mdadm.conf owner restarts the monitor after a PROGRAM line change.
+    mock.addFixture({ command: '/usr/bin/systemctl', args: ['try-restart', 'mdmonitor.service'], result: { stdout: '', stderr: '', exitCode: 0 } })
     // Scrub: `btrfs scrub status` answers a FINISHED, clean pass — since cr3
     // (ahr-heal review item 7) a status with no `Status:` line is a pass with
     // no verdict, never "clean", so the dev pool's scrub says what a real one
@@ -908,6 +912,9 @@ export function createServer(opts?: ServerOptions) {
     .filter(p => p.startsWith('/'))
   const iscsiDeviceStat = deviceStatSeamFromEnv(process.env.ANAS_ISCSI_DEVICE_STAT)
   const iscsiPaths = {
+    // The same resolved mdadm.conf every other route reads: the iSCSI context's
+    // AHR ownership read must never fall back to the node default under a mock.
+    mdadmConfPath,
     configfsRoot: process.env.ANAS_ISCSI_CONFIGFS,
     blockRoot: process.env.ANAS_ISCSI_SYS_BLOCK,
     saveconfigPath: process.env.ANAS_ISCSI_SAVECONFIG,
@@ -959,17 +966,18 @@ export function createServer(opts?: ServerOptions) {
     pveStoragePath: mountsStoragePath,
     iscsiPaths,
     diskIdentityCache,
+    mdadmConfPath,
     ...(Number.isFinite(vdevRemoveSettleMs) && vdevRemoveSettleMs >= 0 ? { vdevRemoveSettleMs } : {}),
   })
   // The ONE permissions writer (access.1/access.2): the datasets editor, the
   // AHR editor and the share grant all run through this instance.
   // cr.32r: the access service takes the resolved path too — without it its
   // directory-storage lookup falls back to env → the real /etc/pve on a mock.
-  const accessService = createAccessService({ executor, iscsiPaths, pveStorageCfg: mountsStoragePath })
+  const accessService = createAccessService({ executor, iscsiPaths, pveStorageCfg: mountsStoragePath, mdadmConfPath })
   // datasetRoutes also reads the share configs to report associated shares
   // (Epic 4.4) and warn on destroy — same paths the share routes edit.
   server.register(datasetRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, smbConfPath, exportsPath, transport, iscsiPaths, accessService, systemdDir, membersFile })
-  server.register(smbShareRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, smbConfPath, fstabPath, systemdDir, accessService })
+  server.register(smbShareRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, smbConfPath, fstabPath, systemdDir, accessService, mdadmConfPath })
   server.register(nfsExportRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, exportsPath, accessService })
   server.register(shareIdentityRoutes, {
     prefix: '/v1',
@@ -987,6 +995,8 @@ export function createServer(opts?: ServerOptions) {
     // cr.29d: the user delete reads USERGROUPS_ENAB from the node's
     // login.defs; the mock leaves it unset (PVE's `yes`, never the host's file).
     ...(opts?.mock ? { smbpasswdAvailable: async () => true } : { loginDefsPath: '/etc/login.defs' }),
+    // The id gate's AHR pool read — the same file every other route reads.
+    mdadmConfPath,
   })
   // Recurring replication tasks (Epic 5.5.3) — units-as-store CRUD + status.
   server.register(replicationTaskRoutes, { prefix: '/v1', executor, jobQueue, systemdDir, transport })
@@ -1008,6 +1018,7 @@ export function createServer(opts?: ServerOptions) {
     paths: backupReposPaths,
     systemdDir,
     iscsiPaths,
+    mdadmConfPath,
     // backup2.10 — a file-backed new LUN on an AHR pool takes its boot ordering
     // from the SAME fstab (and mock override) the iSCSI add-LUN route uses.
     fstabPath,
@@ -1026,6 +1037,7 @@ export function createServer(opts?: ServerOptions) {
     paths: rclonePaths,
     systemdDir,
     fstabPath,
+    mdadmConfPath,
     // ident.4 (b): a remote PUT that re-points tasks is a 409 + confirm.
     confirmStore,
     ...(mountsStoragePath ? { storagePath: mountsStoragePath } : {}),
@@ -1037,10 +1049,10 @@ export function createServer(opts?: ServerOptions) {
   // fire (take + prune). AHR targets mount @data on demand at subvolRuntimeDir.
   const subvolRuntimeDir = process.env.ANAS_AHR_SUBVOL_RUNTIME_DIR
     ?? (opts?.mock ? join(tmpdir(), `anas-mock-ahr-subvol-${process.pid}`) : undefined)
-  server.register(scheduleRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, systemdDir, subvolRuntimeDir })
+  server.register(scheduleRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, systemdDir, subvolRuntimeDir, mdadmConfPath })
   // Periodic scrub (Epic 17.5 + selfheal.4) — uniform on/off surface; ZFS
   // property + the node-level anas-scrub timer (same unit dir as schedules).
-  server.register(scrubRoutes, { prefix: '/v1', executor, jobQueue, systemdDir })
+  server.register(scrubRoutes, { prefix: '/v1', executor, jobQueue, systemdDir, mdadmConfPath })
   // Mounts (Epic 18) — external & local storage. fstab round-trip + findmnt
   // inventory + PVE-tagged hands-off + guarded status probe.
   server.register(mountsRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, fstabPath, credsDir, storagePath: mountsStoragePath, mdadmConfPath, iscsiPaths, smbConfPath, exportsPath, systemdDir, procRoot })
@@ -1053,14 +1065,14 @@ export function createServer(opts?: ServerOptions) {
   // one is a job, every sequence runs under the one daemon-wide LIO mutex, and
   // each ends in `targetcli saveconfig` — never over a degraded restore (GT-22).
   server.register(iscsiMutationRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, fstabPath, ...iscsiPaths })
-  server.register(diskRoutes, { prefix: '/v1', executor, diskIdentityCache, iscsiPaths })
+  server.register(diskRoutes, { prefix: '/v1', executor, diskIdentityCache, iscsiPaths, mdadmConfPath })
   // AHR hybrid RAID (Epic 11 + AHR). The per-pool AhrExpansionIntent store
   // (§5.3 — the ONLY persisted expansion state) lives under /etc/anas/ahr;
   // dev mock keeps it in a throwaway temp dir so nothing touches the host.
   const ahrIntentDir = process.env.ANAS_AHR_INTENT_DIR
     ?? (opts?.mock ? join(tmpdir(), `anas-mock-ahr-intent-${process.pid}`) : '/etc/anas/ahr')
   // READ layer (list/detail/preview) — detail carries the live intent (§6.2).
-  server.register(ahrRoutes, { prefix: '/v1', executor, diskIdentityCache, intentDir: ahrIntentDir, jobQueue, iscsiPaths })
+  server.register(ahrRoutes, { prefix: '/v1', executor, diskIdentityCache, intentDir: ahrIntentDir, jobQueue, iscsiPaths, mdadmConfPath })
   // AHR mutations: create/destroy/scrub (routes/ahr-mutate.ts).
   server.register(ahrMutationRoutes, {
     prefix: '/v1',
@@ -1081,21 +1093,21 @@ export function createServer(opts?: ServerOptions) {
   })
   // AHR expansion engine (Epic 11.6, AHR-DESIGN §5) — plan/expand/resume/
   // abandon + guided replace.
-  server.register(ahrExpansionRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, diskIdentityCache, intentDir: ahrIntentDir })
+  server.register(ahrExpansionRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, diskIdentityCache, intentDir: ahrIntentDir, mdadmConfPath })
   // AHR hot spares (story 11.11, AHR-DESIGN §11) — attach/remove, both
   // confirm-gated; md owns failover after attach.
-  server.register(ahrSpareRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, diskIdentityCache, intentDir: ahrIntentDir })
+  server.register(ahrSpareRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, diskIdentityCache, intentDir: ahrIntentDir, mdadmConfPath })
   // AHR read cache (story ahrcache.1, AHR-DESIGN §13) — lvmcache writethrough
   // attach/detach. No confirm gate: nothing that holds an only copy is
   // destroyed (writethrough never holds one).
-  server.register(ahrCacheRoutes, { prefix: '/v1', executor, jobQueue, diskIdentityCache, intentDir: ahrIntentDir })
+  server.register(ahrCacheRoutes, { prefix: '/v1', executor, jobQueue, diskIdentityCache, intentDir: ahrIntentDir, mdadmConfPath })
   // AHR btrfs snapshots (story 11.12, AHR-DESIGN §12) — list/create/delete/
   // rollback over the @data/@snapshots subvolume layout; delete/rollback
   // confirm-gated. Refused on flat-layout pools (no migration verb).
-  server.register(ahrSnapshotRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, intentDir: ahrIntentDir, fstabPath })
+  server.register(ahrSnapshotRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, intentDir: ahrIntentDir, fstabPath, mdadmConfPath })
   // AHR permissions editor (story access.2) — the datasets editor's writer on
   // the pool's mount, through the shared access service.
-  server.register(ahrAccessRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, iscsiPaths, accessService })
+  server.register(ahrAccessRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, iscsiPaths, accessService, mdadmConfPath })
   // Dashboard aggregate + live telemetry (Epic 2). Read-only; composes the pool,
   // disk, share, job, and AHR (11.10) sources above, plus on-demand
   // ARC/iostat/net sampling.

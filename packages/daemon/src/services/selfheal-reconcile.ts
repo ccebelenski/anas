@@ -3,7 +3,7 @@ import type { CommandExecutor } from '../executor/types.js'
 import type { AhrSnapshotOptions } from './ahr-snapshots.js'
 import { readAhrPools } from './ahr-topology.js'
 import { readScrubSchedule } from './scrub-schedule-units.js'
-import { isEnabledArgs, MDCHECK_PRIMARY, parseMdcheckEnabled, SYSTEMCTL } from './scrub-schedules.js'
+import { isEnabledArgs, MDCHECK_PRIMARY, parseMdcheckEnabled } from './scrub-schedules.js'
 import {
   kernelName,
   MD_DEFAULT_RMW_LEVEL,
@@ -16,6 +16,7 @@ import {
 } from './selfheal-io.js'
 import { sweepSelfhealPins } from './selfheal-repair.js'
 import { isIdleSyncAction, mayWidenSyncMaxUnder } from './selfheal-syncop.js'
+import { SYSTEMCTL } from './service-reload.js'
 
 /**
  * Daemon-start reconciliation for the self-heal engine (design review
@@ -80,6 +81,8 @@ export interface SelfhealReconcileReport {
 export interface SelfhealReconcileOptions {
   /** Pools to walk. Default: the node's, read live. */
   pools?: AhrPool[]
+  /** The server's resolved mdadm.conf path for the live pool read. */
+  mdadmConfPath?: string
   /** Passed to the snapshot service (tests point its runtime dir at a temp path). */
   ahrSnapshotOptions?: AhrSnapshotOptions
   /**
@@ -189,7 +192,7 @@ export async function reconcileSelfhealState(
 
   let pools: AhrPool[]
   try {
-    pools = options?.pools ?? await readAhrPools(executor)
+    pools = options?.pools ?? await readAhrPools(executor, options?.mdadmConfPath)
   }
   catch (error) {
     report.errors.push(`AHR pools could not be read: ${errorText(error)}`)

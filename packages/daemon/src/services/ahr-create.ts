@@ -5,6 +5,7 @@ import type { AhrBandSlice } from './ahr-geometry.js'
 import type { AhrLayoutDisk } from './ahr-layout.js'
 import type { DiskIdentityCache } from './disk-identity-cache.js'
 import type { FstabEdit, MountChange, ReloadReport } from './fstab-owner.js'
+import type { MdadmChange } from './mdadm-conf-owner.js'
 import { join } from 'node:path'
 import { sameConfigPath } from '@anas/shared'
 import { addMount, mountAlreadyInFstab, removeMount } from '../parsers/fstab.js'
@@ -13,19 +14,21 @@ import { GuardRefusalError } from '../safety/guard.js'
 import { ROLLED_BACK_MARKER } from './ahr-create-status.js'
 import { destroyAhrPool } from './ahr-destroy.js'
 import { requireComposableNow } from './ahr-disk-recheck.js'
-import { LVM_MIXED_BLOCK_ARGS, run, UPDATE_INITRAMFS_BUDGET_MS } from './ahr-exec.js'
+import { LVM_MIXED_BLOCK_ARGS, run } from './ahr-exec.js'
 import { AHR_ISCSI_DEVICE_TIMEOUT_OPTION, AHR_ISCSI_ORDERING_OPTION, ahrFstabEntry, ahrPoolLineAt, ahrPoolLineForRemount, mountAhrPool } from './ahr-fstab.js'
 import { ahrDataOffsetArg, planDiskPartitions } from './ahr-geometry.js'
 import { ahrNameOccupancy } from './ahr-identity.js'
 import { clearIntent } from './ahr-intent.js'
 import { floorToGranularity, planFreshLayout } from './ahr-layout.js'
-import { foreignProgramHook, foreignProgramRefusal, installProgramHook, pinArrays } from './ahr-mdadm-conf.js'
+import { foreignProgramLinkUnresolved, foreignProgramRefusal, foreignProgramUnreadable, mdadmChangeRefusal, mdadmDestroyWarnings, mdadmProgress } from './ahr-mdadm-conf.js'
 import { ahrLvPath, ahrMountBase } from './ahr-paths.js'
 import { SUBVOL_DATA, SUBVOL_SNAPSHOTS } from './ahr-snapshots.js'
 import { isAhrMountReadOnly } from './ahr-topology.js'
 import { duplicateKeyRefusal } from './config-duplicates.js'
 import { fstabFile } from './fstab-file.js'
 import { fstabMounts, mountItemFor } from './fstab-owner.js'
+import { mdadmFile } from './mdadm-conf-file.js'
+import { mdadmConf } from './mdadm-conf-owner.js'
 import { mountChangeError, withUnmountClause } from './mount-change-error.js'
 import { createMountpointThroughOpenedParent, mountThroughOpenedDir } from './mounts.js'
 import { pveNotify } from './pve-notify.js'
@@ -46,8 +49,8 @@ export { ahrLvPath, ahrMountBase, DEFAULT_AHR_MOUNT_BASE } from './ahr-paths.js'
  *       load-bearing for backup-file-free reshapes), then `wipefs -a` on the
  *       fresh md device (issue #17: PV labels at the data offset outlive every
  *       partition-level wipe and resurrect the old VG on an identical recreate)
- *     → ARRAY pins in mdadm.conf + the monitor PROGRAM hook, then
- *       update-initramfs -u (ARRAY_PIN_REQUIRES_INITRAMFS)
+ *     → ARRAY pins in mdadm.conf + the monitor PROGRAM hook (one owner write),
+ *       then update-initramfs -u and the mdmonitor restart
  *     → LVM: pvcreate per array, one VG, one 100%FREE LV
  *     → btrfs `-d single -m dup` (NEVER btrfs-RAID — redundancy is md's job)
  *     → mountpoint + /etc/fstab (surgical addMount, nofail) + mount
@@ -67,7 +70,6 @@ const VGCREATE = '/usr/sbin/vgcreate'
 const LVCREATE = '/usr/sbin/lvcreate'
 const MKFS_BTRFS = '/usr/sbin/mkfs.btrfs'
 const BTRFS = '/usr/bin/btrfs'
-const UPDATE_INITRAMFS = '/usr/sbin/update-initramfs'
 const UMOUNT = '/usr/bin/umount'
 
 const WHITESPACE_RE = /\s+/
@@ -276,7 +278,8 @@ async function executeCreate(
   updateProgress: (message: string) => void,
   opts: AhrCreateOptions,
   ledger: CreateLedger,
-): Promise<{ created: string, mountpoint: string, arrays: string[], reload: ReloadReport }> {
+  mdadmConfPath: string,
+): Promise<{ created: string, mountpoint: string, arrays: string[], reload: ReloadReport, mdadm: MdadmChange }> {
   const { name, tier } = spec
   const layout = planFreshLayout(spec.disks, tier)
   const protectedBands = layout.bands.filter(b => b.protected)
@@ -291,13 +294,23 @@ async function executeCreate(
   if (occupied.length > 0)
     throw new Error(`the pool name '${name}' is already in use on this node — nothing was touched: ${occupied.join('; ')}`)
   // cr3 AHR-CORE-M4: the monitor hook is installed after the arrays are
-  // built, and a foreign PROGRAM line refuses it — read it HERE, while the
-  // disks are untouched, never after the wipe.
-  const foreignHook = await foreignProgramHook(opts.mdadmConfPath)
-  if (foreignHook !== null)
-    throw new Error(foreignProgramRefusal(foreignHook))
+  // built, and a foreign PROGRAM line refuses it — ask the OWNER here, while
+  // the disks are untouched, never after the wipe. The owner's answer also
+  // catches a write target that cannot be resolved or read (own.11), which
+  // used to pass this check and then fail the write AFTER the wipe.
+  const takeable = await mdadmConf.canTakePool(mdadmConfPath)
+  switch (takeable.code) {
+    case 'ok':
+      break
+    case 'foreign':
+      throw new Error(foreignProgramRefusal(takeable.program))
+    case 'unreadable':
+      throw new Error(foreignProgramUnreadable(takeable.reason))
+    case 'link-unresolved':
+      throw new Error(foreignProgramLinkUnresolved(takeable.path, takeable.reason))
+  }
   if (opts.diskCache)
-    await requireComposableNow(executor, opts.diskCache, spec.disks.map(d => d.id))
+    await requireComposableNow(executor, opts.diskCache, spec.disks.map(d => d.id), opts.mdadmConfPath)
   if (opts.intentDir !== undefined)
     await clearIntent(name, opts.intentDir)
 
@@ -418,14 +431,14 @@ async function executeCreate(
   }
 
   // --- Pin names + monitor hook, then refresh the initramfs -------------------
-  updateProgress('Pinning arrays in mdadm.conf')
+  // The OWNER writes the pins and the hook in one edit and runs the reloads the
+  // movement earns (initramfs then monitor); it reports what each said. A
+  // reload that failed left the text in place (ruling 2026-11-28): the pool is
+  // finished and the failure is a fact reported after the rollback try.
   const pins: MdadmArrayPin[] = arrayNames.map((arrayName, i) => ({ name: arrayName, uuid: ledger.createdArrayUuids[i] }))
-  await pinArrays(pins, opts.mdadmConfPath)
-  await installProgramHook(undefined, opts.mdadmConfPath)
-  // Early-boot assembly reads the conf baked into the initramfs
-  // (ARRAY_PIN_REQUIRES_INITRAMFS) — the executor owns this side effect.
-  updateProgress('Updating initramfs (mdadm.conf changed)')
-  await run(executor, UPDATE_INITRAMFS, ['-u'], { timeoutMs: UPDATE_INITRAMFS_BUDGET_MS })
+  const mdadm = await mdadmConf.pinAndInstallHook(executor, mdadmConfPath, pins, { onStep: mdadmProgress('Pinning arrays in mdadm.conf', updateProgress) })
+  if (mdadm.code !== 'written' && mdadm.code !== 'unchanged')
+    throw new Error(mdadmChangeRefusal(mdadm, mdadmConfPath))
 
   // --- LVM: PVs in band order → one VG → one LV -------------------------------
   // LVM_MIXED_BLOCK_ARGS on every call: a mixed-media pool's bands legitimately
@@ -504,7 +517,7 @@ async function executeCreate(
     `Pool '${name}' (${tier === 'ahr1' ? '1-disk' : '2-disk'} fault tolerance, ${arrayNames.length} array${arrayNames.length === 1 ? '' : 's'}) was created and mounted at ${mountpoint}. The initial redundancy sync continues in the background; the pool is usable now.`,
   )
 
-  return { created: name, mountpoint, arrays: arrayNames, reload: change.reload }
+  return { created: name, mountpoint, arrays: arrayNames, reload: change.reload, mdadm }
 }
 
 /**
@@ -552,10 +565,14 @@ export async function createAhrPool(
     createdArrayUuids: [],
     fstabEntriesWritten: [],
   }
+  // The write target for every mdadm.conf sentence and check in this job — the
+  // symlink rule applied ONCE, so the create, its rollback and its survivors
+  // all name the same path.
+  const mdadmConfPath = mdadmFile.resolvedPath({ explicit: opts.mdadmConfPath })
 
-  let created: { created: string, mountpoint: string, arrays: string[], reload: ReloadReport }
+  let created: { created: string, mountpoint: string, arrays: string[], reload: ReloadReport, mdadm: MdadmChange }
   try {
-    created = await executeCreate(executor, spec, updateProgress, opts, ledger)
+    created = await executeCreate(executor, spec, updateProgress, opts, ledger, mdadmConfPath)
   }
   catch (err) {
     const original = err instanceof Error ? err.message : String(err)
@@ -570,6 +587,10 @@ export async function createAhrPool(
     // The rollback's own daemon-reload, when the owner's reload failed: the
     // rollback is DONE all the same (today only systemd's units are stale).
     let rollbackReload: string | null = null
+    // What the rollback's own unpin left to say (own.11): pins it could not
+    // remove, or a reload that failed after it removed them. The rollback is
+    // DONE all the same; the words say what survived.
+    let rollbackConf: string[] = []
     try {
       const rolled = await destroyAhrPool(
         executor,
@@ -599,15 +620,27 @@ export async function createAhrPool(
       )
       if (!rolled.reload.ok)
         rollbackReload = rolled.reload.message
+      if (rolled.mdadmConf !== undefined) {
+        rollbackConf = mdadmDestroyWarnings(spec.name, mdadmConfPath, rolled.mdadmConf)
+        // An unpin that WROTE NOTHING leaves the pool's ARRAY lines in the
+        // conf, and the name check reads them: a retry under the same name is
+        // refused until they are gone, whatever the marker above promises.
+        if (rolled.mdadmConf.code !== 'written' && rolled.mdadmConf.code !== 'unchanged')
+          rollbackConf.push(`the name '${spec.name}' stays in use until those lines are removed`)
+      }
     }
     catch (rbErr) {
       rollbackError = rbErr instanceof Error ? rbErr.message : String(rbErr)
     }
     // The rollback IS done when only its reload failed (operator ruling
     // 2026-11-27): the words say what survived, never that the rollback failed.
-    const reloadNote = rollbackError === null && rollbackReload !== null
-      ? `; systemd did not reload after the rollback (${rollbackReload}) — run 'systemctl daemon-reload'`
-      : ''
+    const rollbackNotes = rollbackError === null
+      ? [
+          ...(rollbackReload !== null ? [`systemd did not reload after the rollback (${rollbackReload}) — run 'systemctl daemon-reload'`] : []),
+          ...rollbackConf,
+        ]
+      : []
+    const reloadNote = rollbackNotes.map(note => `; ${note}`).join('')
 
     // Tell the operator either way — a create that failed while they were not
     // watching must never be discoverable only by reading job history. PVE's own
@@ -617,7 +650,7 @@ export async function createAhrPool(
       'warning',
       'AHR pool creation failed',
       rollbackError === null
-        ? `Creating pool '${spec.name}' failed: ${original}\n\nThe partial pool was rolled back — the selected disks are blank and the create can be retried.${reloadNote}`
+        ? `Creating pool '${spec.name}' failed: ${original}\n\nThe partial pool was rolled back — the selected disks are blank and the create can be retried.${rollbackNotes.length > 0 ? `\n\n${rollbackNotes.join('; ')}` : ''}`
         : `Creating pool '${spec.name}' failed: ${original}\n\nThe automatic rollback ALSO failed: ${rollbackError}\n\nThe partial pool is still on the disks — destroy it from the Hybrid RAID view before retrying.`,
     ).catch(() => {
       // Best-effort: a notification failure must never mask the real error.
@@ -628,17 +661,71 @@ export async function createAhrPool(
     throw new Error(`${original} — the automatic rollback ALSO FAILED: ${rollbackError}; the partial pool is still on the disks and must be destroyed manually before retrying`)
   }
 
-  // The pool is CREATED and MOUNTED; only systemd's units are stale (operator
-  // ruling 2026-11-27). This runs OUTSIDE the try above, so nothing is rolled
+  // The pool is CREATED and MOUNTED; only a reload is stale (operator ruling
+  // 2026-11-27/11-28). This runs OUTSIDE the try above, so nothing is rolled
   // back — the create failed for the job's record, not for the pool.
-  if (!created.reload.ok) {
-    const sentence = `AHR pool create '${spec.name}' failed — ${created.reload.message}; the pool is created and mounted at '${created.mountpoint}'; its line is written in ${opts.fstabPath}; systemd's units are stale — run 'systemctl daemon-reload'; nothing was rolled back`
-    await pveNotify(executor, 'warning', 'AHR pool created; systemd did not reload', sentence).catch(() => {
-      // Best-effort, as the failure notify above.
-    })
-    throw new Error(sentence)
+  const failures = createReloadFailures({
+    name: spec.name,
+    mountpoint: created.mountpoint,
+    fstabPath: opts.fstabPath,
+    mdadmConfPath,
+    reload: created.reload,
+    mdadm: created.mdadm,
+  })
+  if (failures.length > 0) {
+    for (const failure of failures) {
+      await pveNotify(executor, 'warning', failure.title, failure.sentence).catch(() => {
+        // Best-effort, as the failure notify above.
+      })
+    }
+    throw new Error(failures.map(f => f.sentence).join(' | '))
   }
   return { created: created.created, mountpoint: created.mountpoint, arrays: created.arrays }
+}
+
+/** One failed reload of a create that still finished: the notification title and the sentence the job fails with. */
+interface CreateReloadFailure {
+  title: string
+  sentence: string
+}
+
+/**
+ * The survivors sentences for a create that FINISHED but whose reloads did not
+ * — the fstab reload, then the initramfs, then the monitor, in that order. ONE
+ * place builds them from the three reports; the job joins the sentences and
+ * notifies each failed one.
+ */
+function createReloadFailures(args: {
+  name: string
+  mountpoint: string
+  fstabPath: string
+  mdadmConfPath: string
+  reload: ReloadReport
+  mdadm: MdadmChange
+}): CreateReloadFailure[] {
+  const { name, mountpoint, fstabPath, mdadmConfPath, reload, mdadm } = args
+  const failures: CreateReloadFailure[] = []
+  if (!reload.ok) {
+    failures.push({
+      title: 'AHR pool created; systemd did not reload',
+      sentence: `AHR pool create '${name}' failed — ${reload.message}; the pool is created and mounted at '${mountpoint}'; its line is written in ${fstabPath}; systemd's units are stale — run 'systemctl daemon-reload'; nothing was rolled back`,
+    })
+  }
+  if (mdadm.code === 'written') {
+    if (mdadm.initramfs !== null && !mdadm.initramfs.ok) {
+      failures.push({
+        title: 'AHR pool created; the initramfs was not refreshed',
+        sentence: `AHR pool create '${name}' failed — ${mdadm.initramfs.message}; the pool is created and mounted at '${mountpoint}'; its arrays are pinned in ${mdadmConfPath}; the initramfs was not refreshed, so the next boot may assemble the arrays under other names — run 'update-initramfs -u'; nothing was rolled back`,
+      })
+    }
+    if (mdadm.monitor !== null && !mdadm.monitor.ok) {
+      failures.push({
+        title: 'AHR pool created; mdmonitor was not restarted',
+        sentence: `AHR pool create '${name}' failed — ${mdadm.monitor.message}; the pool is created and mounted at '${mountpoint}'; the monitor hook is written in ${mdadmConfPath}; mdmonitor was not restarted, so array events do not reach ANAS until it restarts — run 'systemctl restart mdmonitor.service'; nothing was rolled back`,
+      })
+    }
+  }
+  return failures
 }
 
 /**

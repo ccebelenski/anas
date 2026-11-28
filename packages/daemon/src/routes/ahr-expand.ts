@@ -46,6 +46,8 @@ export interface AhrExpandRouteOptions {
   diskIdentityCache: DiskIdentityCache
   /** AhrExpansionIntent store directory (§5.3 — the ONLY persisted state). */
   intentDir: string
+  /** mdadm.conf location (ANAS_MDADM_CONF, else the node's file); the server always resolves it. */
+  mdadmConfPath: string
 }
 
 /**
@@ -65,13 +67,13 @@ export interface AhrExpandRouteOptions {
  * and the create/destroy/scrub routes (routes/ahr-mutate.ts).
  */
 export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpandRouteOptions) {
-  const { executor, jobQueue, confirmStore, diskIdentityCache, intentDir } = opts
+  const { executor, jobQueue, confirmStore, diskIdentityCache, intentDir, mdadmConfPath } = opts
   // The guard's shared AHR pieces (story cr.38): abandon and re-add run on
   // them here; expand, resume and replace run on the expansion job's spec
   // (`expansionGuard`, services/ahr-expand-resume.ts — the boot re-attach
   // submits the same job). No verb here asks the LUN question, so the
   // guard's LIO reads stay unused.
-  const guard = ahrGuard({ executor, intentDir, iscsiPaths: () => ({}) })
+  const guard = ahrGuard({ executor, intentDir, iscsiPaths: () => ({}), mdadmConfPath })
 
   // ---- shared helpers ------------------------------------------------------
 
@@ -101,7 +103,7 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
       reply.code(400).send({ error: { code: 'VALIDATION_ERROR', message: `Invalid pool name: ${parsed.error.issues[0]?.message}` } })
       return null
     }
-    const pool = (await readAhrPools(executor)).find(p => p.name === parsed.data)
+    const pool = (await readAhrPools(executor, mdadmConfPath)).find(p => p.name === parsed.data)
     if (!pool) {
       reply.code(404).send({ error: { code: 'NOT_FOUND', message: `AHR pool '${parsed.data}' not found` } })
       return null
@@ -174,7 +176,7 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
       reply.code(400).send({ error: { code: 'VALIDATION_ERROR', message: problems.join('; ') } })
       return null
     }
-    const { approved, problems: diskProblems, unreadable } = await resolveApproved(executor, diskIdentityCache, pool, [...approvedIds], true)
+    const { approved, problems: diskProblems, unreadable } = await resolveApproved(executor, diskIdentityCache, pool, [...approvedIds], true, mdadmConfPath)
     if (unreadable.length > 0) {
       reply.code(409).send(refusalBody(inventoryUnreadableRefusal(unreadable)))
       return null
@@ -302,7 +304,7 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
   }
 
   /** Deps for the shared expansion-driving job submitter. */
-  const expansionDeps = { executor, jobQueue, intentDir, diskCache: diskIdentityCache }
+  const expansionDeps = { executor, jobQueue, intentDir, diskCache: diskIdentityCache, mdadmConfPath }
 
   // ---- POST /ahr/:name/expand/plan — NO mutation ---------------------------
   server.post<{ Params: { name: string } }>('/ahr/:name/expand/plan', async (request, reply) => {
@@ -439,7 +441,7 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
     // now (a disk new to the pool must still be available, or carry nothing
     // but this pool's own half-joined slices), and the operator confirms the
     // disks it is about to partition, before anything is written.
-    const { problems } = await resolveApproved(executor, diskIdentityCache, pool, intent.approvedDisks, false)
+    const { problems } = await resolveApproved(executor, diskIdentityCache, pool, intent.approvedDisks, false, mdadmConfPath)
     if (problems.length > 0) {
       reply.code(409)
       return { error: { code: 'CONFLICT', message: `${problems.join('; ')} — a missing disk is never treated as intent (§5.3); reattach it or Abandon the expansion.` } }
@@ -483,6 +485,7 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
       intentDir,
       identity,
       confirmed: bound.pre.bound.confirmed === true,
+      mdadmConfPath,
     })
     if (!result.ok) {
       // A planner refusal (incl. the §2.5 size pre-check) is a 400; a missing
@@ -718,6 +721,7 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
       { ...identity, params: { pool: poolName, diskId } },
       guarded(spec, pre, async (live, ctx) => executeReadd(executor, { pool: live, diskId }, ctx.updateProgress, {
         hooks: { release: ctx.release, reguard: ctx.reguard },
+        mdadmConfPath,
       })),
       { locks: pre.locks, lane: 'long' },
     )

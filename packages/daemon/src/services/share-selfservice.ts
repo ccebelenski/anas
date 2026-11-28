@@ -72,13 +72,13 @@ export type SelfServiceTarget
  * a ZFS-root node an ungated match claimed the boot dataset for ANY path and
  * could never fall through to the AHR branch (#85's shape).
  */
-export async function resolveSelfServiceTarget(executor: CommandExecutor, path: string): Promise<SelfServiceTarget | null> {
+export async function resolveSelfServiceTarget(executor: CommandExecutor, path: string, mdadmConfPath?: string): Promise<SelfServiceTarget | null> {
   const mountRead = await readZfsMountpointsFull(executor)
   const dataset = matchMountpoint(path, mountRead?.mountpoints ?? [], mountRead?.findmntNodes ?? null)?.dataset ?? null
   if (dataset)
     return { kind: 'zfs', dataset }
 
-  const pool = ahrPoolHolding(path, await readAhrPools(executor))
+  const pool = ahrPoolHolding(path, await readAhrPools(executor, mdadmConfPath))
   return pool ? { kind: 'ahr', pool: pool.name, poolRecord: pool } : null
 }
 
@@ -90,9 +90,9 @@ export async function resolveSelfServiceTarget(executor: CommandExecutor, path: 
  * OPEN `undefined`: an unresolvable path, a failed read or an unparseable
  * value is a missing suggestion, never a detail-view failure.
  */
-export async function shareAvailableBytes(executor: CommandExecutor, path: string): Promise<number | undefined> {
+export async function shareAvailableBytes(executor: CommandExecutor, path: string, mdadmConfPath?: string): Promise<number | undefined> {
   try {
-    const target = await resolveSelfServiceTarget(executor, path)
+    const target = await resolveSelfServiceTarget(executor, path, mdadmConfPath)
     if (!target)
       return undefined
     if (target.kind === 'zfs') {
@@ -195,7 +195,7 @@ export async function resolveSelfService(
   executor: CommandExecutor,
   path: string,
   req: SelfServiceRequest,
-  opts: { systemdDir: string },
+  opts: { systemdDir: string, mdadmConfPath?: string },
 ): Promise<SelfServiceResolution | undefined> {
   if (!touchesSelfService(req))
     return undefined
@@ -212,7 +212,7 @@ export async function resolveSelfService(
     return { keys: { ...(pv !== undefined ? { previousVersions: null as SelfServiceKeys['previousVersions'] } : {}), ...resolved } }
 
   // Enabling: the path must sit on a snapshot-bearing stack.
-  const target = await resolveSelfServiceTarget(executor, path)
+  const target = await resolveSelfServiceTarget(executor, path, opts.mdadmConfPath)
   if (!target)
     throw new Error(`'${path}' is not on a ZFS dataset or an AHR pool — there are no snapshots to expose`)
   // cr3 (merge): null is "the mount table could not be read", not the flat layout.

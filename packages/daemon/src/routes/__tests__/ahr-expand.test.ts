@@ -469,7 +469,7 @@ describe('AHR expansion routes (Epic 11.6)', () => {
           return reply.code(403).send({ error: { code: 'FORBIDDEN', message: error.message } })
         return reply.send(error)
       })
-      await app.register(ahrExpansionRoutes, { prefix: '/v1', executor, jobQueue, confirmStore: new ConfirmStore(), diskIdentityCache: new DiskIdentityCache(executor), intentDir: dir })
+      await app.register(ahrExpansionRoutes, { prefix: '/v1', executor, jobQueue, confirmStore: new ConfirmStore(), diskIdentityCache: new DiskIdentityCache(executor), intentDir: dir, mdadmConfPath: join(dir, 'mdadm.conf') })
       const first = await server.inject({ method: 'POST', url: '/v1/ahr/tank/expand', headers: IDENTITY_HEADERS, payload: { addDisks: [S] } })
       const code = first.headers['x-anas-confirm-code'] as string
       assert.ok(code, first.body)

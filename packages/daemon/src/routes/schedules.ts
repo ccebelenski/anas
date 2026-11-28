@@ -111,6 +111,8 @@ export interface ScheduleRouteOptions {
    * only route that mints or verifies `schedule.create` codes).
    */
   confirmStore?: ConfirmStore
+  /** The server's resolved mdadm.conf path — the AHR target read asks the same file. */
+  mdadmConfPath?: string
 }
 
 /**
@@ -133,7 +135,7 @@ function adoptedScope(adopted: AdoptedStamps): string {
 }
 
 export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRouteOptions) {
-  const { executor, jobQueue, systemdDir, subvolRuntimeDir } = opts
+  const { executor, jobQueue, systemdDir, subvolRuntimeDir, mdadmConfPath } = opts
   const confirmStore = opts.confirmStore ?? new ConfirmStore()
 
   /**
@@ -201,7 +203,7 @@ export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRout
 
   /** Resolve an AHR target's pool from live topology, or null. */
   async function resolveAhrPool(poolName: string): Promise<AhrPool | null> {
-    return (await readAhrPools(executor)).find(p => p.name === poolName) ?? null
+    return (await readAhrPools(executor, mdadmConfPath)).find(p => p.name === poolName) ?? null
   }
 
   /**

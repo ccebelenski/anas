@@ -3,7 +3,7 @@ import type { AhrExpansionPlan } from '../ahr-layout.js'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
@@ -591,7 +591,9 @@ unused devices: <none>
 
     it('creates with explicit --data-offset + name, then pins + update-initramfs', async () => {
       process.env.ANAS_MDADM_CONF = join(dir, 'mdadm.conf')
-      const executor = world({ mdstat: [MDSTAT_BASE, MDSTAT_WITH_R3] })
+      // r3 is NOT yet pinned (own.11: a pin that moves no byte runs no reload,
+      // so the pre-pin comes only from a conf that lacks it, as on a real node).
+      const executor = world({ pins: [['tank-r1', R1_UUID], ['tank-r2', R2_UUID]], mdstat: [MDSTAT_BASE, MDSTAT_WITH_R3] })
       const parts4 = (kernel: string, d: number): PartSpec[] => [
         { name: `${kernel}1`, size: B1_INTERIOR, label: `tank-d${d}-b1` },
         { name: `${kernel}2`, size: B2_INTERIOR, label: `tank-d${d}-b2` },
@@ -626,6 +628,150 @@ unused devices: <none>
       assert.ok(conf.includes(R3_UUID))
       assert.ok(conf.includes('tank-r3'))
       assert.ok(executor.calls.some(c => c.command === '/usr/sbin/update-initramfs'))
+    })
+
+    it('a failed initramfs on the new array does NOT halt: the log line is kept, a warning is notified, the expansion continues (own.11)', async () => {
+      process.env.ANAS_MDADM_CONF = join(dir, 'mdadm.conf')
+      const lines: string[] = []
+      const executor = world({ pins: [['tank-r1', R1_UUID], ['tank-r2', R2_UUID]], mdstat: [MDSTAT_BASE, MDSTAT_WITH_R3] })
+      const parts4 = (kernel: string, d: number): PartSpec[] => [
+        { name: `${kernel}1`, size: B1_INTERIOR, label: `tank-d${d}-b1` },
+        { name: `${kernel}2`, size: B2_INTERIOR, label: `tank-d${d}-b2` },
+        { name: `${kernel}3`, size: B3_INTERIOR, label: `tank-d${d}-b3` },
+      ]
+      executor.addFixture({ command: LSBLK, args: diskLsblkArgs(`/dev/disk/by-id/${W}`), result: { stdout: diskJson('sdt', SIZE_4G, parts4('sdt', 4)), stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: LSBLK, args: diskLsblkArgs(`/dev/disk/by-id/${V}`), result: { stdout: diskJson('sdu', SIZE_4G, parts4('sdu', 5)), stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: MDADM, args: ['--detail', '--export', '/dev/md125'], result: { stdout: exportFor('tank-r3', 'raid1', 2, R3_UUID), stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: MDADM, args: ['--detail', '--export', '/dev/md/tank-r3'], result: { stdout: exportFor('tank-r3', 'raid1', 2, R3_UUID), stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: MDADM, result: { stdout: '', stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: '/usr/sbin/update-initramfs', result: { stdout: '', stderr: 'boom', exitCode: 1 } })
+
+      const outcome = await executeExpansion(
+        executor,
+        { pool: mkPool(), intent: mkIntent([X, Y, Z, W, V]), plan: mkPlan([B1_GROWN, B2_CONVERTED, B3], [{ kind: 'array-create', target: 'md/tank-r3' }]) },
+        () => {},
+        { intentDir: dir, pollIntervalMs: 1, log: line => lines.push(line) },
+      )
+      assert.equal(outcome.ok, true, outcome.error)
+      assert.ok(lines.includes('ahr.expand pool=tank warn=update-initramfs-failed detail=boom'), 'the existing log line, word for word')
+      assert.ok((await readFile(join(dir, 'mdadm.conf'), 'utf8')).includes(R3_UUID), 'the new array is pinned')
+      const notify = executor.calls.find(c => c.command === PERL && c.args[3] === 'AHR expansion: the initramfs was not refreshed')
+      assert.ok(notify, 'the warning was notified')
+      assert.equal(notify.args[2], 'warning')
+      assert.equal(
+        notify.args[4],
+        `AHR pool 'tank' expansion: the new array tank-r3 is pinned in ${join(dir, 'mdadm.conf')}, but the initramfs was not refreshed (boom) — run 'update-initramfs -u' before the next reboot; the expansion continues`,
+      )
+    })
+
+    it('pins the new array into the mdadmConfPath it is handed, never the env when they differ (own.11)', async () => {
+      const envConf = join(dir, 'env-mdadm.conf')
+      const givenConf = join(dir, 'given-mdadm.conf')
+      // `world` writes the env conf (empty: no pins); the job is handed another.
+      process.env.ANAS_MDADM_CONF = envConf
+      const executor = world({ pins: [], mdstat: [MDSTAT_BASE, MDSTAT_WITH_R3] })
+      const parts4 = (kernel: string, d: number): PartSpec[] => [
+        { name: `${kernel}1`, size: B1_INTERIOR, label: `tank-d${d}-b1` },
+        { name: `${kernel}2`, size: B2_INTERIOR, label: `tank-d${d}-b2` },
+        { name: `${kernel}3`, size: B3_INTERIOR, label: `tank-d${d}-b3` },
+      ]
+      executor.addFixture({ command: LSBLK, args: diskLsblkArgs(`/dev/disk/by-id/${W}`), result: { stdout: diskJson('sdt', SIZE_4G, parts4('sdt', 4)), stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: LSBLK, args: diskLsblkArgs(`/dev/disk/by-id/${V}`), result: { stdout: diskJson('sdu', SIZE_4G, parts4('sdu', 5)), stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: MDADM, args: ['--detail', '--export', '/dev/md125'], result: { stdout: exportFor('tank-r3', 'raid1', 2, R3_UUID), stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: MDADM, args: ['--detail', '--export', '/dev/md/tank-r3'], result: { stdout: exportFor('tank-r3', 'raid1', 2, R3_UUID), stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: MDADM, result: { stdout: '', stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: '/usr/sbin/update-initramfs', result: { stdout: '', stderr: '', exitCode: 0 } })
+
+      const outcome = await executeExpansion(
+        executor,
+        { pool: mkPool(), intent: mkIntent([X, Y, Z, W, V]), plan: mkPlan([B1_GROWN, B2_CONVERTED, B3], [{ kind: 'array-create', target: 'md/tank-r3' }]) },
+        () => {},
+        { intentDir: dir, pollIntervalMs: 1, log: () => {}, mdadmConfPath: givenConf },
+      )
+      assert.equal(outcome.ok, true, outcome.error)
+      assert.ok((await readFile(givenConf, 'utf8')).includes(R3_UUID), 'the pin landed in the path the job was handed')
+      assert.equal(await readFile(envConf, 'utf8'), '', 'the env conf was not the file written')
+    })
+
+    // own.11: the pin array-create writes can already be there on a resumed
+    // expansion (the array is live, its pin is missing — a recovered pin), or
+    // the write itself can be refused. Both states are said exactly, and a
+    // halt resumes to a completed pin.
+    function arrayCreateWorld(mdstat: string | string[], opts: { examineR3?: boolean, initramfs?: number } = {}): MockExecutor {
+      process.env.ANAS_MDADM_CONF = join(dir, 'mdadm.conf')
+      const executor = world({ pins: [['tank-r1', R1_UUID], ['tank-r2', R2_UUID]], mdstat })
+      const parts = (kernel: string, d: number): PartSpec[] => [
+        { name: `${kernel}1`, size: B1_INTERIOR, label: `tank-d${d}-b1` },
+        { name: `${kernel}2`, size: B2_INTERIOR, label: `tank-d${d}-b2` },
+        { name: `${kernel}3`, size: B3_INTERIOR, label: `tank-d${d}-b3` },
+      ]
+      executor.addFixture({ command: LSBLK, args: diskLsblkArgs(`/dev/disk/by-id/${W}`), result: { stdout: diskJson('sdt', SIZE_4G, parts('sdt', 4)), stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: LSBLK, args: diskLsblkArgs(`/dev/disk/by-id/${V}`), result: { stdout: diskJson('sdu', SIZE_4G, parts('sdu', 5)), stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: MDADM, args: ['--detail', '--export', '/dev/md125'], result: { stdout: exportFor('tank-r3', 'raid1', 2, R3_UUID), stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: MDADM, args: ['--detail', '--export', '/dev/md/tank-r3'], result: { stdout: exportFor('tank-r3', 'raid1', 2, R3_UUID), stderr: '', exitCode: 0 } })
+      if (opts.examineR3)
+        executor.addFixture({ command: MDADM, args: ['--examine', '--export', `/dev/disk/by-id/${W}-part3`], result: { stdout: exportFor('tank-r3', 'raid1', 2, R3_UUID), stderr: '', exitCode: 0 } })
+      else
+        executor.addFixture({ command: MDADM, args: ['--examine', '--export', `/dev/disk/by-id/${W}-part3`], result: { stdout: '', stderr: 'mdadm: No md superblock detected', exitCode: 1 } })
+      executor.addFixture({ command: MDADM, result: { stdout: '', stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: '/usr/sbin/update-initramfs', result: { stdout: '', stderr: opts.initramfs ? 'boom' : '', exitCode: opts.initramfs ?? 0 } })
+      return executor
+    }
+
+    const createStepRun = (executor: MockExecutor, lines: string[], intent?: AhrExpansionIntent) => executeExpansion(
+      executor,
+      { pool: mkPool(), intent: intent ?? mkIntent([X, Y, Z, W, V]), plan: mkPlan([B1_GROWN, B2_CONVERTED, B3], [{ kind: 'array-create', target: 'md/tank-r3' }]) },
+      () => {},
+      { intentDir: dir, pollIntervalMs: 1, log: line => lines.push(line) },
+    )
+
+    it('a recovered pin: the array is live and its pin is missing — pinned, ONE initramfs, the log says pin=recovered, no --create', async () => {
+      const lines: string[] = []
+      const executor = arrayCreateWorld(MDSTAT_WITH_R3, { examineR3: true })
+      const outcome = await createStepRun(executor, lines)
+      assert.equal(outcome.ok, true, outcome.error)
+      assert.ok(!executor.calls.some(c => c.command === MDADM && c.args[0] === '--create'), 'the live array is not re-created')
+      assert.ok((await readFile(join(dir, 'mdadm.conf'), 'utf8')).includes(R3_UUID), 'the missing pin is written')
+      assert.equal(executor.calls.filter(c => c.command === '/usr/sbin/update-initramfs').length, 1, 'one reload for the pin that moved')
+      assert.ok(lines.some(l => l.includes('pin=recovered')), 'the log names the recovery')
+    })
+
+    it('a recovered pin whose initramfs fails: the expansion continues, the log line and ONE warning are kept', async () => {
+      const lines: string[] = []
+      const executor = arrayCreateWorld(MDSTAT_WITH_R3, { examineR3: true, initramfs: 1 })
+      const outcome = await createStepRun(executor, lines)
+      assert.equal(outcome.ok, true, outcome.error)
+      assert.ok(lines.includes('ahr.expand pool=tank warn=update-initramfs-failed detail=boom'), 'the existing log line, word for word')
+      assert.equal(
+        executor.calls.filter(c => c.command === PERL && c.args[3] === 'AHR expansion: the initramfs was not refreshed').length,
+        1,
+        'exactly one notification',
+      )
+    })
+
+    it('a refused pin halts the expansion; a resume with the obstacle gone completes the pin and never re-creates the array', async () => {
+      // The pin's recovery copy cannot be written (a DIRECTORY at <conf>.bak):
+      // the array is created, the step fails, the intent halts — and no reload
+      // runs for a pin that never landed.
+      await mkdir(join(dir, 'mdadm.conf.bak'))
+      const lines: string[] = []
+      const executor = arrayCreateWorld([MDSTAT_BASE, MDSTAT_WITH_R3])
+      const outcome = await createStepRun(executor, lines)
+      assert.equal(outcome.ok, false)
+      assert.ok(executor.calls.some(c => c.command === MDADM && c.args[0] === '--create'))
+      assert.ok(!executor.calls.some(c => c.command === '/usr/sbin/update-initramfs'), 'nothing was pinned, nothing refreshed')
+      const halted = await readIntent('tank', dir)
+      assert.equal(halted?.state, 'halted')
+
+      // Resume: the obstacle is gone, the array runs, its pin is missing — the
+      // recovered-pin path completes it and the array is NOT built twice.
+      await rm(join(dir, 'mdadm.conf.bak'), { recursive: true })
+      const resumeLines: string[] = []
+      const resume = arrayCreateWorld(MDSTAT_WITH_R3, { examineR3: true })
+      const resumed = await createStepRun(resume, resumeLines, halted!)
+      assert.equal(resumed.ok, true, resumed.error)
+      assert.ok(!resume.calls.some(c => c.command === MDADM && c.args[0] === '--create'), 'the live array is not re-created')
+      assert.ok((await readFile(join(dir, 'mdadm.conf'), 'utf8')).includes(R3_UUID), 'the resume completes the pin')
     })
   })
 

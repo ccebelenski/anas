@@ -4,21 +4,23 @@ import type { FindmntNode } from '../parsers/findmnt.js'
 import type { ByIdMap } from '../parsers/lsblk.js'
 import type { LsblkIndex, PartInfo } from './ahr-topology.js'
 import type { RemoveTarget } from './fstab-owner.js'
+import type { MdadmChange } from './mdadm-conf-owner.js'
 import { parseByIdToKernel, parseDiskByIdListing } from '../parsers/disk-by-id.js'
 import { effectiveMountAt, parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
 import { hasExactMountLine, parseFstab } from '../parsers/fstab.js'
 import { lvIsCacheTarget, LVS_ARGS, parseLvsReport, parsePvsReport, parseVgsReport, PVS_ARGS, VGS_ARGS } from '../parsers/lvm-report.js'
 import { isMdPvName, matchCachePartitionLabel, UNKNOWN_PV_NAME } from './ahr-cache-state.js'
 import { uncacheAhrLv } from './ahr-cache.js'
-import { LVM_MIXED_BLOCK_ARGS, run, UPDATE_INITRAMFS_BUDGET_MS } from './ahr-exec.js'
-import { ahrSliceLabelOwner, classifyPartition, classifyRetiredPartition, mayZapRetiredDisk, readAhrPoolIdentity, requireOwnedVgPvs, resolveMdadmConfPath, retiredDiskKeptSentence } from './ahr-identity.js'
+import { LVM_MIXED_BLOCK_ARGS, run } from './ahr-exec.js'
+import { ahrSliceLabelOwner, classifyPartition, classifyRetiredPartition, mayZapRetiredDisk, readAhrPoolIdentity, requireOwnedVgPvs, retiredDiskKeptSentence } from './ahr-identity.js'
 import { clearIntent } from './ahr-intent.js'
-import { unpinArrays } from './ahr-mdadm-conf.js'
+import { mdadmChangeNeedsReport, mdadmProgress } from './ahr-mdadm-conf.js'
 import { ahrLvPath } from './ahr-paths.js'
 import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS, dmName, indexLsblk, isLsblkTree, stripSubvolSuffix } from './ahr-topology.js'
-import { readConfig } from './config-writer.js'
 import { fstabFile } from './fstab-file.js'
 import { fstabMounts } from './fstab-owner.js'
+import { mdadmFile } from './mdadm-conf-file.js'
+import { mdadmConf } from './mdadm-conf-owner.js'
 import { mountChangeError } from './mount-change-error.js'
 import { ahrSnapshotsMountpoint } from './share-selfservice.js'
 
@@ -67,7 +69,6 @@ const PVREMOVE = '/usr/sbin/pvremove'
 const VGREDUCE = '/usr/sbin/vgreduce'
 const MDADM = '/usr/sbin/mdadm'
 const SGDISK = '/usr/sbin/sgdisk'
-const UPDATE_INITRAMFS = '/usr/sbin/update-initramfs'
 const LSBLK = '/usr/bin/lsblk'
 const LS = '/usr/bin/ls'
 const REALPATH = '/usr/bin/realpath'
@@ -156,6 +157,14 @@ export interface AhrDestroyResult {
    * nothing and is `ok: true`.
    */
   reload: { ok: true } | { ok: false, message: string }
+  /**
+   * The mdadm.conf unpin's fact, present only when it needs saying (own.11):
+   * a write that wrote nothing, or a written change whose initramfs/monitor
+   * reload failed. The route turns it into the completed job's warnings; a
+   * clean unpin leaves this absent so the ordinary teardown reports exactly
+   * `{ destroyed, reload }`. The destroy is DONE either way.
+   */
+  mdadmConf?: MdadmChange
   /** Member partitions the label sweep zeroed — no array named them. */
   sweptPartitions?: string[]
   /** Detached member disks the sweep zapped (they carried only this pool). */
@@ -224,7 +233,7 @@ export async function destroyAhrPool(
   opts: AhrDestroyOptions,
 ): Promise<AhrDestroyResult> {
   const { name } = pool
-  const mdadmConfPath = resolveMdadmConfPath(opts.mdadmConfPath)
+  const mdadmConfPath = mdadmFile.resolvedPath({ explicit: opts.mdadmConfPath })
   const wipedByCaller = pool.disksWipedByCaller === true
 
   // The fstab lines go through the OWNER, which writes and reloads as one act
@@ -254,11 +263,9 @@ export async function destroyAhrPool(
   // only makes ownership stricter) — but here it made the unpin below a silent
   // no-op, leaving the dead pool's ARRAY pins for the next boot to assemble.
   // An absent conf is honestly "no pins"; any other failed read stops here.
-  try {
-    await readConfig(mdadmConfPath)
-  }
-  catch (err) {
-    throw new Error(`cannot read ${mdadmConfPath} before destroying '${name}' (${err instanceof Error ? err.message : String(err)}) — the pool's ARRAY pins could not be found, so nothing was changed`)
+  const confRead = await mdadmConf.read(mdadmConfPath)
+  if (confRead.code === 'unreadable') {
+    throw new Error(`cannot read ${mdadmConfPath} before destroying '${name}' (${confRead.reason}) — the pool's ARRAY pins could not be found, so nothing was changed`)
   }
   // Kernel names are valid only within this pass (GT-2); the UUIDs are not.
   const identity = await readAhrPoolIdentity(executor, name, { mdadmConfPath, extraUuids: pool.createdArrayUuids })
@@ -718,16 +725,15 @@ export async function destroyAhrPool(
 
   // --- Unpin ARRAY lines (by the UUIDs recorded in the conf itself, so this
   // works even when the arrays are long stopped) + refresh the initramfs ------
-  // unpinArrays also retires ANAS's PROGRAM monitor hook when this unpin takes
-  // the last AHR-pinned array (cr.31b) — same edit, so the initramfs refresh
-  // below covers it too.
+  // The OWNER unpins and retires ANAS's PROGRAM monitor hook when this unpin
+  // takes the last AHR-pinned array (cr.31b) — one edit, one initramfs refresh
+  // and one monitor restart. A refusal or a failed reload is a FACT carried to
+  // the job (nothing is thrown): by now the pool is torn down, so stopping
+  // would strand it half-recorded (the fstab ruling, 2026-11-27).
   const uuids = [...identity.pinned]
-  if (uuids.length > 0) {
-    updateProgress('Unpinning arrays from mdadm.conf')
-    await unpinArrays(uuids, mdadmConfPath)
-    updateProgress('Updating initramfs (mdadm.conf changed)')
-    await run(executor, UPDATE_INITRAMFS, ['-u'], { timeoutMs: UPDATE_INITRAMFS_BUDGET_MS })
-  }
+  let mdadmChange: MdadmChange | null = null
+  if (uuids.length > 0)
+    mdadmChange = await mdadmConf.unpin(executor, mdadmConfPath, uuids, { onStep: mdadmProgress('Unpinning arrays from mdadm.conf', updateProgress) })
 
   // --- The expansion intent goes with the pool (story ident.3) ---------------
   // It is keyed by NAME: left behind, it would read as the halted expansion
@@ -740,6 +746,7 @@ export async function destroyAhrPool(
   return {
     destroyed: name,
     reload: reloadFailure === null ? { ok: true } : { ok: false, message: reloadFailure },
+    ...(mdadmChange !== null && mdadmChangeNeedsReport(mdadmChange) ? { mdadmConf: mdadmChange } : {}),
     ...(sweptPartitions.length > 0 ? { sweptPartitions } : {}),
     ...(sweptDisks.length > 0 ? { sweptDisks } : {}),
     ...(preservedDisks.length > 0 ? { preservedDisks } : {}),

@@ -153,12 +153,18 @@ export function upsertArray(doc: MdadmConfDoc, pin: MdadmArrayPin): MdadmConfDoc
   return doc
 }
 
-/** Remove ONLY the ARRAY line for `uuid` (case-insensitive). No-op if absent. */
+/**
+ * Remove EVERY ARRAY line for `uuid` (case-insensitive) — a pin an operator
+ * duplicated by appending `mdadm --detail --scan` must not leave a residue
+ * pointing at a dead array. No-op if absent.
+ */
 export function removeArray(doc: MdadmConfDoc, uuid: string): MdadmConfDoc {
   const want = normalizeUuid(uuid)
-  const idx = doc.findIndex(l => l.kind === 'array' && l.uuid !== undefined && normalizeUuid(l.uuid) === want)
-  if (idx !== -1)
-    doc.splice(idx, 1)
+  for (let idx = doc.length - 1; idx >= 0; idx--) {
+    const l = doc[idx]
+    if (l.kind === 'array' && l.uuid !== undefined && normalizeUuid(l.uuid) === want)
+      doc.splice(idx, 1)
+  }
   return doc
 }
 

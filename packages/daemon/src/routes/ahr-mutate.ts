@@ -23,7 +23,7 @@ import { ahrGuard, ahrPoolHeldByLun } from '../services/ahr-guard.js'
 import { ahrNameOccupancy, isIntentStaleForPool } from '../services/ahr-identity.js'
 import { defaultAhrIntentDir, readIntent } from '../services/ahr-intent.js'
 import { AhrPlanError, fmtBytes, fmtKnownBytes, MIXED_SECTOR_WARNING_PREFIX, planFreshLayout } from '../services/ahr-layout.js'
-import { foreignProgramHook, foreignProgramRefusal } from '../services/ahr-mdadm-conf.js'
+import { foreignProgramLinkUnresolved, foreignProgramRefusal, foreignProgramUnreadable, mdadmDestroyWarnings } from '../services/ahr-mdadm-conf.js'
 import { MIRROR_SCRUB_PASSES, mirrorReconcileArray, mirrorReconcileArrayRefusal, mirrorReconcileEvidence, mirrorReconcileWarnings, reconcileMirrorBand } from '../services/ahr-mirror-reconcile.js'
 import { parityRewriteArray, parityRewriteArrayRefusal, parityRewriteEvidence, parityRewriteWarnings, rewriteBandParity } from '../services/ahr-parity-rewrite.js'
 import { ahrLvPath, ahrMountBase } from '../services/ahr-paths.js'
@@ -34,6 +34,7 @@ import { AHR_FINDMNT_ARGS } from '../services/ahr-topology.js'
 import { fstabFile } from '../services/fstab-file.js'
 import { heldByLun, heldHolderPhrase, lioUnreadableAdvisory } from '../services/iscsi-held.js'
 import { kernelInfo } from '../services/kernel-version.js'
+import { mdadmConf } from '../services/mdadm-conf-owner.js'
 import { mountTargetGate, mountTargetRefusal, normalizeMountpointPath } from '../services/mounts.js'
 import { poolReferenceKey, poolReferenceWarning, poolUnreadableWarning, readPoolReferences } from '../services/pool-references.js'
 import { pveNotify } from '../services/pve-notify.js'
@@ -342,8 +343,8 @@ export interface AhrMutationRouteOptions {
    * and schedules that reference the pool. Absent ⇒ these kinds are not checked.
    */
   systemdDir?: string
-  /** mdadm.conf override (else ANAS_MDADM_CONF / the Debian default). */
-  mdadmConfPath?: string
+  /** mdadm.conf location (ANAS_MDADM_CONF, else the node's file); the server always resolves it. */
+  mdadmConfPath: string
   /** Pool mount-base override (else ANAS_AHR_MOUNT_BASE / /mnt/anas-ahr). */
   mountBase?: string
   /** Scrub poll interval override (tests). */
@@ -517,7 +518,7 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
   // disks a verb writes and the path a verb mounts at.
   // -------------------------------------------------------------------------
 
-  const guard = ahrGuard({ executor, intentDir, iscsiPaths: () => iscsiPaths, jobQueue })
+  const guard = ahrGuard({ executor, intentDir, iscsiPaths: () => iscsiPaths, jobQueue, mdadmConfPath })
 
   /** `/etc/fstab`, once per guard run (the mountpoint gates of create and move share it). */
   const fstabOnce = (reads: GuardReads) => reads.once('fstab', () => fstabFile.readAbsentAsEmpty(fstabPath))
@@ -624,7 +625,7 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
           // safety-critical, not cosmetic). logicalSectorSize rides along: a
           // mixed 4Kn/512e selection gives the bands differing logical block
           // sizes, which the LVM stack must be told to accept (issue #8).
-          const inventory = await reads.once('inventory', () => collectDisks(executor, diskIdentityCache))
+          const inventory = await reads.once('inventory', () => collectDisks(executor, diskIdentityCache, {}, mdadmConfPath))
           const problems: string[] = []
           const unreadable: string[] = []
           const selected: NewAhrPool['selected'] = []
@@ -689,14 +690,17 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
         // HERE (and again in the job, before the wipe) — the hook install
         // that refuses it runs only after the arrays are built.
         async () => {
-          let program: string | null
-          try {
-            program = await foreignProgramHook(mdadmConfPath)
+          const answer = await mdadmConf.canTakePool(mdadmConfPath)
+          switch (answer.code) {
+            case 'ok':
+              return null
+            case 'foreign':
+              return { status: 409, code: 'CONFLICT' as const, message: foreignProgramRefusal(answer.program) }
+            case 'unreadable':
+              return { status: 503, code: 'UNAVAILABLE' as const, message: foreignProgramUnreadable(answer.reason) }
+            case 'link-unresolved':
+              return { status: 503, code: 'UNAVAILABLE' as const, message: foreignProgramLinkUnresolved(answer.path, answer.reason) }
           }
-          catch (err) {
-            return { status: 503, code: 'UNAVAILABLE', message: `cannot read mdadm.conf (${err instanceof Error ? err.message : String(err)}) — refusing to create a pool whose monitor hook could not be checked` }
-          }
-          return program !== null ? { status: 409, code: 'CONFLICT', message: foreignProgramRefusal(program) } : null
         },
         // The mountpoint (§2.6) — the override or the default — must not
         // shadow or fight anything that exists: at the route and again right
@@ -1211,12 +1215,15 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
         // units stale (operator ruling 2026-11-27). The job still COMPLETES
         // with its full result — the pvremove warning, the sweep's findings,
         // the advisories — and the reload joins the result's warnings, so a
-        // failed reload no longer throws any of it away. `reload` is the
-        // service's internal fact, never part of the job's body.
-        const { reload, ...body } = result
+        // failed reload no longer throws any of it away. `reload` and
+        // `mdadmConf` are the service's internal facts, never part of the
+        // job's body; the mdadm.conf sentences are built in ONE place.
+        const { reload, mdadmConf: mdadmChange, ...body } = result
         const warnings = [...(body.warnings ?? [])]
         if (!reload.ok)
           warnings.push(`systemd did not reload after the pool's /etc/fstab lines were removed from ${fstabPath} (${reload.message}) — run 'systemctl daemon-reload'`)
+        if (mdadmChange !== undefined)
+          warnings.push(...mdadmDestroyWarnings(name, mdadmConfPath, mdadmChange))
         warnings.push(...newAdvisories)
         return warnings.length > 0 ? { ...body, warnings } : body
       }),

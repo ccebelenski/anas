@@ -11,7 +11,7 @@ import { ahrBootScan, rewireMdHook } from '../ahr-boot-scan.js'
 /**
  * cr3 "md hook re-wire": the uninstaller removes ANAS's PROGRAM line; after a
  * reinstall nothing put it back. At daemon start the boot scan writes it again
- * — through the real `installProgramHook` — only for a pool that is ANAS's own
+ * — through the real mdadm.conf owner — only for a pool that is ANAS's own
  * by identity AND is the full md → LVM stack, and only when the conf carries
  * no PROGRAM line at all. Every other case leaves the file byte-identical.
  */
@@ -117,9 +117,24 @@ describe('md hook re-wire (cr3)', () => {
 
   it('mdadm.conf that cannot be read: logged, nothing done', async () => {
     await mkdir(conf) // a directory where the file should be: EISDIR
-    const outcome = await rewireMdHook(node('tank-r1', 'aaaaaaaa:aaaaaaaa:aaaaaaaa:aaaaaaaa', TANK_PVS), { mdadmConfPath: conf, log: l => lines.push(l), ownedArrays: [{ pool: 'tank', band: 1, kernelName: 'md127' }] })
+    const m = node('tank-r1', 'aaaaaaaa:aaaaaaaa:aaaaaaaa:aaaaaaaa', TANK_PVS)
+    const outcome = await rewireMdHook(m, { mdadmConfPath: conf, log: l => lines.push(l), ownedArrays: [{ pool: 'tank', band: 1, kernelName: 'md127' }] })
     assert.equal(outcome, 'unreadable')
     assert.ok(lines.some(l => l.includes('reason=conf-unreadable')))
+    assert.equal(m.calls.length, 0, 'an unreadable conf is no reason to read the stack further or to edit')
+  })
+
+  // R6's three answers (own.11): absent used to fold into "unreadable, don't
+  // edit". A node with no mdadm.conf at all is now its own answer and its own
+  // line — nothing wrong, nothing to wire.
+  it('an ABSENT mdadm.conf is its own answer, its own line, and is not created', async () => {
+    const m = node('tank-r1', 'aaaaaaaa:aaaaaaaa:aaaaaaaa:aaaaaaaa', TANK_PVS)
+    const outcome = await rewireMdHook(m, { mdadmConfPath: conf, log: l => lines.push(l), ownedArrays: [{ pool: 'tank', band: 1, kernelName: 'md127' }] })
+    assert.equal(outcome, 'conf-absent')
+    assert.equal(lines.filter(l => l.includes('reason=conf-absent')).length, 1)
+    assert.ok(!lines.some(l => l.includes('reason=conf-unreadable')), 'absent is not a failed read')
+    await assert.rejects(readFile(conf, 'utf8'), 'no conf appears where there was none')
+    assert.equal(m.calls.length, 0)
   })
 
   it('a topology that could not be read (md view, or pvs at the edit) is no reason to edit', async () => {
@@ -183,5 +198,54 @@ describe('md hook re-wire (cr3)', () => {
     m.prependFixture({ command: '/usr/bin/systemctl', throws: new Error('spawn systemctl ENOENT') })
     assert.equal((await scan(m)).mdHook, 'installed')
     assert.ok(lines.some(l => l.includes('mdmonitor-try-restart=failed(spawn systemctl ENOENT)')))
+  })
+
+  // own.11: mdmonitor answers exit 3 — refused to (re)start — with stderr and
+  // without. The line is written all the same (the write stands, the reload is
+  // a fact on it); the log says failed(<message>) both times, so the next
+  // mdmonitor start is expected to read the line.
+  it('restart exits 3 with stderr: installed, the log says failed(<stderr>)', async () => {
+    await writeFile(conf, `${PIN}\n`)
+    const m = node('tank-r1', 'aaaaaaaa:aaaaaaaa:aaaaaaaa:aaaaaaaa', TANK_PVS)
+    m.prependFixture({ command: '/usr/bin/systemctl', args: ['try-restart', 'mdmonitor.service'], result: { stdout: '', stderr: 'Job failed', exitCode: 3 } })
+    assert.equal((await scan(m)).mdHook, 'installed')
+    assert.equal(await readFile(conf, 'utf8'), `${PIN}\n${HOOK}\n`, 'the line is written despite the refused restart')
+    assert.ok(lines.some(l => l.includes('md-hook=installed') && l.includes('mdmonitor-try-restart=failed(Job failed)')), JSON.stringify(lines))
+  })
+
+  it('restart exits 3 with NO stderr: installed, the log names the command and the exit', async () => {
+    await writeFile(conf, `${PIN}\n`)
+    const m = node('tank-r1', 'aaaaaaaa:aaaaaaaa:aaaaaaaa:aaaaaaaa', TANK_PVS)
+    m.prependFixture({ command: '/usr/bin/systemctl', args: ['try-restart', 'mdmonitor.service'], result: { stdout: '', stderr: '', exitCode: 3 } })
+    assert.equal((await scan(m)).mdHook, 'installed')
+    assert.equal(await readFile(conf, 'utf8'), `${PIN}\n${HOOK}\n`)
+    assert.ok(
+      lines.some(l => l.includes('md-hook=installed') && l.includes('mdmonitor-try-restart=failed(systemctl try-restart mdmonitor.service exited 3)')),
+      JSON.stringify(lines),
+    )
+  })
+
+  // own.11: an operator line lands in the window between the re-wire's pre-check
+  // and its write. The owner's answer (not the pre-check's) says foreign: the
+  // foreign line is kept byte-for-byte and mdmonitor is never restarted. The
+  // pool is PINNED, so the md pass never asks LVM — the first pvs here IS the
+  // re-wire's own read inside that window.
+  it('a foreign PROGRAM line landing between the pre-check and the write: answered foreign, the foreign line kept, no restart', async () => {
+    await writeFile(conf, `${PIN}\n`)
+    const inner = node('tank-r1', 'aaaaaaaa:aaaaaaaa:aaaaaaaa:aaaaaaaa', TANK_PVS)
+    let fired = false
+    const m = Object.create(inner) as MockExecutor
+    m.exec = async (cmd, args, o) => {
+      const r = await inner.exec(cmd, args, o)
+      if (cmd === '/usr/sbin/pvs' && !fired) {
+        fired = true
+        await writeFile(conf, `${PIN}\nPROGRAM /usr/local/sbin/site-alert\n`)
+      }
+      return r
+    }
+    assert.equal((await scan(m)).mdHook, 'foreign')
+    assert.equal(await readFile(conf, 'utf8'), `${PIN}\nPROGRAM /usr/local/sbin/site-alert\n`)
+    assert.ok(!m.calls.some(c => c.command === '/usr/bin/systemctl' && c.args[0] === 'try-restart'), 'nothing was restarted for a line never written')
+    assert.equal(lines.filter(l => l.includes('reason=foreign-program program=/usr/local/sbin/site-alert')).length, 1, 'the refusal is logged exactly once')
   })
 })

@@ -136,6 +136,8 @@ export interface SpareOptions {
    * before the first wipe (story ident.3 (a)).
    */
   diskCache?: DiskIdentityCache
+  /** mdadm.conf location the pool identity reads (the server's resolved path). */
+  mdadmConfPath?: string
 }
 
 /**
@@ -170,9 +172,9 @@ export async function attachSpare(
   // Job-time availability re-check (story ident.3 (a)): the request may have
   // queued for hours, and the disk may have become someone else's since.
   if (opts.diskCache)
-    await requireComposableNow(executor, opts.diskCache, [diskId])
+    await requireComposableNow(executor, opts.diskCache, [diskId], opts.mdadmConfPath)
 
-  const arrays = await resolveAhrArrays(executor, pool.name)
+  const arrays = await resolveAhrArrays(executor, pool.name, opts.mdadmConfPath)
   for (const band of bands) {
     if (!arrays.has(band.band))
       throw new Error(`array ${pool.name}-r${band.band} not found — refusing to attach a spare to a partially assembled pool`)
@@ -269,7 +271,7 @@ export async function removeSpare(
   const { pool, diskId } = input
   const log = opts.log ?? ((line: string) => process.stdout.write(`${line}\n`))
 
-  const arrays = await resolveAhrArrays(executor, pool.name)
+  const arrays = await resolveAhrArrays(executor, pool.name, opts.mdadmConfPath)
   const tree = await readDiskTree(executor, byIdPath(diskId))
 
   if (!tree) {
@@ -315,7 +317,7 @@ export async function removeSpare(
       // `--fail` is the one verb here that can hurt: on a slot that stopped
       // being a spare a moment ago it fails a data-bearing member. So md is
       // asked once more, right before it, and anything but `(S)` refuses.
-      const now = (await resolveAhrArrays(executor, pool.name)).get(band)
+      const now = (await resolveAhrArrays(executor, pool.name, opts.mdadmConfPath)).get(band)
       if (!now || activeMemberBands(new Map([[band, now]]), new Set([member.device])).length > 0)
         throw new Error(`the slice of '${diskId}' in ${pool.name}-r${band} is no longer a spare — refusing to fail it; nothing more was removed`)
       await executor.exec(MDADM, [arr.dev, '--fail', partPath])
@@ -329,7 +331,7 @@ export async function removeSpare(
   // the GPT goes only when every partition on the disk is the pool's. Since
   // nf.1 a partition the operator cut in the disk's free tail can be a ZFS
   // leaf; zapping the whole table erased it.
-  const identity = await readAhrPoolIdentity(executor, pool.name)
+  const identity = await readAhrPoolIdentity(executor, pool.name, { ...(opts.mdadmConfPath !== undefined ? { mdadmConfPath: opts.mdadmConfPath } : {}) })
   const facts: { path: string, verdict: RetireVerdict }[] = []
   for (const part of tree.parts) {
     const path = part.number !== null ? `${byIdPath(diskId)}-part${part.number}` : `/dev/${part.name}`

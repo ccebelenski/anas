@@ -10,6 +10,7 @@ import { ahrBootScan } from './services/ahr-boot-scan.js'
 import { BACKUP_UNIT_KIND } from './services/backup-units.js'
 import { CLOUD_UNIT_KIND } from './services/cloud-units.js'
 import { iscsiStubBootScan } from './services/iscsi-quarantine.js'
+import { mdadmFile } from './services/mdadm-conf-file.js'
 import { sweepStaleMountProbes } from './services/mounts.js'
 import { PROBE_TMP_BASE, sweepStaleProbeDirs } from './services/rclone-probe.js'
 import { syncDriftCheckUnits } from './services/replication-check-units.js'
@@ -103,6 +104,7 @@ async function main() {
           jobQueue: decorated.jobQueue,
           diskCache: decorated.diskIdentityCache,
           fstabPath: decorated.fstabPath,
+          mdadmConfPath: mdadmFile.configuredPath(),
         }).then((report) => {
           if (report.recovered.length || report.cacheRecovered.length || report.haltedIntents.length || report.reattached.length || report.observedReshapes.length)
             server.log.info(`ahr boot scan: recovered=[${report.recovered.join(',')}] cacheRecovered=[${report.cacheRecovered.join(',')}] reattached=[${report.reattached.join(',')}] haltedIntents=[${report.haltedIntents.join(',')}] observedReshapes=[${report.observedReshapes.join(',')}]`)
@@ -121,6 +123,8 @@ async function main() {
           // The mdcheck-ownership note (the preset ruling, F7) reads the node's
           // unit directory — the same one the scrub toggle writes.
           systemdDir: DEFAULT_SYSTEMD_DIR,
+          // The live pool read asks the same mdadm.conf the boot scan above did.
+          mdadmConfPath: mdadmFile.configuredPath(),
         })).then((report) => {
           if (reconcileWasQuiet(report))
             return

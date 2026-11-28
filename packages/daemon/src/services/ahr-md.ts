@@ -8,7 +8,7 @@ import { getArrays } from '../parsers/mdadm-conf.js'
 import { matchAhrArrayName, mdadmDetailExportArgs, parseMdadmDetailExport } from '../parsers/mdadm-detail.js'
 import { MDSTAT_CAT_ARGS, parseMdstat } from '../parsers/mdstat.js'
 import { isMdPvName, UNKNOWN_PV_NAME } from './ahr-cache-state.js'
-import { ahrArrayLinePool } from './ahr-mdadm-conf.js'
+import { ahrArrayLinePool } from './mdadm-conf-owner.js'
 
 /**
  * The ONE owner of the md read (ahr.r1): the `/proc/mdstat` read, the

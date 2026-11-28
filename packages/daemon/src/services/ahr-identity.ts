@@ -6,7 +6,6 @@ import type { MdadmDetailExport } from '../parsers/mdadm-detail.js'
 import type { MdstatArray } from '../parsers/mdstat.js'
 import { PoolName } from '@anas/shared'
 import { parsePvsReport, parseVgsReport, PVS_ARGS, VGS_ARGS } from '../parsers/lvm-report.js'
-import { parseMdadmConfDoc } from '../parsers/mdadm-conf.js'
 import { matchAhrArrayName, mdadmExamineExportArgs, parseMdadmDetailExport } from '../parsers/mdadm-detail.js'
 import { isMdPvName, matchCachePartitionLabel, poolOfCacheLabel, UNKNOWN_PV_NAME } from './ahr-cache-state.js'
 import { matchPartitionLabel } from './ahr-geometry.js'
@@ -14,8 +13,8 @@ import { matchPartitionLabel } from './ahr-geometry.js'
 // ahr-md.ts (ahr.r1), which imports neither this module nor ahr-topology.
 // They are re-exported below so no other file's import changes.
 import { AhrTopologyUnreadableError, canonicalMdUuid, normalizeMdUuid, pinnedUuids, poolPvNames, readMdArrays, readMdstat } from './ahr-md.js'
-import { DEFAULT_MDADM_CONF } from './ahr-mdadm-conf.js'
-import { readConfig } from './config-writer.js'
+import { mdadmFile } from './mdadm-conf-file.js'
+import { mdadmConf } from './mdadm-conf-owner.js'
 import { BLKID_AMBIVALENT, BLKID_FOUND, BLKID_NOTHING, blkidContentSignatures } from './partition-device.js'
 
 export { canonicalMdUuid, normalizeMdUuid, pinnedUuids, poolPvNames }
@@ -66,21 +65,17 @@ const BLKID = '/usr/sbin/blkid'
 /** Labels only — the occupancy check needs nothing else from the tree. */
 const LSBLK_LABEL_ARGS = ['-J', '-o', 'NAME,PARTLABEL']
 
-/** The mdadm.conf the daemon edits (explicit > ANAS_MDADM_CONF > Debian default). */
-export function resolveMdadmConfPath(override?: string): string {
-  return override ?? process.env.ANAS_MDADM_CONF ?? DEFAULT_MDADM_CONF
-}
-
 /** Read + parse mdadm.conf, fail-closed: unreadable reads as "no pins". */
 export async function readMdadmConfDoc(path?: string): Promise<MdadmConfDoc> {
-  return parseMdadmConfDoc(await readConfig(resolveMdadmConfPath(path)).catch(() => ''))
+  const read = await mdadmConf.read(mdadmFile.resolvedPath({ explicit: path }))
+  return read.code === 'ok' ? read.doc : []
 }
 
 /** The strict conf read's outcome — see {@link readMdadmConfDocStrict}. */
 export interface StrictMdadmConfRead {
   /** The parsed conf, or null when an EXISTING conf could not be read. */
   doc: MdadmConfDoc | null
-  /** Why `doc` is null — the `readConfig` rejection, kept so a caller can quote it. */
+  /** Why `doc` is null — the unreadable answer's reason, kept so a caller can quote it. */
   failure: unknown
 }
 
@@ -92,12 +87,10 @@ export interface StrictMdadmConfRead {
  * returned rather than thrown away: the row-5 sentence quotes it.
  */
 export async function readMdadmConfDocStrict(path?: string): Promise<StrictMdadmConfRead> {
-  try {
-    return { doc: parseMdadmConfDoc(await readConfig(resolveMdadmConfPath(path))), failure: null }
-  }
-  catch (err) {
-    return { doc: null, failure: err }
-  }
+  const read = await mdadmConf.read(mdadmFile.resolvedPath({ explicit: path }))
+  if (read.code === 'unreadable')
+    return { doc: null, failure: new Error(read.reason) }
+  return { doc: read.code === 'ok' ? read.doc : [], failure: null }
 }
 
 /**
@@ -792,12 +785,12 @@ export async function ahrNameOccupancy(
       reasons.push(`md array${arrays.length === 1 ? '' : 's'} ${list} already ${arrays.length === 1 ? 'uses' : 'use'} the name`)
     }
   }
-  // ENOENT reads as '' (no pins — a fresh node); a real read failure refuses.
-  const confText = await readConfig(resolveMdadmConfPath(opts.mdadmConfPath)).catch(() => null)
-  if (confText === null) {
+  // An ABSENT conf is no pins (a fresh node); a real read failure refuses.
+  const confRead = await mdadmConf.read(mdadmFile.resolvedPath({ explicit: opts.mdadmConfPath }))
+  if (confRead.code === 'unreadable') {
     reasons.push('mdadm.conf is not readable — the name cannot be confirmed free')
   }
-  else if (pinnedUuids(parseMdadmConfDoc(confText), name).size > 0) {
+  else if (confRead.code === 'ok' && pinnedUuids(confRead.doc, name).size > 0) {
     reasons.push(`mdadm.conf already pins arrays named '${name}-r<N>'`)
   }
   const lsblk = await executor.exec(LSBLK, LSBLK_LABEL_ARGS)

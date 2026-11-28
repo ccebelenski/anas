@@ -756,6 +756,8 @@ export interface AccessServiceOptions {
   iscsiPaths?: IscsiPaths
   /** storage.cfg override; defaults to ANAS_STORAGE_CFG, then the real path. */
   pveStorageCfg?: string
+  /** The server's resolved mdadm.conf path — the share-home AHR read asks the same file. */
+  mdadmConfPath?: string
   /**
    * The walk helper run for "apply to existing files" (default
    * {@link ANAS_ACL_WALK}, the copy beside this module); a test may name
@@ -769,6 +771,7 @@ export type AccessService = ReturnType<typeof createAccessService>
 export function createAccessService(opts: AccessServiceOptions) {
   const { executor } = opts
   const iscsiPaths = opts.iscsiPaths ?? {}
+  const mdadmConfPath = opts.mdadmConfPath
   const aclWalkScript = opts.aclWalkScript ?? ANAS_ACL_WALK
 
   /** Stat a directory for owner/group/mode, or null if it can't be read. */
@@ -876,7 +879,7 @@ export function createAccessService(opts: AccessServiceOptions) {
       ...(real !== null && real !== normalizePath(configured) ? { configuredPath: configured } : {}),
       ...('refusal' in walked ? { pathRefusal: walked.refusal } : {}),
     }
-    const home = await resolveSelfServiceTarget(executor, path)
+    const home = await resolveSelfServiceTarget(executor, path, mdadmConfPath)
     if (home?.kind === 'zfs')
       return { kind: 'share', path, home: { kind: 'zfs', dataset: home.dataset }, ...extra }
     if (home?.kind === 'ahr') {

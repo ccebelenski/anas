@@ -284,6 +284,8 @@ export interface ShareIdentityRouteOptions {
    * missing-samba path.
    */
   smbpasswdAvailable?: () => Promise<boolean>
+  /** The server's resolved mdadm.conf path — the id gate's AHR pool read asks the same file. */
+  mdadmConfPath?: string
 }
 
 /** A strict passdb read (cr.58): the entries, or why `pdbedit -L` could not list them. */
@@ -1268,6 +1270,7 @@ export async function shareIdentityRoutes(
         reads,
         smbConf: () => idReads.smbConf(reads),
         exports: () => idReads.exports(reads),
+        ...(opts.mdadmConfPath !== undefined ? { mdadmConfPath: opts.mdadmConfPath } : {}),
         ...opts.idCheck,
       }
       const keyOf = (n: number): string => `${state.kind}:${n}`

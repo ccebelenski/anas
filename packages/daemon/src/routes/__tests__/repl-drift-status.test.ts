@@ -187,6 +187,7 @@ describe('repl.drift — GET /v1/status reads the drift and notifies nothing', (
       diskIdentityCache: new DiskIdentityCache(m),
       smbConfPath: join(dir, 'smb.conf'),
       exportsPath: join(dir, 'exports'),
+      mdadmConfPath: join(dir, 'mdadm.conf'),
       systemdDir: join(dir, 'systemd'),
       fstabPath: join(dir, 'fstab'),
     })
@@ -269,6 +270,7 @@ describe('repl.drift — the dashboard and a peer/remote target', () => {
       diskIdentityCache: new DiskIdentityCache(m),
       smbConfPath: join(dir, 'smb.conf'),
       exportsPath: join(dir, 'exports'),
+      mdadmConfPath: join(dir, 'mdadm.conf'),
       systemdDir: join(dir, 'systemd'),
       fstabPath: join(dir, 'fstab'),
     })

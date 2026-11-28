@@ -155,7 +155,7 @@ export interface CloudPreviewDeps {
    */
   secrets?: string[]
   /** Passed through to the consistency derivation (the PVE storage.cfg override), as the run's. */
-  consistencyOptions?: { pveStorageCfg?: string }
+  consistencyOptions?: { pveStorageCfg?: string, mdadmConfPath?: string }
   /**
    * The source's real path as {@link checkPreviewSource} resolved it (the
    * source guard's bounded `realpath -e`); absent, the path as written. The
@@ -183,7 +183,7 @@ export function cloudPreviewDeps(
   task: PreviewTask,
   paths: RcloneConfigPaths,
   fstabPath: string,
-  consistencyOptions?: { pveStorageCfg?: string },
+  consistencyOptions?: { pveStorageCfg?: string, mdadmConfPath?: string },
 ): CloudPreviewDeps {
   return { task, paths, fstabPath, ...(consistencyOptions ? { consistencyOptions } : {}) }
 }

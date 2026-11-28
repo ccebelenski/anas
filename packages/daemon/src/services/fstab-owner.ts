@@ -1,10 +1,14 @@
 import type { MountEntry } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
+import type { ReloadReport } from './service-reload.js'
 import { sameConfigPath } from '@anas/shared'
 import { addMountOption, addNewMount, disableMount, enableMount, hasExactLine, mountLines, parseFstab, removeExactLine, removeExactMountLine, removeMount, removeMountLinesBySpec, replaceExactLine, replaceMount } from '../parsers/fstab.js'
 import { backupPath, ConfigBackupError, ConfigConflictError, editConfig, sha256, writeFileAtomic } from './config-writer.js'
 import { withFileLock } from './file-lock.js'
 import { fstabFile } from './fstab-file.js'
+import { runReload, SYSTEMCTL } from './service-reload.js'
+
+export type { ReloadReport } from './service-reload.js'
 
 /**
  * The /etc/fstab OWNER's operations (own.9, the second owned config file after
@@ -37,9 +41,6 @@ import { fstabFile } from './fstab-file.js'
  * reason).
  */
 
-/** `systemctl daemon-reload` — re-runs the fstab generator after an fstab edit. */
-const SYSTEMCTL = '/usr/bin/systemctl'
-
 /** One mountpoint as the file holds it, with the revision a change is bound to. */
 export interface MountItem {
   /** The entry as the parser reads it, from the FIRST line for the mountpoint. */
@@ -67,16 +68,6 @@ export type MountGet
   = | { code: 'ok', item: MountItem }
     | { code: 'absent' }
     | { code: 'unreadable', path: string, reason: string }
-
-/** What one `systemctl daemon-reload` said. */
-export interface ReloadReport {
-  /** False when the command could not run at all; `message` carries why. */
-  ran: boolean
-  /** The command's exit code was 0. */
-  ok: boolean
-  /** Empty when the reload ran and exited 0; else its stderr trimmed, else the exit code's own note, else why it could not run. */
-  message: string
-}
 
 /** What a change answered: one precise code, and the mountpoint as the file holds it. */
 export type MountChange
@@ -133,15 +124,9 @@ function why(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
-/** One `systemctl daemon-reload`: what it said. A command that cannot run is answered, never raised. */
-async function reload(executor: CommandExecutor): Promise<ReloadReport> {
-  try {
-    const r = await executor.exec(SYSTEMCTL, ['daemon-reload'])
-    return { ran: true, ok: r.exitCode === 0, message: r.exitCode === 0 ? '' : r.stderr.trim() || `systemctl daemon-reload exited ${r.exitCode}` }
-  }
-  catch (err) {
-    return { ran: false, ok: false, message: why(err) }
-  }
+/** One `systemctl daemon-reload`: what it said (services/service-reload.ts). */
+function reload(executor: CommandExecutor): Promise<ReloadReport> {
+  return runReload(executor, SYSTEMCTL, ['daemon-reload'])
 }
 
 /**

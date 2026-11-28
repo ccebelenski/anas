@@ -117,8 +117,8 @@ export async function dashboardRoutes(
     fstabPath: string
     /** storage.cfg location for read-only PVE tagging (undefined = default). */
     storagePath?: string
-    /** mdadm.conf location for AHR-pin tagging (AHR pools skip mount warnings). */
-    mdadmConfPath?: string
+    /** mdadm.conf location for AHR-pin tagging (AHR pools skip mount warnings); the server always resolves it. */
+    mdadmConfPath: string
     /** AHR expansion-intent dir (§5.3) — halted-expansion warnings (11.10). */
     ahrIntentDir?: string
     /** iSCSI read paths (configfs / saveconfig) — defaults are production. */
@@ -185,7 +185,7 @@ export async function dashboardRoutes(
       readSection('cloud', [] as DashboardWarning[], (exec, incomplete) => collectCloudWarnings(exec, systemdDir, incomplete)),
       // AHR (11.10): only bad states card (degraded/failed/readonly/halted
       // expansion); healthy pools contribute nothing.
-      readSection('ahr', [] as DashboardWarning[], exec => collectAhrWarnings(exec, ahrIntentDir, ahrCreateStatus)),
+      readSection('ahr', [] as DashboardWarning[], exec => collectAhrWarnings(exec, ahrIntentDir, ahrCreateStatus, mdadmConfPath)),
       // AHR (11.13, §10 revision): per-pool briefs for the headline Pools
       // section — healthy pools render alongside ZFS pools.
       readSection('ahrPools', [] as AhrPoolBrief[], (exec, incomplete) => collectAhrPoolBriefs(exec, mdadmConfPath, ahrCreateStatus, incomplete)),
@@ -355,7 +355,7 @@ export async function dashboardRoutes(
    */
   async function collectDiskHealth(exec: CommandExecutor, incomplete: (reason: string) => void): Promise<{ counts: DiskHealthCounts, disks: Disk[] }> {
     const counts = { total: 0, healthy: 0, warning: 0, critical: 0, unknown: 0 }
-    const inventory = await collectDiskInventory(exec, diskIdentityCache, iscsiPaths)
+    const inventory = await collectDiskInventory(exec, diskIdentityCache, iscsiPaths, mdadmConfPath)
     const membership = inventory.zfsUnreadable ?? inventory.byIdUnreadable ?? inventory.ahrUnreadable
     if (membership)
       incomplete(`${membership}: the health of a disk that may be a pool member is unknown`)

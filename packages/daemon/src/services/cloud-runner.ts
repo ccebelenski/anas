@@ -392,7 +392,7 @@ export async function readCloudSourceView(
   executor: CommandExecutor,
   source: string,
   real: string,
-  consistencyOptions: { pveStorageCfg?: string } = {},
+  consistencyOptions: { pveStorageCfg?: string, mdadmConfPath?: string } = {},
   opts: { walk?: boolean } = {},
 ): Promise<CloudSourceView> {
   let walked: string[] = []
@@ -1121,7 +1121,7 @@ export interface CloudRunDeps {
   /** The fstab the source guard reads (the Mounts path, overridable for tests). */
   fstabPath: string
   /** Passed through to the consistency derivation (the PVE storage.cfg override). */
-  consistencyOptions?: { pveStorageCfg?: string }
+  consistencyOptions?: { pveStorageCfg?: string, mdadmConfPath?: string }
   /** AHR snapshot/runtime-dir options, threaded through to the transient helpers. */
   snapshotOptions?: BackupSnapshotOptions
   /** Injectable clock — the transient label and the sweep cutoff. */

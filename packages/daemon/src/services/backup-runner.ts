@@ -663,7 +663,7 @@ export interface BackupRunDeps {
    * `storage.cfg` from (the zvol branch's hands-off guard). Absent = the real
    * `/etc/pve/storage.cfg`, fail-open when it is not there.
    */
-  consistencyOptions?: { pveStorageCfg?: string }
+  consistencyOptions?: { pveStorageCfg?: string, mdadmConfPath?: string }
   /**
    * rclone.5 (backup parity) — handed the proxmox-backup-client child the
    * moment the BACKUP exec spawns it, so the job's cancel hook can signal it.

@@ -266,6 +266,8 @@ export interface BackupRouteOptions {
    * ordering from (story iscsi.8), same option the add-LUN route takes.
    */
   fstabPath?: string
+  /** The server's resolved mdadm.conf path — the AHR reads ask the same file. */
+  mdadmConfPath?: string
 }
 
 /**
@@ -311,7 +313,7 @@ function CONFLICT(version: number) {
 }
 
 export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOptions) {
-  const { executor, jobQueue, paths, systemdDir, confirmStore, fstabPath = fstabFile.configuredPath() } = opts
+  const { executor, jobQueue, paths, systemdDir, confirmStore, fstabPath = fstabFile.configuredPath(), mdadmConfPath } = opts
   const iscsiPaths: IscsiPaths = opts.iscsiPaths ?? {}
 
   /**
@@ -327,7 +329,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
    */
   async function withConsistency(scans: BackupNestedScan[]): Promise<BackupNestedScan[]> {
     try {
-      const facts = await readConsistencyFacts(executor, readAhrTopology, { pveStorageCfg: paths.pveStorageCfg })
+      const facts = await readConsistencyFacts(executor, readAhrTopology, { pveStorageCfg: paths.pveStorageCfg, ...(mdadmConfPath !== undefined ? { mdadmConfPath } : {}) })
       // backup2.11 — the save-time WARNING half of the source guard. The same
       // fstab + mount table, read ONCE for the whole request, and the run's own
       // guard reads them again at run start: this answer is time-dependent (a
@@ -1236,7 +1238,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
     // wizard's preview uses, so the picker and the row agree by construction.
     let facts: ConsistencyFacts | null = null
     try {
-      facts = await readConsistencyFacts(executor, readAhrTopology, { pveStorageCfg: paths.pveStorageCfg })
+      facts = await readConsistencyFacts(executor, readAhrTopology, { pveStorageCfg: paths.pveStorageCfg, ...(mdadmConfPath !== undefined ? { mdadmConfPath } : {}) })
     }
     catch (err) {
       server.log.warn(`[backup] LUN-source consistency derivation failed: ${err instanceof Error ? err.message : String(err)}`)
@@ -1700,7 +1702,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
     // waited behind the update that holds the task key).
     const sourceTask = direct ? await readTask(systemdDir, name) : null
     const source = sourceTask
-      ? await pathSourceClaims(executor, sourceTask.archives.map(a => a.path), readAhrTopology)
+      ? await pathSourceClaims(executor, sourceTask.archives.map(a => a.path), readAhrTopology, mdadmConfPath)
       : { claims: [], unlocked: [], unread: [], resolved: new Map() }
     // cr.41 (§4.2 task key, cr.33b constraint): ONLY the DIRECT run holds the
     // task's key — shared — because it is the one that reads the task and does
@@ -1781,7 +1783,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
           // recompute: a read that succeeds now is not that path having moved.
           // An EDITED path is another path, and still recomputed.
           const routeUnread = new Set(source.unread)
-          const needed = await pathSourceClaims(executor, task.archives.map(a => a.path).filter(p => !routeUnread.has(p)), readAhrTopology)
+          const needed = await pathSourceClaims(executor, task.archives.map(a => a.path).filter(p => !routeUnread.has(p)), readAhrTopology, mdadmConfPath)
           const moved = unheldClaimsRefusal(
             `Backup task '${name}'`,
             sourcePathsMoved({ name: 'archive paths', plural: true }, (sourceTask?.archives ?? []).map(a => a.path), task.archives.map(a => a.path)),
@@ -1816,7 +1818,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
             // resolution `needed` already read, not a second one — so a
             // symlinked archive is snapshotted on the filesystem its keys were
             // taken on, while the sentences keep the configured path.
-            { task, repo, secret, fstabPath, archiveRealPaths: needed.resolved, consistencyOptions: { pveStorageCfg: paths.pveStorageCfg }, onSpawn: cancel.onSpawn, checkCancel: next => assertRunNotCancelled(cancel, next) },
+            { task, repo, secret, fstabPath, archiveRealPaths: needed.resolved, consistencyOptions: { pveStorageCfg: paths.pveStorageCfg, ...(mdadmConfPath !== undefined ? { mdadmConfPath } : {}) }, onSpawn: cancel.onSpawn, checkCancel: next => assertRunNotCancelled(cancel, next) },
             updateProgress,
           )
           // A cancel never prunes and never notifies (rclone.5): the operator
@@ -2452,7 +2454,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
         const now = o.target.luns.find(l => l.index === lunRef.index)
         return [
           ...lunClaims(lunRef.targetIqn, now?.serial ?? null),
-          ...(now ? await lunBackingClaims(executor, now, 'shared') : []),
+          ...(now ? await lunBackingClaims(executor, now, 'shared', mdadmConfPath) : []),
         ]
       },
     }
@@ -2935,7 +2937,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
           claims.push(...zfsDatasetClaims(guid?.guid, b.ok.backing.dataset ?? `${pool}/${newLun.name}`, 'exclusive'))
         }
         else if (b.ok.dir) {
-          claims.push(...(await pathSourceClaims(executor, [b.ok.dir], readAhrTopology)).claims)
+          claims.push(...(await pathSourceClaims(executor, [b.ok.dir], readAhrTopology, mdadmConfPath)).claims)
         }
         return claims
       },
@@ -3374,7 +3376,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
         return { refusal: estimate.refuse ? `Not enough free space for this restore. ${estimate.detail}` : null, warnings }
       })
       // The filesystem the destination is on, as the lock keys name it.
-      const claims = (): Promise<SourceClaims> => reads.once('restore:claims', () => pathSourceClaims(executor, [target], readAhrTopology))
+      const claims = (): Promise<SourceClaims> => reads.once('restore:claims', () => pathSourceClaims(executor, [target], readAhrTopology, mdadmConfPath))
       return { target, kind, kindUnknown, merge, writeDir, selection, space, claims }
     }
 

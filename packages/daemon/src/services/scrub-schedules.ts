@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { ForeignUnitError, parseScrubServiceUnit, readScrubTimerNext, removeScrubUnits, SCRUB_SERVICE_NAME, SCRUB_TIMER_NAME, scrubUnitsAreForeign, writeScrubUnits } from './scrub-schedule-units.js'
 // The ONE systemd unit dir constant (env-overridable for tests) — reused, not
 // duplicated: the snapshot store owns it.
+import { SYSTEMCTL } from './service-reload.js'
 import { DEFAULT_SYSTEMD_DIR } from './snapshot-schedule-units.js'
 
 /**
@@ -44,8 +45,6 @@ import { DEFAULT_SYSTEMD_DIR } from './snapshot-schedule-units.js'
  */
 
 const ZFS = '/usr/sbin/zfs'
-/** The one systemctl binary, exported for the callers that read unit state too. */
-export const SYSTEMCTL = '/usr/bin/systemctl'
 const SCRUB_PROPERTY = 'org.debian:periodic-scrub'
 /** The mdadm timers ANAS takes over (`start` fires the check, `continue` resumes it). */
 const MDCHECK_TIMERS = ['mdcheck_start.timer', 'mdcheck_continue.timer']

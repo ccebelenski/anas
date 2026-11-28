@@ -17,6 +17,7 @@ import type {
 import type { CommandExecutor, ExecOptions, ExecResult } from '../executor/types.js'
 import type { FindmntNode } from '../parsers/findmnt.js'
 import type { CifsCredentialTokens } from '../parsers/fstab.js'
+import type { MdadmConfDoc } from '../parsers/mdadm-conf.js'
 import type { Gate, Refusal } from '../safety/guard.js'
 import { createHash } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
@@ -27,15 +28,15 @@ import { basename, dirname, join, normalize, resolve } from 'node:path'
 import { CIFS_CREDENTIAL_OPTION_KEYS, configPathKey, fstabOptionTokens, MountCifsSec, MountExtraOptions, MountNfsSec, nofailDefeatingOption, normalizeMountTarget, sameConfigPath } from '@anas/shared'
 import { classifyKind, effectiveMountAt, effectiveMounts, isIgnoredMount, optionsReadOnly, parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
 import { cifsAuthToken, cifsCredentialTokenScan, getMount, linesFor, parseFstab, parseFstabDoc, referencesPath } from '../parsers/fstab.js'
-import { getArrays, parseMdadmConfDoc } from '../parsers/mdadm-conf.js'
-import { matchAhrArrayName } from '../parsers/mdadm-detail.js'
 import { PVE_STORAGE_CFG, readPveMountPathsStrict } from '../parsers/pve-storage.js'
 import { zodIssue } from '../validation.js'
 import { ahrLvPath } from './ahr-paths.js'
 import { duplicateKeySentence } from './config-duplicates.js'
-import { readConfig, writeFileAtomic } from './config-writer.js'
+import { writeFileAtomic } from './config-writer.js'
 import { fstabFile } from './fstab-file.js'
 import { mountItemFor } from './fstab-owner.js'
+import { mdadmFile } from './mdadm-conf-file.js'
+import { ahrArrayLinePool, mdadmConf } from './mdadm-conf-owner.js'
 import { liveAtTarget } from './mount-match.js'
 import { execSystemctlShow } from './unit-run-status.js'
 
@@ -68,8 +69,6 @@ const LEADING_SLASHES_RE = /^\/+/
 const SLASH_RE = /\//g
 /** Non-filename-safe characters (creds-filename derivation). */
 const UNSAFE_CHARS_RE = /[^\w.-]/g
-/** `/dev/md/` prefix on an mdadm ARRAY device path (AHR pin → pool derivation). */
-const DEV_MD_PREFIX_RE = /^\/dev\/md\//
 
 /** Is this kind a remote (network) filesystem? */
 export function isRemoteKind(kind: string): boolean {
@@ -223,27 +222,29 @@ export function buildBaseInventory(
  * fail-open (an unreadable/empty conf → no pins → no AHR rows flagged, which
  * only ever makes Mounts LESS restrictive, never wrongly seizes a foreign LV).
  */
-export function ahrPinnedSpecs(mdadmConfText: string): Set<string> {
+export function ahrPinnedSpecs(doc: MdadmConfDoc): Set<string> {
   const specs = new Set<string>()
-  for (const array of getArrays(parseMdadmConfDoc(mdadmConfText))) {
-    // ANAS writes no `name=` token, so derive the pool from the device basename;
-    // matchAhrArrayName tolerates a homehost prefix and rejects foreign arrays.
-    const bandName = array.name ?? array.device.replace(DEV_MD_PREFIX_RE, '')
-    const named = matchAhrArrayName(bandName)
-    if (named)
-      specs.add(ahrLvPath(named.pool))
+  for (const line of doc) {
+    if (line.kind !== 'array')
+      continue
+    // The OWNER's one derivation of which pool an ARRAY line names (device
+    // `/dev/md/<pool>-r<N>` first, `name=` second) — never a second rule here.
+    const pool = ahrArrayLinePool(line)
+    if (pool !== null)
+      specs.add(ahrLvPath(pool))
   }
   return specs
 }
 
-/** Read the ANAS-managed mdadm.conf for AHR pin derivation; '' on any failure. */
-export async function readMdadmConfText(path: string): Promise<string> {
-  try {
-    return await readConfig(path)
-  }
-  catch {
-    return ''
-  }
+/**
+ * The ANAS-managed mdadm.conf's text for AHR pin derivation: the configured
+ * file (the route's override, else the daemon's default /etc path) — '' when
+ * it is absent or unreadable. The display readers keep the documented
+ * fail-open; the mutation gate reads the file itself and refuses on unreadable.
+ */
+async function ahrConfDoc(mdadmConfPath: string | undefined): Promise<MdadmConfDoc> {
+  const read = await mdadmConf.read(mdadmFile.resolvedPath({ explicit: mdadmConfPath }))
+  return read.code === 'ok' ? read.doc : []
 }
 
 /** The PVE storage id owning `mountpoint`, or undefined (NOTES §3 tagging). */
@@ -436,11 +437,11 @@ export async function collectMountWarnings(
   executor: CommandExecutor,
   opts: { fstabPath: string, storagePath?: string, mdadmConfPath?: string },
 ): Promise<DashboardWarning[]> {
-  const [findmntText, fstabText, pveMountPaths, mdadmConfText] = await Promise.all([
+  const [findmntText, fstabText, pveMountPaths, mdadmConfDoc] = await Promise.all([
     readFindmntTable(executor),
     fstabFile.readAbsentAsEmpty(opts.fstabPath),
     readPveMountPathsStrict(opts.storagePath ?? PVE_STORAGE_CFG),
-    opts.mdadmConfPath ? readMdadmConfText(opts.mdadmConfPath) : Promise.resolve(''),
+    ahrConfDoc(opts.mdadmConfPath),
   ])
   if (findmntText === null)
     throw new Error('the kernel mount table (findmnt) could not be read')
@@ -448,7 +449,7 @@ export async function collectMountWarnings(
   // unreadable storage.cfg cannot say which those are, so it is a failed read.
   if (pveMountPaths === null)
     throw new Error(`PVE's storage configuration (${opts.storagePath ?? PVE_STORAGE_CFG}) could not be read`)
-  const rows = buildBaseInventory(findmntText, fstabText, pveMountPaths, ahrPinnedSpecs(mdadmConfText))
+  const rows = buildBaseInventory(findmntText, fstabText, pveMountPaths, ahrPinnedSpecs(mdadmConfDoc))
   await probeInventoryHealth(executor, rows)
   const entriesByMount = new Map(parseFstab(fstabText).map(e => [e.mountpoint, e]))
   return buildMountWarnings(rows, entriesByMount)
@@ -1898,16 +1899,16 @@ export async function buildMountDetail(
 ): Promise<MountDetail | null> {
   // cr3.mounts INVENTED-STATE-M10: the STRICT table read — unreadable is
   // null and the detail says unknown, never "not currently mounted".
-  const [table, fstabText, pveMountPaths, mdadmConfText] = await Promise.all([
+  const [table, fstabText, pveMountPaths, mdadmConfDoc] = await Promise.all([
     readFindmntTable(executor),
     fstabFile.readAbsentAsEmpty(opts.fstabPath),
     // cr3.mounts follow-up (4): strict — unreadable is null, carried as
     // `pveOwnershipUnknown`, never "not PVE's".
     readPveMountPathsStrict(opts.storagePath ?? PVE_STORAGE_CFG),
-    opts.mdadmConfPath ? readMdadmConfText(opts.mdadmConfPath) : Promise.resolve(''),
+    ahrConfDoc(opts.mdadmConfPath),
   ])
   const findmntText = table ?? ''
-  const rows = buildInventory(table, fstabText, pveMountPaths, ahrPinnedSpecs(mdadmConfText))
+  const rows = buildInventory(table, fstabText, pveMountPaths, ahrPinnedSpecs(mdadmConfDoc))
   const row = rows.find(r => sameConfigPath(r.mountpoint, mountpoint))
   if (!row)
     return null

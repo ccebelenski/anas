@@ -128,11 +128,12 @@ export function ahrSourceClaims(pool: string, vgUuid: string | null | undefined)
 export async function pathSourceClaims(
   executor: CommandExecutor,
   paths: readonly string[],
-  readAhrTopology: (executor: CommandExecutor) => Promise<AhrTopology>,
+  readAhrTopology: (executor: CommandExecutor, mdadmConfPath?: string) => Promise<AhrTopology>,
+  mdadmConfPath?: string,
 ): Promise<SourceClaims> {
   if (paths.length === 0)
     return { claims: [], unlocked: [], unread: [], resolved: new Map() }
-  const facts = await readFilesystemFacts(executor, readAhrTopology)
+  const facts = await readFilesystemFacts(executor, readAhrTopology, mdadmConfPath)
   // cr3.backup M3: resolved through the ONE bounded resolver the source guard
   // uses (a child under `timeout -s KILL`), never node's in-process realpath —
   // a source on a dead hard NFS mount answers "as written" in seconds instead

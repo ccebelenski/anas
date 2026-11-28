@@ -254,6 +254,32 @@ describe('AHR mutation routes — validation & 404s (stock dev mock)', () => {
     assert.ok(mock.calls.some(c => c.command === '/usr/sbin/sgdisk' && c.args[0] === '--zap-all'), 'the disk scrub ran')
   })
 
+  it('DELETE /v1/ahr/:name — a refused mdadm.conf unpin COMPLETES the job and joins its warning (own.11)', async () => {
+    const conf = process.env.ANAS_MDADM_CONF!
+    await writeFile(conf, [
+      '# mdadm.conf',
+      'ARRAY /dev/md/ahr0-r1 metadata=1.2 UUID=8f425218:8811d919:db5d4baa:f414bbac',
+      'ARRAY /dev/md/ahr0-r2 metadata=1.2 UUID=7cf3b711:6f0d9a8b:16467c9c:e6028ee8',
+      'PROGRAM /usr/local/bin/anas-md-event',
+      '',
+    ].join('\n'))
+    // A directory where the recovery copy goes: the unpin refuses to write.
+    await mkdir(`${conf}.bak`)
+    const first = await server.inject({ method: 'DELETE', url: '/v1/ahr/ahr0', headers: IDENTITY_HEADERS })
+    const code = first.headers['x-anas-confirm-code'] as string
+    const second = await server.inject({ method: 'DELETE', url: '/v1/ahr/ahr0', headers: { ...IDENTITY_HEADERS, 'x-anas-confirm': code } })
+    assert.equal(second.statusCode, 202)
+    const job = await waitForJob(server, second.json().job.id)
+    assert.equal(job.status, 'completed', JSON.stringify(job.error))
+    const result = job.result as { destroyed: string, warnings?: string[], mdadmConf?: unknown }
+    assert.equal(result.destroyed, 'ahr0')
+    assert.equal(result.mdadmConf, undefined, 'the internal fact is not part of the job body')
+    assert.ok(
+      result.warnings?.includes(`AHR pool 'ahr0' is destroyed, but its ARRAY pins could not be removed from ${conf} (Could not write the backup ${conf}.bak of ${conf} (EISDIR). Nothing was changed.) — remove the pool's ARRAY lines by hand, then run 'update-initramfs -u'`),
+      JSON.stringify(result.warnings),
+    )
+  })
+
   it('POST /v1/ahr/:name/scrub — 404 unknown; 202 + completing job for ahr0 (no confirm)', async () => {
     const missing = await server.inject({ method: 'POST', url: '/v1/ahr/nope/scrub', headers: IDENTITY_HEADERS })
     assert.equal(missing.statusCode, 404)

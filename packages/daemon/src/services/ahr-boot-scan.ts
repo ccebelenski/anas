@@ -5,10 +5,9 @@ import type { LvmPv } from '../parsers/lvm-report.js'
 import type { GuardSpec } from '../safety/guard.js'
 import type { NamedMdArray } from './ahr-identity.js'
 import type { DiskIdentityCache } from './disk-identity-cache.js'
-import { readFile } from 'node:fs/promises'
 import { mountOptionTokens } from '../parsers/fstab.js'
 import { isLvmReport, parsePvsReport, parseVgsReport, PVS_ARGS, VGS_ARGS } from '../parsers/lvm-report.js'
-import { getProgram, parseMdadmConfDoc } from '../parsers/mdadm-conf.js'
+import { getProgram } from '../parsers/mdadm-conf.js'
 import { MDSTAT_CAT_ARGS, parseMdstat } from '../parsers/mdstat.js'
 import { guardCheck, guarded, GuardRefusalError } from '../safety/guard.js'
 import { IdentityMismatchError } from '../safety/stable-id.js'
@@ -16,11 +15,13 @@ import { cachedVgNames, notifyCacheRecoveryFailed, recoverFailedAhrCache } from 
 import { resumeExpansion } from './ahr-expand-resume.js'
 import { isSubvolLayoutMount, mountAhrPool, readAhrPoolLine } from './ahr-fstab.js'
 import { ahrGuard } from './ahr-guard.js'
-import { isIntentStale, isOwnedArray, normalizeMdUuid, pinnedUuids, poolPvNames, readAhrPoolIdentity, readMdadmConfDoc, readNamedMdArrays, resolveMdadmConfPath } from './ahr-identity.js'
+import { isIntentStale, isOwnedArray, normalizeMdUuid, pinnedUuids, poolPvNames, readAhrPoolIdentity, readMdadmConfDoc, readNamedMdArrays } from './ahr-identity.js'
 import { defaultAhrIntentDir, listIntents, writeIntent } from './ahr-intent.js'
-import { ANAS_MD_EVENT_HOOK, installProgramHook } from './ahr-mdadm-conf.js'
+import { mdadmChangeRefusal } from './ahr-mdadm-conf.js'
 import { AhrTopologyUnreadableError, readAhrPools } from './ahr-topology.js'
 import { fstabFile } from './fstab-file.js'
+import { mdadmFile } from './mdadm-conf-file.js'
+import { ANAS_MD_EVENT_HOOK, mdadmConf } from './mdadm-conf-owner.js'
 import { mountTargetRefusal } from './mounts.js'
 import { pveNotify } from './pve-notify.js'
 import { UDEVADM, UDEVADM_SETTLE_BUDGET_MS, udevSettleArgs } from './udev-settle.js'
@@ -86,7 +87,6 @@ import { UDEVADM, UDEVADM_SETTLE_BUDGET_MS, udevSettleArgs } from './udev-settle
  */
 
 const CAT = '/usr/bin/cat'
-const SYSTEMCTL = '/usr/bin/systemctl'
 const MDADM = '/usr/sbin/mdadm'
 const VGCHANGE = '/usr/sbin/vgchange'
 const PVS = '/usr/sbin/pvs'
@@ -150,6 +150,7 @@ export type MdHookOutcome
     | 'foreign' // another PROGRAM line — never replaced
     | 'opted-out' // ANAS's line is COMMENTED OUT: the operator's deliberate choice
     | 'no-pools' // no AHR pool this daemon identifies as its own
+    | 'conf-absent' // there is no mdadm.conf: nothing to wire, nothing wrong
     | 'unreadable' // the topology or mdadm.conf could not be read: unknown is no reason to edit
     | 'failed' // the edit itself failed (logged; never fails the boot scan)
 
@@ -165,7 +166,7 @@ const COMMENTED_ANAS_HOOK_RE = /^[\t ]*#[\t ]*pro(?:g(?:r(?:am?)?)?)?[\t ]+\/usr
  * The md hook re-wire (cr3, moved here from the installer by the
  * coordinator's decision): the uninstaller removes ANAS's own PROGRAM line
  * (so it never points at a deleted binary); after a reinstall on a node with
- * surviving AHR pools nothing put it back — `installProgramHook` ran only at
+ * surviving AHR pools nothing put it back — the hook was wired only at
  * pool create — and md events for those pools silently stopped reaching ANAS.
  *
  * At daemon start, after the md view is read: when this node has at least
@@ -173,7 +174,7 @@ const COMMENTED_ANAS_HOOK_RE = /^[\t ]*#[\t ]*pro(?:g(?:r(?:am?)?)?)?[\t ]+\/usr
  * — the pinned array UUIDs or the VG's PVs, the one identity rule `readAhrPools`
  * also applies; never a name pattern)
  * and mdadm.conf carries no PROGRAM line, the same surgical, atomic edit pool
- * create makes is made (`installProgramHook`), then `systemctl try-restart
+ * create makes is made (`mdadmConf.installHook`), then `systemctl try-restart
  * mdmonitor.service` so a monitor already running reads it (try-restart: a
  * monitor that is not running is not started). No `update-initramfs`: the
  * initramfs copy of mdadm.conf serves early-boot ASSEMBLY, and the monitor
@@ -184,6 +185,15 @@ const COMMENTED_ANAS_HOOK_RE = /^[\t ]*#[\t ]*pro(?:g(?:r(?:am?)?)?)?[\t ]+\/usr
  * (the operator's opt-out — logged); mdadm.conf or the topology could not be
  * read (unknown is not a reason to edit). Never throws.
  */
+/**
+ * The ONE foreign-program refusal line (own.11): the pre-check finds a foreign
+ * PROGRAM line, and the owner can find one that landed between the pre-check
+ * and the write — both answers are the same sentence, built here once.
+ */
+function foreignProgramLine(program: string): string {
+  return `ahr.boot md-hook=unchanged reason=foreign-program program=${program} — mdadm allows one PROGRAM line and ANAS never replaces one it does not own`
+}
+
 export async function rewireMdHook(
   executor: CommandExecutor,
   opts: {
@@ -205,23 +215,24 @@ export async function rewireMdHook(
     }
     if (opts.ownedArrays.length === 0)
       return 'no-pools'
-    const confPath = resolveMdadmConfPath(opts.mdadmConfPath)
-    let text: string
-    try {
-      text = await readFile(confPath, 'utf8')
-    }
-    catch (err) {
-      log(`ahr.boot md-hook=unchanged reason=conf-unreadable path=${confPath} detail=${err instanceof Error ? err.message : String(err)}`)
+    const confPath = mdadmFile.resolvedPath({ explicit: opts.mdadmConfPath })
+    const conf = await mdadmConf.read(confPath)
+    if (conf.code === 'unreadable') {
+      log(`ahr.boot md-hook=unchanged reason=conf-unreadable path=${confPath} detail=${conf.reason}`)
       return 'unreadable'
     }
-    const program = getProgram(parseMdadmConfDoc(text))
+    if (conf.code === 'absent') {
+      log(`ahr.boot md-hook=unchanged reason=conf-absent path=${confPath} — there is no mdadm.conf to wire`)
+      return 'conf-absent'
+    }
+    const program = getProgram(conf.doc)
     if (program === ANAS_MD_EVENT_HOOK)
       return 'present'
     if (program !== undefined) {
-      log(`ahr.boot md-hook=unchanged reason=foreign-program program=${program} — mdadm allows one PROGRAM line and ANAS never replaces one it does not own`)
+      log(foreignProgramLine(program))
       return 'foreign'
     }
-    if (COMMENTED_ANAS_HOOK_RE.test(text)) {
+    if (COMMENTED_ANAS_HOOK_RE.test(conf.text)) {
       log(`ahr.boot md-hook=unchanged reason=operator-opt-out — ANAS's PROGRAM line is commented out in ${confPath}`)
       return 'opted-out'
     }
@@ -244,19 +255,26 @@ export async function rewireMdHook(
       log(`ahr.boot md-hook=unchanged reason=no-full-stack arrays=${opts.ownedArrays.map(a => `${a.pool}-r${a.band}`).join(',')} — no array is a PV of its pool's volume group`)
       return 'no-pools'
     }
-    await installProgramHook(ANAS_MD_EVENT_HOOK, confPath)
-    // The line is written; a monitor restart that fails is logged with it —
-    // the next mdmonitor start reads the line either way.
-    let restarted: string
-    try {
-      const restart = await executor.exec(SYSTEMCTL, ['try-restart', 'mdmonitor.service'])
-      restarted = restart.exitCode === 0 ? 'ok' : `exit-${restart.exitCode}`
+    // The OWNER writes ANAS's hook and restarts mdmonitor as one change. The
+    // report carries no exit code, so a restart that RAN and failed logs
+    // failed(<message>) rather than exit-N; a command that could not run logs
+    // the same way. The next mdmonitor start reads the line either way.
+    const change = await mdadmConf.installHook(executor, confPath)
+    switch (change.code) {
+      case 'unchanged':
+        return 'present'
+      case 'foreign':
+        log(foreignProgramLine(change.program))
+        return 'foreign'
+      case 'written': {
+        const restarted = change.monitor !== null && !change.monitor.ok ? `failed(${change.monitor.message})` : 'ok'
+        log(`ahr.boot md-hook=installed pools=${pools.join(',')} path=${confPath} mdmonitor-try-restart=${restarted}`)
+        return 'installed'
+      }
+      default:
+        log(`ahr.boot md-hook=failed detail=${mdadmChangeRefusal(change, confPath)}`)
+        return 'failed'
     }
-    catch (err) {
-      restarted = `failed(${err instanceof Error ? err.message : String(err)})`
-    }
-    log(`ahr.boot md-hook=installed pools=${pools.join(',')} path=${confPath} mdmonitor-try-restart=${restarted}`)
-    return 'installed'
   }
   catch (err) {
     log(`ahr.boot md-hook=failed detail=${err instanceof Error ? err.message : String(err)}`)
@@ -448,7 +466,7 @@ export async function ahrBootScan(executor: CommandExecutor, opts: BootScanOptio
   let poolsByName: Map<string, AhrPool> | null = null
   const loadPools = async (): Promise<Map<string, AhrPool>> => {
     if (!poolsByName)
-      poolsByName = new Map((await readAhrPools(executor)).map(p => [p.name, p]))
+      poolsByName = new Map((await readAhrPools(executor, opts.mdadmConfPath)).map(p => [p.name, p]))
     return poolsByName
   }
 
@@ -506,7 +524,7 @@ export async function ahrBootScan(executor: CommandExecutor, opts: BootScanOptio
         await notifyCacheUnchecked(executor, vg, { kind: 'topology', detail })
     }
   }
-  const bootGuard = ahrGuard({ executor, intentDir, iscsiPaths: () => ({}) })
+  const bootGuard = ahrGuard({ executor, intentDir, iscsiPaths: () => ({}), mdadmConfPath: opts.mdadmConfPath })
   for (const pool of cacheCandidates) {
     // An ACTIVE cache target whose `dmsetup status` did not answer carries no
     // verdict (cr4 D-28). Nothing acts on it — and the operator is told the
@@ -533,7 +551,7 @@ export async function ahrBootScan(executor: CommandExecutor, opts: BootScanOptio
           executor,
           { pool: target, reason: cause },
           message => log(`ahr.boot pool=${target.name} rung=cache-recover progress=${message}`),
-          { log },
+          { log, ...(opts.mdadmConfPath !== undefined ? { mdadmConfPath: opts.mdadmConfPath } : {}) },
         )
         // The volume could not activate while the cache metadata was missing, so
         // the pool is almost certainly down: activate it, then mount the pool's
@@ -695,7 +713,7 @@ export async function ahrBootScan(executor: CommandExecutor, opts: BootScanOptio
       outcome = p
         // `confirmed`: the expansion this re-attaches was confirmed when the
         // operator started it, so its job keeps the sentences it had.
-        ? await resumeExpansion({ pool: p, intent: halted, executor, jobQueue: opts.jobQueue!, diskCache: opts.diskCache!, intentDir, identity: BOOT_IDENTITY, confirmed: true })
+        ? await resumeExpansion({ pool: p, intent: halted, executor, jobQueue: opts.jobQueue!, diskCache: opts.diskCache!, intentDir, identity: BOOT_IDENTITY, confirmed: true, ...(opts.mdadmConfPath !== undefined ? { mdadmConfPath: opts.mdadmConfPath } : {}) })
         : { ok: false, reason: 'missing-disk', message: `pool '${pool}' topology could not be read` }
     }
     catch (err) {

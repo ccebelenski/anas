@@ -107,6 +107,7 @@ async function serverWith(executor: MockExecutor): Promise<TestServer> {
     confirmStore: new ConfirmStore(),
     diskIdentityCache: new DiskIdentityCache(executor),
     fstabPath: '/nonexistent/fstab',
+    mdadmConfPath: '/nonexistent/mdadm.conf',
     kernelRelease: '7.0.14-8-pve',
   })
   const server = app as unknown as TestServer
@@ -517,6 +518,7 @@ describe('POST /v1/ahr/:name/repair — a file backing a live LUN (F10)', () => 
       confirmStore: new ConfirmStore(),
       diskIdentityCache: new DiskIdentityCache(executor),
       fstabPath: '/nonexistent/fstab',
+      mdadmConfPath: '/nonexistent/mdadm.conf',
       kernelRelease: '7.0.14-8-pve',
       iscsiPaths: {
         configfsRoot: root,

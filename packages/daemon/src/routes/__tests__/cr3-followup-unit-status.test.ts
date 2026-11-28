@@ -132,6 +132,7 @@ describe('cr3.followup — a unit status systemd could not answer is never "all 
         diskIdentityCache: new DiskIdentityCache(executor),
         smbConfPath: join(root, 'smb.conf'),
         exportsPath: join(root, 'exports'),
+        mdadmConfPath: join(root, 'mdadm.conf'),
         systemdDir: dir,
         fstabPath: join(root, 'fstab'),
         sectionBudgetMs: 5_000,
