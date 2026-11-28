@@ -1806,7 +1806,9 @@ describe('SMB self-service (smbsvc.1 slice 1)', () => {
     // writer's private name (own.5 d): match it by its directory (the config's
     // own) and the writer's temp pattern, not by a fixed name.
     const orig = mock.exec.bind(mock)
+    const seen: string[] = []
     mock.exec = async (command: string, args: string[]) => {
+      seen.push(command)
       if (command === TESTPARM && args[0] === '-s' && args[1]?.startsWith(join(dir!, '.smb.conf.tmp-')))
         return { stdout: '', stderr: 'Unknown parameter encountered: "vfs objects"', exitCode: 1 }
       return orig(command, args)
@@ -1823,5 +1825,6 @@ describe('SMB self-service (smbsvc.1 slice 1)', () => {
     assert.equal(job.status, 'failed')
     assert.match((job.error as { message: string }).message, /smb.conf failed testparm validation — the change was not applied/)
     assert.equal(readFileSync(confPath!, 'utf8'), before, 'the file stands byte-identical')
+    assert.ok(!seen.includes('/usr/bin/systemctl'), 'a rejected candidate never reaches the reload')
   })
 })

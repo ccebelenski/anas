@@ -362,18 +362,50 @@ describe('cr.43 — SMB share verbs re-gate in the job (ruling (j))', () => {
     assert.equal(await readFile(paths.smb, 'utf8'), handSection, 'smb.conf keeps the hand section as it was')
   })
 
-  it('a remove whose stanza loses its path line after the confirm fails NOT_FOUND with the unmanaged sentence — the section keeps its bytes', async () => {
+  it('a remove whose stanza loses its path line after the confirm fails STATE_CHANGED — the section keeps its bytes', async () => {
     await serve()
     const { id, release } = await acceptedBehindFullQueue(remove(SMB))
-    // An operator strips `[media]`'s path line while the job waits: the
-    // section is now one ANAS does not manage, and the remove stands down.
+    // An operator strips `[media]`'s path line while the job waits. own.10
+    // bound the remove to the stanza's revision (the same getter the edit
+    // uses), so recheck sees the moved lines BEFORE the gate and the job
+    // answers the confirmed STATE_CHANGED — it removes nothing and the hand
+    // edit stands. (The unmanaged NOT_FOUND sentence still answers its own
+    // door below.)
     const pathless = rewrite(SMB_CONF, '\tpath = /tank/media\n', '')
     await writeFile(paths.smb, pathless)
     release()
     const job = await finished(id)
     assert.equal(job.status, 'failed')
-    assert.equal(job.error?.code, 'NOT_FOUND', JSON.stringify(job.error))
-    assert.equal(job.error?.message, noPathSentence('media'))
+    assert.equal(job.error?.code, 'STATE_CHANGED', JSON.stringify(job.error))
+    assert.equal(job.error?.message, `SMB share '${SMB}' changed since you confirmed — nothing was done; reload and confirm again`)
+    assert.deepEqual(calls.filter(isMutation), [], 'smbd never reloaded')
+    assert.equal(await readFile(paths.smb, 'utf8'), pathless, 'the edited section keeps its bytes — nothing was removed')
+  })
+
+  it('a remove whose stanza is hand-edited after the confirm fails STATE_CHANGED — nothing removed, the hand edit survives', async () => {
+    await serve()
+    const { id, release } = await acceptedBehindFullQueue(remove(SMB))
+    // Any edit to the stanza between the confirmation and the job answers
+    // STATE_CHANGED (own.10, the ruling for the revision-bound remove).
+    await writeFile(paths.smb, SMB_CONF_HAND_EDITED)
+    release()
+    const job = await finished(id)
+    assert.equal(job.status, 'failed')
+    assert.equal(job.error?.code, 'STATE_CHANGED', JSON.stringify(job.error))
+    assert.equal(job.error?.message, `SMB share '${SMB}' changed since you confirmed — nothing was done; reload and confirm again`)
+    assert.deepEqual(calls.filter(isMutation), [], 'smbd never reloaded')
+    assert.equal(await readFile(paths.smb, 'utf8'), SMB_CONF_HAND_EDITED, 'the stanza survives as the operator left it')
+  })
+
+  it('a remove addressed at a pathless section answers NOT_FOUND with the unmanaged sentence at the door', async () => {
+    // The door answers it before any job: the gate asks `smbSection` (own.5 c)
+    // and a section with no path is not a managed share.
+    await serve()
+    const pathless = rewrite(SMB_CONF, '\tpath = /tank/media\n', '')
+    await writeFile(paths.smb, pathless)
+    const res = await send(remove(SMB))
+    assert.equal(res.statusCode, 404, res.body)
+    assert.equal(res.json().error.message, noPathSentence('media'))
     assert.deepEqual(calls.filter(isMutation), [], 'smbd never reloaded')
     assert.equal(await readFile(paths.smb, 'utf8'), pathless, 'the unmanaged section keeps its bytes')
   })
@@ -462,6 +494,35 @@ describe('cr.43 — SMB share verbs re-gate in the job (ruling (j))', () => {
     assert.equal(grant?.status, 'applied', grant?.message)
     assert.ok(calls.some(isWrite), 'the grant wrote the folder permissions')
     assert.ok((await readFile(paths.smb, 'utf8')).includes('[photos]'), 'the share was created')
+  })
+
+  // own.10 (ruled): the owner writes and reloads as ONE act — when the
+  // reload fails AFTER the write, the written text STAYS, nothing is
+  // restored, the steps after the reload do not run, and the job says what
+  // survived and the command to run. Before this job the failure was the raw
+  // `systemctl reload smbd` text.
+  it('a create whose reload fails keeps the stanza, says what survived, and never runs the grant', async () => {
+    await serve()
+    const executor = (server as unknown as { executor: { exec: (c: string, a: string[], o?: unknown) => Promise<ExecResult> } }).executor
+    const chained = executor.exec.bind(executor)
+    executor.exec = async (command, args, opts) => {
+      if (command === SYSTEMCTL && args[0] === 'reload' && args[1] === 'smbd') {
+        calls.push({ command, args })
+        return { stdout: '', stderr: 'Job for smbd.service failed because the control process exited with error code.\n', exitCode: 1 }
+      }
+      return chained(command, args, opts)
+    }
+    const id = await accepted(create({ name: 'photos', path: PHOTOS_DIR, guestOk: true, grantAccess: {} }))
+    const job = await finished(id)
+    assert.equal(job.status, 'failed')
+    assert.equal(
+      job.error?.message,
+      `SMB share create 'photos' failed — Job for smbd.service failed because the control process exited with error code.; `
+      + `the change is written in ${paths.smb}; smbd has not reloaded it — run 'systemctl reload smbd'; nothing was rolled back; the access grant was not applied`,
+    )
+    assert.ok((await readFile(paths.smb, 'utf8')).includes('[photos]'), 'the written text STAYS — nothing was rolled back')
+    assert.deepEqual(calls.filter(isWrite), [], 'the grant never ran: no setfacl, chmod, chown or find argv')
+    assert.equal(calls.filter(isMutation).length, 1, 'the one reload attempt that failed')
   })
 
   it('a create whose ACL gains an entry while it waits fails STATE_CHANGED — no write argv, no stanza, no reload', async () => {

@@ -6,22 +6,23 @@ import type { SelfServiceKeys, SmbSection } from '../parsers/smb-conf.js'
 import type { ConfirmStore } from '../safety/confirm.js'
 import type { GuardPass, GuardSpec, ObjectView, Refusal } from '../safety/guard.js'
 import type { AccessObject, AccessService, GrantShare } from '../services/access.js'
-import { createHash } from 'node:crypto'
+import type { Decision, GlobalChange, ShareChange } from '../services/smb-conf-owner.js'
 import { CreateSmbShareRequest, isSmbSharePath, ShareName, SMB_SHARE_PATH_MSG, UpdateSmbGlobalConfigRequest, UpdateSmbShareRequest } from '@anas/shared'
-import { addMissingGrantParams, addShare, customVfsRefusal, getShare, hasCustomVfsObjects, parseSmbConf, quotedValidUsersEditRefused, quotedValidUsersMessage, removeShare, serviceLineRanges, smbOtherConfiguration, smbSection, smbSectionKey, smbSectionNameTakenMessage, smbSectionNoPathMessage, updateGlobal, updateShare } from '../parsers/smb-conf.js'
+import { addMissingGrantParams, addShare, customVfsRefusal, getShare, hasCustomVfsObjects, parseSmbConf, quotedValidUsersEditRefused, quotedValidUsersMessage, smbOtherConfiguration, smbSection, smbSectionKey, smbSectionNameTakenMessage, smbSectionNoPathMessage, updateGlobal, updateShare } from '../parsers/smb-conf.js'
 import { parseSmbStatusJson, parseSmbStatusText } from '../parsers/smbstatus.js'
-import { guardCheck, guardConfirm, guarded, GuardRefusalError, reverify, sendRefusal, smbShareClaim } from '../safety/guard.js'
+import { guardCheck, guardConfirm, guarded, GuardRefusalError, reverify, revisionChangedRefusal, sendRefusal, smbShareClaim } from '../safety/guard.js'
 import { createAccessService, SET_ACCESS_PRESENTATION_ONLY, signedAccessRequest } from '../services/access.js'
-import { ConfigConflictError, editConfig } from '../services/config-writer.js'
+import { ConfigFileUnreadableError } from '../services/config-file-owner.js'
+import { ConfigBackupError } from '../services/config-writer.js'
 import { loadPveFootprint } from '../services/pve-footprint.js'
 import { isSambaTemplatedPath, probeSharePath, probeSharePaths, sharePathFields, sharePathVerdictRefusal } from '../services/share-path.js'
 import { enablingSelfService, ensureAhrSnapshotsMount, resolveSelfService, shareAvailableBytes, touchesSelfService } from '../services/share-selfservice.js'
-import { assertSmbConfLoads, smbConfFile } from '../services/smb-conf-file.js'
+import { smbConfFile } from '../services/smb-conf-file.js'
+import { smbShares } from '../services/smb-conf-owner.js'
 import { requireIdentity } from './identity.js'
 import { shareAccessHandlers } from './share-access.js'
 
 const SMBSTATUS = '/usr/bin/smbstatus'
-const SYSTEMCTL = '/usr/bin/systemctl'
 
 export interface SmbShareRouteOptions {
   executor: CommandExecutor
@@ -165,9 +166,9 @@ export async function smbShareRoutes(
   //
   // A vanished update fails the JOB with NOT_FOUND, not success and not a
   // false STATE_CHANGED: reverify checks the revision BEFORE the gates, and a
-  // throwing revision getter is the settled mechanism — so the update spec's
-  // revision throws the gate's own NOT_FOUND when the stanza is gone. (The
-  // route door never reaches it: guardCheck runs the gates first.)
+  // throwing revision getter is the settled mechanism — so the update and
+  // remove specs' revision throws the gate's own NOT_FOUND when the stanza is
+  // gone. (The route door never reaches it: guardCheck runs the gates first.)
 
   interface SmbShareObject { name: string, text: string }
 
@@ -184,22 +185,27 @@ export async function smbShareRoutes(
       ? ({ status: 404, code: 'NOT_FOUND', message: smbSectionNoPathMessage(section.name) })
       : shareNotFound(name)
 
+  /** How every message of this file names a share object (the view's own `what`). */
+  const shareWhat = (name: string): string => `SMB share '${name}'`
+
   /**
-   * sha256 of the stanza's own lines (header through one-before-next) — every
-   * section Samba reads under the name, merged or left unavailable (H1) — or
-   * null when gone.
+   * The revision a share edit binds to (own.10): the OWNER's stanza hash —
+   * one derivation, so a confirm and the owner's `changed` check can never
+   * hash different lines — or the gate's own NOT_FOUND when the stanza is
+   * gone. The update spec and the remove spec bind the same value: a remove
+   * whose section was hand-edited between the confirm and the job answers
+   * STATE_CHANGED and removes nothing (ruled with this job).
    */
-  function stanzaRevision(text: string, name: string): string | null {
-    const ranges = name.toLowerCase() === 'global' ? null : serviceLineRanges(text, name)
-    if (!ranges)
-      return null
-    const lines = text.split('\n')
-    return createHash('sha256').update(ranges.map(r => lines.slice(r.start, r.end).join('\n')).join('\n')).digest('hex')
+  const smbBoundRevision = (name: string) => async (o: SmbShareObject): Promise<string> => {
+    const revision = smbShares.revision(o.text, name)
+    if (revision === null)
+      throw new GuardRefusalError(shareNotFound(name))
+    return revision
   }
 
   function smbShareView(name: string): ObjectView<SmbShareObject> {
     return {
-      what: `SMB share '${name}'`,
+      what: shareWhat(name),
       read: async reads => ({ name, text: await reads.once('smbConf', () => smbConfText()) }),
       id: async () => ({ share: name }),
       unbound: part => part === 'revision'
@@ -224,15 +230,10 @@ export async function smbShareRoutes(
       operation: 'smb.config.set',
       object: {
         ...smbShareView(name),
-        revision: async (o) => {
-          const revision = stanzaRevision(o.text, name)
-          // Vanished between confirmation and job: the job fails with the same
-          // NOT_FOUND the route answers, not with STATE_CHANGED for a line the
-          // request was never computed from.
-          if (revision === null)
-            throw new GuardRefusalError(shareNotFound(name))
-          return revision
-        },
+        // Vanished between confirmation and job: the job fails with the same
+        // NOT_FOUND the route answers, not with STATE_CHANGED for a line the
+        // request was never computed from.
+        revision: smbBoundRevision(name),
       },
       gates: [
         async (o) => {
@@ -258,9 +259,16 @@ export async function smbShareRoutes(
   function smbRemoveGuardSpec(name: string): GuardSpec<SmbShareObject> {
     return {
       operation: 'smb.share.remove',
-      // A remove deletes the whole stanza — nothing survives to bind a
-      // revision to (the mounts precedent); the gate re-answers the 404.
-      object: smbShareView(name),
+      // own.10: the remove binds the SAME revision the edit does — the
+      // stanza the confirm listed is the stanza that gets removed, and a
+      // hand edit of it between the confirm and the job answers STATE_CHANGED
+      // and removes nothing. The gate re-answers the 404; the getter says the
+      // same NOT_FOUND when the stanza is gone (recheck order: gates first at
+      // the route, revision first in the job).
+      object: {
+        ...smbShareView(name),
+        revision: smbBoundRevision(name),
+      },
       gates: [async (o) => {
         const section = smbSection(o.text, name)
         return section.code === 'share' ? null : shareMissingRefusal(section, name)
@@ -275,9 +283,11 @@ export async function smbShareRoutes(
   /**
    * Create's answer for a name slot a section already holds (own.5 c): a
    * managed share keeps the exists sentence; a pathless section names itself
-   * as taken, with the name as it is written.
+   * as taken, with the name as it is written. Takes the plain `SmbSection`
+   * because the owner's `exists` answers with the item's own section (own.10);
+   * `absent` is only the type's shape there — it keeps the exists sentence.
    */
-  const slotTakenRefusal = (section: Exclude<SmbSection, { code: 'absent' }>, name: string): Refusal =>
+  const slotTakenRefusal = (section: SmbSection, name: string): Refusal =>
     section.code === 'no-path'
       ? ({ status: 409, code: 'CONFLICT', message: smbSectionNameTakenMessage(section.name) })
       : shareExists(name)
@@ -300,18 +310,116 @@ export async function smbShareRoutes(
   }
 
   /**
-   * Edit smb.conf under the lock, testparm-validating the candidate first
-   * (smbsvc.1: the gate is the smb.conf owner's — assertSmbConfLoads; a
-   * failure throws inside editConfig's transform, so nothing is ever written
-   * and the previous bytes stand). Resolves whether a write happened
-   * (own.5 d: an edit that changes nothing reloads nothing).
+   * What the write job is settling: which verb ran (said in the reload
+   * failure), the name it addressed, whether the request asked for an access
+   * grant (said when it therefore did not run), and whether the door was
+   * confirm-gated (the STATE_CHANGED sentence's shape).
    */
-  async function editSmbConf(transform: (current: string) => string): Promise<boolean> {
-    return editConfig(smbConfPath, async (current) => {
-      const next = transform(current)
-      await assertSmbConfLoads(executor, smbConfPath, next)
-      return next
-    })
+  interface SettleInfo {
+    verb: 'create' | 'update' | 'remove' | 'global'
+    name: string
+    grant: boolean
+    confirmed: boolean
+  }
+
+  /**
+   * The job error when the write landed but smbd would not take it (own.10,
+   * ruled): the written text STAYS, nothing is restored, and the operator is
+   * told what survived and the command to run. Before this job these failed
+   * with the raw `systemctl reload smbd` text.
+   */
+  function reloadFailure(info: SettleInfo, why: string): string {
+    const head = info.verb === 'global'
+      ? `SMB settings update failed — ${why}`
+      : `SMB share ${info.verb} '${info.name}' failed — ${why}`
+    const survived = info.verb === 'remove'
+      ? `the share is removed from ${smbConfPath}`
+      : `the change is written in ${smbConfPath}`
+    return `${head}; ${survived}; smbd has not reloaded it — run 'systemctl reload smbd'; nothing was rolled back${info.grant ? '; the access grant was not applied' : ''}`
+  }
+
+  /**
+   * What the job says after the smb.conf owner answered a change (own.10):
+   * every sentence here is today's, built from the owner's facts — the owner
+   * answers codes, never a sentence. `null` lets the job continue; the Error
+   * fails it. One function settles both unions: every code a `[global]`
+   * answer can carry (`GlobalChange`) is settled from the same facts here,
+   * and `exists`/`absent` are share-slot facts the global verb never answers.
+   */
+  function settleChange(result: ShareChange<Refusal> | GlobalChange<Refusal>, info: SettleInfo): Error | null {
+    switch (result.code) {
+      case 'written':
+        // The text stays (the ruling at `reloadFailure`); the steps after the
+        // reload do not run, exactly as they did not run today.
+        if (!result.reload.ok)
+          return new Error(reloadFailure(info, result.reload.message))
+        return null
+      // own.5 d: an edit that changed nothing wrote nothing and reloaded nothing.
+      case 'unchanged':
+        return null
+      // The last-moment backstop (the mounts pattern): a section that
+      // appeared while the create waits answers CONFLICT — own.5 c: a
+      // pathless one says its own sentence — and smb.conf keeps its bytes.
+      case 'exists':
+        return new GuardRefusalError(slotTakenRefusal(result.item.section, info.name))
+      // Gone since the reverify read, or no longer a managed share (own.5 c):
+      // the 404 sentence; the section says which the file holds.
+      case 'absent':
+        return new GuardRefusalError(shareMissingRefusal(result.section, info.name))
+      // The quoted-list gate's last-moment twin (own.10: the owner runs the
+      // caller's edit under the writer's lock after its own checks).
+      case 'refused':
+        return new GuardRefusalError(result.refusal)
+      case 'changed':
+        return new GuardRefusalError(revisionChangedRefusal(
+          info.verb === 'global' ? 'SMB global configuration' : shareWhat(info.name),
+          info.confirmed,
+        ))
+      // smbsvc.1's gate: testparm's own output, in the sentence it always said.
+      case 'invalid':
+        return new Error(`smb.conf failed testparm validation — the change was not applied: ${result.reason}`)
+      case 'conflict':
+        return new Error('smb.conf changed on disk during the operation — retry against the current state')
+      case 'backup-failed':
+        return new ConfigBackupError(smbConfPath, result.backup, result.reason)
+      case 'unreadable':
+        return new ConfigFileUnreadableError(result.path, result.reason)
+      // The writer, the gate's temp copy or testparm itself could not run:
+      // the job says that failure's own text, as the thrown error did.
+      case 'write-failed':
+        return new Error(result.reason)
+    }
+  }
+
+  /**
+   * A failed job's result carries no `warnings` field, so when the snapshots
+   * mount warned and the change still failed (own.10 compose), the warning
+   * is appended to the job error's text after `; ` — not lost. The error
+   * keeps its type: a `GuardRefusalError` keeps its refusal code.
+   */
+  function carryWarnings(failed: Error, warnings: string[]): Error {
+    if (warnings.length === 0)
+      return failed
+    failed.message = `${failed.message}; ${warnings.join('; ')}`
+    return failed
+  }
+
+  /**
+   * The share as the file holds it after the change, read from the owner's
+   * answers only: `written.after` is the owner's own read-back (an
+   * `unreadable` or `absent` after is null — today's grant result "could not
+   * be read back after the write"), and an `unchanged` item is the stanza the
+   * file kept under the lock.
+   */
+  function shareAfterChange(result: ShareChange<Refusal>): SmbShare | null {
+    if (result.code === 'written') {
+      if (result.after.code !== 'ok')
+        return null
+      return result.after.item.section.code === 'share' ? result.after.item.section.share : null
+    }
+    if (result.code === 'unchanged' && result.item !== null)
+      return result.item.section.code === 'share' ? result.item.section.share : null
+    return null
   }
 
   /**
@@ -367,13 +475,6 @@ export async function smbShareRoutes(
     return byShare === null ? null : [...byShare.values()].flat()
   }
 
-  /** Reload smbd so the config change takes effect (side effect of the job). */
-  async function reloadSmbd(): Promise<void> {
-    const r = await executor.exec(SYSTEMCTL, ['reload', 'smbd'])
-    if (r.exitCode !== 0)
-      throw new Error(r.stderr.trim() || `systemctl reload smbd exited with code ${r.exitCode}`)
-  }
-
   /** Order-insensitive equality for the interface list (a reorder is a no-op). */
   function sameStringList(a: string[], b: string[]): boolean {
     if (a.length !== b.length)
@@ -412,23 +513,11 @@ export async function smbShareRoutes(
       object: {
         ...smbShareView('global'),
         what: 'SMB global configuration',
-        revision: async (o) => {
-          const ranges = serviceLineRanges(o.text, 'global')
-          const lines = o.text.split('\n')
-          const body = ranges ? ranges.map(r => lines.slice(r.start, r.end).join('\n')).join('\n') : '<no [global]>'
-          return createHash('sha256').update(body).digest('hex')
-        },
+        revision: async o => smbShares.globalRevision(o.text),
       },
       gates: [],
       locks: async () => [smbShareClaim('global')],
     }
-  }
-
-  /** Map a ConfigConflictError raised in a job into a clear job error. */
-  function asJobError(err: unknown): Error {
-    if (err instanceof ConfigConflictError)
-      return new Error(`smb.conf changed on disk during the operation — retry against the current state`)
-    return err instanceof Error ? err : new Error(String(err))
   }
 
   /**
@@ -470,20 +559,21 @@ export async function smbShareRoutes(
    * Run the self-service side of a share mutation inside the job: resolve
    * against fresh state (a refusal here FAILS the job with the same
    * sentence), ensure the AHR `@snapshots` mount BEFORE the stanza lands
-   * (a mount failure must not leave a stanza pointing at nothing), and edit
-   * smb.conf through the composer with the resolved keys. Resolves whether
-   * the smb.conf edit wrote (own.5 d — exactly one editSmbConf runs per
-   * call, on one of the two branches).
+   * (a mount failure must not leave a stanza pointing at nothing), then run
+   * the owner's change with the resolved keys (own.10 — exactly one owner
+   * change runs per call, on one of the two branches). Returns the owner's
+   * answer and the warnings the snapshots mount reported; `change` picks the
+   * verb and its options.
    */
   async function applySelfServiceAndEdit(
-    name: string,
     path: string,
     req: CreateSmbShareRequest | UpdateSmbShareRequest,
-    edit: (current: string, keys: SelfServiceKeys | undefined) => string,
-  ): Promise<{ wrote: boolean, warnings: string[] }> {
+    edit: (current: string, keys: SelfServiceKeys | undefined) => Decision<Refusal>,
+    change: (edit: (current: string) => Decision<Refusal>) => Promise<ShareChange<Refusal>>,
+  ): Promise<{ change: ShareChange<Refusal>, warnings: string[] }> {
     const warnings: string[] = []
     if (!touchesSelfService(req))
-      return { wrote: await editSmbConf(current => edit(current, undefined)), warnings }
+      return { change: await change(current => edit(current, undefined)), warnings }
     const resolution = await resolveSelfService(executor, path, req, { systemdDir })
     if (resolution?.ahrPool) {
       const snapshots = await ensureAhrSnapshotsMount(executor, fstabPath, resolution.ahrPool)
@@ -493,7 +583,7 @@ export async function smbShareRoutes(
       if (snapshots.wrote && !snapshots.reload.ok)
         warnings.push(`The Previous Versions snapshots mount at '${snapshots.mountpoint}' is mounted and its line is written in ${fstabPath}, but systemd did not reload (${snapshots.reload.message}) — run 'systemctl daemon-reload'`)
     }
-    return { wrote: await editSmbConf(current => edit(current, resolution?.keys)), warnings }
+    return { change: await change(current => edit(current, resolution?.keys)), warnings }
   }
 
   /**
@@ -619,7 +709,7 @@ export async function smbShareRoutes(
       // binding change that went unconfirmed at the route asks the clients
       // gate again — clients that connected while the job waited (or a
       // smbstatus that no longer answers) refuse it rather than drop them.
-      guarded(spec, pre, async (o) => {
+      guarded(spec, pre, async (o, ctx) => {
         if (!confirmed && bindingChanges(parseSmbConf(o.text).global, req)) {
           const conns = await allConnections()
           if (conns === null || conns.length > 0) {
@@ -632,16 +722,19 @@ export async function smbShareRoutes(
             })
           }
         }
-        let wrote: boolean
-        try {
-          wrote = await editSmbConf(current => updateGlobal(current, req))
-        }
-        catch (err) {
-          throw asJobError(err)
-        }
-        // own.5 d: an edit that changed nothing reloads nothing.
-        if (wrote)
-          await reloadSmbd()
+        // The owner's sequence (own.10): the bound [global] revision is
+        // re-checked under the writer's lock, the composer's text is the
+        // caller's edit, and smbd reloads only when the writer wrote
+        // (own.5 d: an edit that changed nothing reloads nothing).
+        const result = await smbShares.replaceGlobal<Refusal>(
+          executor,
+          smbConfPath,
+          current => ({ text: updateGlobal(current, req) }),
+          { ifRevision: ctx.bound.revision },
+        )
+        const failed = settleChange(result, { verb: 'global', name: 'global', grant: false, confirmed: ctx.bound.confirmed === true })
+        if (failed !== null)
+          throw failed
         return { updated: 'global' }
       }),
       { locks: pre.locks },
@@ -773,36 +866,28 @@ export async function smbShareRoutes(
         // runs ("nothing was done" means nothing).
         if (grantBinding)
           await reverify(grantBinding.spec, grantBinding.pass.bound)
-        let warnings: string[]
-        try {
-          ({ warnings } = await applySelfServiceAndEdit(
-            req.name,
-            req.path,
-            req,
-            (current, keys) => {
-              // The last-moment backstop (the mounts pattern): between the
-              // reverify read and this transform's own read a [name] section
-              // can still appear — the create refuses with the CONFLICT
-              // sentence (own.5 c: a pathless section says its own) and
-              // smb.conf keeps its bytes.
-              const slot = smbSection(current, req.name)
-              if (slot.code !== 'absent')
-                throw new GuardRefusalError(slotTakenRefusal(slot, req.name))
-              return addShare(current, req, keys)
-            },
-          ))
-        }
-        catch (err) {
-          throw asJobError(err)
-        }
-        // A create always writes (the transform refused CONFLICT unless the
-        // slot was absent, and addShare always adds a stanza), so — unlike
-        // the update jobs (own.5 d) — the reload always runs.
-        await reloadSmbd()
+        // The owner's sequence (own.10): its own slot check under the writer's
+        // lock is the last-moment backstop (the mounts pattern) — a section
+        // that appeared while the create waits answers `exists`, the job
+        // refuses with the CONFLICT sentence (own.5 c: a pathless section
+        // says its own), and smb.conf keeps its bytes. The edit composes the
+        // stanza; the gate reads the candidate; smbd reloads when the writer
+        // wrote — for a create, the stanza always moves, so it always reloads.
+        const { change: result, warnings } = await applySelfServiceAndEdit(
+          req.path,
+          req,
+          (current, keys) => ({ text: addShare(current, req, keys) }),
+          edit => smbShares.create(executor, smbConfPath, req.name, edit),
+        )
+        const failed = settleChange(result, { verb: 'create', name: req.name, grant: req.grantAccess !== undefined, confirmed: ctx.bound.confirmed === true })
+        if (failed !== null)
+          throw carryWarnings(failed, warnings)
         // access.1: the share exists now; the grant (when asked for) runs on
-        // the stanza as written and reports its own outcome.
+        // the stanza as written and reports its own outcome. The stanza is
+        // the owner's own read-back (`written.after`), never this job's bytes;
+        // a read-back that could not see is today's failed grant result.
         if (req.grantAccess) {
-          const created = getShare(await smbConfText(), req.name)
+          const created = shareAfterChange(result)
           const grant = created
             ? await grantFor(created, req.grantAccess, updateProgress, grantBinding?.recursive === true, ctx)
             : { status: 'failed' as const, message: `SMB share '${req.name}' could not be read back after the write`, path: req.path, granted: [], skipped: [], applyToExisting: req.grantAccess.applyToExisting === true }
@@ -892,7 +977,7 @@ export async function smbShareRoutes(
       // here, and the whole job holds the share's lock — a hand edit while the
       // job waited arrives as STATE_CHANGED, a vanished stanza as NOT_FOUND.
       guarded(spec, pre, async (_share, ctx) => {
-        const { updateProgress } = ctx
+        const { updateProgress, bound } = ctx
         // cr.43 step 5: the grant's revision is re-verified FIRST — an ACL
         // that moved while this job waited fails STATE_CHANGED before a line
         // of smb.conf is written and before any setfacl, chown or chmod argv
@@ -902,48 +987,40 @@ export async function smbShareRoutes(
         // access.1: the stanza BEFORE the edit, so the grant runs only when
         // something it answers to actually changed.
         const before = req.grantAccess ? getShare(await smbConfText(), name) : null
-        let wrote: boolean
-        let warnings: string[]
-        try {
-          ({ wrote, warnings } = await applySelfServiceAndEdit(
-            name,
-            // The effective path AGAIN, resolved in the job from fresh state.
-            req.path ?? getShare(await smbConfText(), name)?.path ?? '',
-            req,
-            (current, keys) => {
-              // The last-moment backstop (the mounts pattern): between the
-              // reverify read and this transform's own read the stanza can
-              // still go — the edit then refuses with the 404 sentence
-              // (own.5 c: one that lost its path says its own) and smb.conf
-              // keeps its bytes.
-              const stanza = smbSection(current, name)
-              if (stanza.code !== 'share')
-                throw new GuardRefusalError(shareMissingRefusal(stanza, name))
-              // The quoted-list gate's last-moment twin: a list hand-quoted
-              // after the job's recheck is refused here, on the text about to
-              // be rewritten, never overwritten by the request's list.
-              if (quotedValidUsersEditRefused(current, name, req.validUsers))
-                throw new GuardRefusalError(quotedListRefusal(name))
-              const next = updateShare(current, name, req, keys)
-              // live proof 0.4.3 F2, re-proof RF1: an edit that runs a grant
-              // also writes `inherit acls`, `create mask` and `directory mask`,
-              // each only when the stanza does not set it under any spelling
-              // (an operator's value stands).
-              return editRunsGrant(req.grantAccess, getShare(current, name), getShare(next, name))
-                ? addMissingGrantParams(next, name)
-                : next
-            },
-          ))
-        }
-        catch (err) {
-          throw asJobError(err)
-        }
-        // own.5 d: an edit that changed nothing (the panel re-sent the
-        // current values) reloads nothing.
-        if (wrote)
-          await reloadSmbd()
+        // The owner's sequence (own.10): the bound revision and "is there a
+        // managed share" are re-checked under the writer's lock — gone since
+        // the reverify read answers `absent` with the 404 sentence, a section
+        // that lost its path says its own, a hand edit answers `changed` —
+        // and the caller's edit runs only after those checks.
+        const { change: result, warnings } = await applySelfServiceAndEdit(
+          // The effective path AGAIN, resolved in the job from fresh state.
+          req.path ?? getShare(await smbConfText(), name)?.path ?? '',
+          req,
+          (current, keys) => {
+            // The quoted-list gate's last-moment twin: a list hand-quoted
+            // after the job's recheck is refused here, on the text about to
+            // be rewritten, never overwritten by the request's list.
+            if (quotedValidUsersEditRefused(current, name, req.validUsers))
+              return { refuse: quotedListRefusal(name) }
+            const next = updateShare(current, name, req, keys)
+            // live proof 0.4.3 F2, re-proof RF1: an edit that runs a grant
+            // also writes `inherit acls`, `create mask` and `directory mask`,
+            // each only when the stanza does not set it under any spelling
+            // (an operator's value stands).
+            return { text: editRunsGrant(req.grantAccess, getShare(current, name), getShare(next, name))
+              ? addMissingGrantParams(next, name)
+              : next }
+          },
+          edit => smbShares.replace(executor, smbConfPath, name, edit, { ifRevision: bound.revision }),
+        )
+        const failed = settleChange(result, { verb: 'update', name, grant: req.grantAccess !== undefined, confirmed: bound.confirmed === true })
+        if (failed !== null)
+          throw carryWarnings(failed, warnings)
         if (req.grantAccess) {
-          const after = getShare(await smbConfText(), name)
+          // The share as the file holds it now: the owner's own read-back of
+          // a write, or the item an unchanged answer carried. A read that
+          // could not see keeps today's failed grant result.
+          const after = shareAfterChange(result)
           if (!after)
             return { updated: name, grant: { status: 'failed' as const, message: `SMB share '${name}' could not be read back after the write`, path: req.path ?? before?.path ?? '', granted: [], skipped: [], applyToExisting: req.grantAccess.applyToExisting === true }, ...(warnings.length > 0 ? { warnings } : {}) }
           // An explicit "apply to existing files" is its own reason to run.
@@ -1011,25 +1088,17 @@ export async function smbShareRoutes(
     const job = jobQueue.submit(
       'smb.share.remove',
       { ...identity, params: { share: name } },
-      guarded(spec, pre, async () => {
-        try {
-          await editSmbConf((current) => {
-            // Last-moment backstop: gone since the reverify read, or no
-            // longer a managed share (own.5 c) — refuse with the 404
-            // sentence, the file keeps its bytes.
-            const stanza = smbSection(current, name)
-            if (stanza.code !== 'share')
-              throw new GuardRefusalError(shareMissingRefusal(stanza, name))
-            return removeShare(current, name)
-          })
-        }
-        catch (err) {
-          throw asJobError(err)
-        }
-        // A delete always writes (the transform refused 404 unless the
-        // stanza was there, and removeShare always drops it), so — unlike
-        // the update jobs (own.5 d) — the reload always runs.
-        await reloadSmbd()
+      guarded(spec, pre, async (_share, ctx) => {
+        // The owner's sequence (own.10): its own stanza check under the
+        // writer's lock is the last-moment backstop — gone since the
+        // reverify read, or no longer a managed share (own.5 c), answers
+        // `absent` with the 404 sentence and the file keeps its bytes — the
+        // bound revision refuses a remove of a stanza that was hand-edited
+        // after the confirm, and smbd reloads when the writer wrote.
+        const result = await smbShares.remove(executor, smbConfPath, name, { ifRevision: ctx.bound.revision })
+        const failed = settleChange(result, { verb: 'remove', name, grant: false, confirmed: ctx.bound.confirmed === true })
+        if (failed !== null)
+          throw failed
         return { removed: name }
       }),
       { locks: pre.locks },

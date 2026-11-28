@@ -21,9 +21,9 @@ A file ANAS writes through the config writer has an owner, and every owner is an
 | What does the file hold, and what does a failed read mean? | `read(path)`: `{ code: 'ok', text }`, `{ code: 'absent' }` (the file is not there: ENOENT, ENOTDIR), or `{ code: 'unreadable', path, reason }` |
 | The text, for a caller to whom a missing file is an empty one | `readAbsentAsEmpty(path)`; it throws `ConfigFileUnreadableError` when the file is there and cannot be read, and the server answers that as 503 with its sentence |
 
-The instances: `fstabFile` (`services/fstab-file.ts`), `smbConfFile` (`services/smb-conf-file.ts`, which adds `assertSmbConfLoads`), `exportsFile` (`services/exports-file.ts`). The read rule, the result's vocabulary and the unreadable sentence are written once, in the standard owner. A caller asks the file's own instance and works on what it returns; it never reads the file itself. One table-driven test, `config-file-owners.test.ts`, holds a row of rules per owner.
+The instances: `fstabFile` (`services/fstab-file.ts`), `smbConfFile` (`services/smb-conf-file.ts`, which adds `smbConfCandidateLoads`), `exportsFile` (`services/exports-file.ts`). The read rule, the result's vocabulary and the unreadable sentence are written once, in the standard owner. A caller asks the file's own instance and works on what it returns; it never reads the file itself. One table-driven test, `config-file-owners.test.ts`, holds a row of rules per owner.
 
-Not yet covered, known: `/etc/samba/smb.conf` is still edited by its route through the config writer; `/etc/mdadm/mdadm.conf` is written through the config writer and has no owner yet; several callers still read the fstab and exports text through the file owner and ask the parser themselves.
+Not yet covered, known: `/etc/mdadm/mdadm.conf` is written through the config writer and has no owner yet; several callers still read the fstab and exports text through the file owner and ask the parser themselves.
 
 ### /etc/fstab
 
@@ -63,7 +63,9 @@ The config writer, for every file it writes: `editConfig` backs the existing fil
 | Which file is it, and what does it mean when it is missing or cannot be read? | `smbConfFile` in `services/smb-conf-file.ts` (the standard owner) |
 | Where is the writer's backup of the file? | `smbConfFile.backupPath` |
 | What does the text say, and how is the text changed? | `parsers/smb-conf.ts` |
-| Is a candidate text safe for Samba to load? | `assertSmbConfLoads` in `services/smb-conf-file.ts` (`testparm -s` on a private temp beside the file) |
+| Is a candidate text safe for Samba to load? | `smbConfCandidateLoads` in `services/smb-conf-file.ts` (`testparm -s` on a private temp beside the file; it answers, it does not throw) |
+| Which shares does the file hold, and what revision is a change to a section bound to? | `smbShares.list`, `get`, `revision` and `globalRevision` in `services/smb-conf-owner.ts` |
+| Who adds, replaces or removes a share, changes `[global]`, checks the candidate with `testparm` and reloads `smbd`? | `smbShares.create`, `replace`, `remove`, `replaceGlobal` in `services/smb-conf-owner.ts` |
 | What does the file load besides itself? | `smbOtherConfiguration` in `parsers/smb-conf.ts` (reported, never followed) |
 | What is a section name: a managed share, a section without a path, or nothing? | `smbSection` in `parsers/smb-conf.ts` |
 | How is a config file written safely? | `editConfig` in `services/config-writer.ts` |
@@ -73,7 +75,10 @@ Rules for everything else in the daemon:
 - Read the file through `smbConfFile.read` (three answers) or `smbConfFile.readAbsentAsEmpty` (an absent file reads as empty; an unreadable one throws `ConfigFileUnreadableError`, which a door answers as 503 with its sentence).
 - Pick its path only through the owner's resolver. The daemon and the recycle timer share it.
 - An absent file is an empty one: a node without Samba configures no shares. Only a file that is there and cannot be read is a failed read. The recycle timer purges nothing and succeeds on an absent file, and fails on an unreadable one.
-- Write only through `editConfig`. The writer's own read of the file before it writes is the writer's question and does not go through the file owner.
+- Change the file only through `smbShares` (the one caller of `editConfig` for this file). What a share's stanza contains is the route's own text edit (self-service keys, grant parameters, the quoted-list refusal), handed to the owner and run on the text the writer holds under its lock, after the owner's own checks (the name is free, the section is there, the revision matches). The owner then checks the candidate with `testparm`, writes, reloads `smbd`, and answers one code (`written`, `unchanged`, `exists`, `absent`, `changed`, `refused`, `invalid`, `conflict`, `backup-failed`, `write-failed`, `unreadable`); `[global]` has its own answer with no share item in it. The owner never throws.
+- A candidate `testparm` rejects is never written. A change that would move no bytes is a success: no `testparm`, no write, no reload. A reload of `smbd` that fails after the write keeps the text; the job says what was written and to run `systemctl reload smbd`.
+- An update, a remove and a `[global]` change are bound to the section's revision, checked again under the writer's lock.
+- The writer's own read of the file before it writes is the writer's question and does not go through the file owner.
 - The owner reads the main file only. What Samba loads through `include` is not read (own.5 (b) says so on the screen; `docs/design/shares.md`).
 
 Enforced by the smb.conf row of `config-file-owners.test.ts`, which fails the suite when production code outside the owner names the node's path, reads `SMB_CONF_PATH`, or hands a variable named for the smb.conf path to a bare `readFile`, `readFileSync` or `readConfig`. It cannot see the file reached through a differently named variable, a read call split across lines, a path built by joining pieces, or a question composed on the parser's result; those are found by review.
