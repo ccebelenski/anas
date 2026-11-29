@@ -398,6 +398,63 @@ describe('AHR expansion routes (Epic 11.6)', () => {
     })
   })
 
+  /**
+   * cr5 C1 — band r1 of `tank` has lost more members than a RAID5 runs on (the
+   * kernel's `broken` word, captured). Every verb that would add a disk is
+   * refused AT THE ROUTE with the one sentence: before a confirm code is
+   * minted and before an intent is written.
+   */
+  describe('a band past its redundancy refuses every disk-adding verb at the route (cr5 C1)', () => {
+    const MDSTAT_BROKEN = MDSTAT_BASE.replace(
+      /md127 : active raid5 sds1\[2\] sdr1\[1\] sdq1\[0\]\n[^\n]*\n/,
+      'md127 : broken raid5 sds1[2] sdr1[1](F)\n      4190208 blocks super 1.2 level 5, 512k chunk, algorithm 2 [3/1] [__U]\n',
+    )
+    const LOST = /array tank-r1 has lost more members than it can rebuild from \(1 of 3 in sync\)\. A disk added to it now is not rebuilt/
+
+    it('the fixture carries the broken band', () => {
+      assert.notEqual(MDSTAT_BROKEN, MDSTAT_BASE)
+    })
+
+    it('replace: 409 with the sentence, no confirm code, no intent left behind', async () => {
+      await build({ mdstat: MDSTAT_BROKEN })
+      const res = await server.inject({ method: 'POST', url: `/v1/ahr/tank/disk/${Y}/replace`, headers: IDENTITY_HEADERS, payload: { newDiskId: W } })
+      assert.equal(res.statusCode, 409, res.body)
+      assert.match(res.json().error.message, /^Cannot replace a disk: /)
+      assert.match(res.json().error.message, LOST)
+      assert.equal(res.headers['x-anas-confirm-code'], undefined)
+      assert.equal(await readIntent('tank', dir), null, 'a refused replace never strands an intent in front of the Re-add')
+      assert.deepEqual(mutatingCalls(executor), [])
+    })
+
+    it('resume of a halted expansion: 409 with the sentence, no confirm code', async () => {
+      await build({ mdstat: MDSTAT_BROKEN })
+      await writeIntent('tank', mkIntent('halted'), { dir })
+      const res = await server.inject({ method: 'POST', url: '/v1/ahr/tank/expand/resume', headers: IDENTITY_HEADERS })
+      assert.equal(res.statusCode, 409, res.body)
+      assert.match(res.json().error.message, /^Cannot resume the expansion: /)
+      assert.match(res.json().error.message, LOST)
+      assert.equal(res.headers['x-anas-confirm-code'], undefined)
+    })
+
+    it('expand: the same sentence, never "replace/rebuild first"', async () => {
+      await build({ mdstat: MDSTAT_BROKEN })
+      const res = await server.inject({ method: 'POST', url: '/v1/ahr/tank/expand', headers: IDENTITY_HEADERS, payload: { addDisks: [W] } })
+      assert.equal(res.statusCode, 409, res.body)
+      assert.match(res.json().error.message, /^Cannot expand: /)
+      assert.match(res.json().error.message, LOST)
+      assert.ok(!res.json().error.message.includes('replace/rebuild first'))
+    })
+
+    it('re-add: 409 with the sentence, nothing run', async () => {
+      await build({ mdstat: MDSTAT_BROKEN })
+      const res = await server.inject({ method: 'POST', url: `/v1/ahr/tank/disk/${X}/readd`, headers: IDENTITY_HEADERS })
+      assert.equal(res.statusCode, 409, res.body)
+      assert.match(res.json().error.message, /^Cannot re-add a disk: /)
+      assert.match(res.json().error.message, LOST)
+      assert.deepEqual(mutatingCalls(executor), [])
+    })
+  })
+
   describe('POST /v1/ahr/:name/expand', () => {
     it('REFUSES a degraded pool with a plain 409 (no confirm bypass)', async () => {
       await build({ mdstat: MDSTAT_DEGRADED })
@@ -1091,6 +1148,17 @@ describe('cr.38 session B — expand, resume, replace and readd re-gate in the j
     tankDegrades()
     await refusedInJob(id, release, 'CONFLICT', /^Cannot expand: array tank-r1 is degraded/)
     assert.equal(await intentState(), 'halted')
+  })
+
+  it('cr5 C1: a band fails between the confirm and the job — the band-lost sentence in the job, the intent halted, and the halt notice never calls the pool usable (review 3 finding 2)', async () => {
+    const { id, release } = await confirmBehindFullQueue(EXPAND)
+    executor.prependFixture({ command: '/usr/bin/cat', args: [...MDSTAT_CAT_ARGS], result: { stdout: MDSTAT_BASE.replace(/md127 : active raid5 sds1\[2\] sdr1\[1\] sdq1\[0\]\n[^\n]*\n/, 'md127 : broken raid5 sds1[2] sdr1[1](F)\n      4190208 blocks super 1.2 level 5, 512k chunk, algorithm 2 [3/1] [__U]\n'), stderr: '', exitCode: 0 } })
+    await refusedInJob(id, release, 'CONFLICT', /^Cannot expand: array tank-r1 has lost more members than it can rebuild from \(1 of 3 in sync\)/)
+    assert.equal(await intentState(), 'halted')
+    const notices = executor.calls.filter(c => c.command === '/usr/bin/perl').map(c => c.args.slice(2).join(' | '))
+    const halt = notices.find(n => n.includes('AHR expansion halted: tank')) ?? ''
+    assert.match(halt, /The expansion is halted and the pool is NOT usable as it stands: recover the array first, then Resume or Abandon the expansion\.$/, notices.join(' || '))
+    assert.ok(!halt.includes('(usable)'))
   })
 
   it('expand: the pool destroyed and re-created under its name between the confirm and the job — IDENTITY_MISMATCH, nothing written', async () => {

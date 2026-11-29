@@ -9,7 +9,7 @@ import { AhrSpareRequest, DiskId, isComposableDisk, PoolName } from '@anas/share
 import { guardCheck, guardConfirm, guarded, sendRefusal } from '../safety/guard.js'
 import { inventoryUnreadableRefusal, isDiskStatusUnknown } from '../services/ahr-disk-recheck.js'
 import { projectExistingBands } from '../services/ahr-expand-exec.js'
-import { ahrGuard } from '../services/ahr-guard.js'
+import { ahrGuard, bandLostRefusal } from '../services/ahr-guard.js'
 import { fmtBytes } from '../services/ahr-layout.js'
 import { attachSpare, removeSpare, spareCoverage, spareShortfallMessage } from '../services/ahr-spare.js'
 import { collectDisks } from './disks.js'
@@ -107,6 +107,8 @@ export async function ahrSpareRoutes(server: FastifyInstance, opts: AhrSpareRout
       gates: [
         guard.confGate,
         spareIntentGate,
+        // cr5 C1: md starts rebuilding onto a spare at once.
+        async pool => bandLostRefusal(pool, 'add a spare'),
         async (pool) => {
           const already = pool.disks.find(d => d.id === diskId)
           return already

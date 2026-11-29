@@ -13,7 +13,8 @@ import { btrfsUsageArgs, parseBtrfsUsage } from '../parsers/btrfs-usage.js'
 import { parseFindmnt } from '../parsers/findmnt.js'
 import { LVS_ARGS, parseLvsReport, parsePvsReport, parseVgsReport, PVS_ARGS, VGS_ARGS } from '../parsers/lvm-report.js'
 import { matchAhrArrayName, mdadmDetailExportArgs, parseMdadmDetailExport } from '../parsers/mdadm-detail.js'
-import { MDSTAT_CAT_ARGS, parseMdstat } from '../parsers/mdstat.js'
+import { mdCannotRebuild, MDSTAT_CAT_ARGS, parseMdstat } from '../parsers/mdstat.js'
+import { BAND_LOST_HALT_TAIL, bandLostDuringWaitMessage, bandLostRefusalMessage } from './ahr-band-lost.js'
 import { LVM_MIXED_BLOCK_ARGS } from './ahr-exec.js'
 import { ahrDataOffsetArg, ahrDataOffsetBytes, planDiskPartitions } from './ahr-geometry.js'
 import { classifyRetiredPartitionWithReason, examineMember, mayZapRetiredDisk, readAhrPoolIdentity, requirePoolVg, retiredDiskKeptSentence } from './ahr-identity.js'
@@ -620,6 +621,12 @@ async function waitForArrayIdle(executor: CommandExecutor, ctx: WaitContext): Pr
         + `restores it; Resume the expansion afterwards.`,
       )
     }
+    // cr5 C1: a band that fails WHILE it is watched is never progress and
+    // never idle — md can print a frozen recovery line for it, or none at all
+    // with every slot `U` (captured), and the caller would wait for ever or
+    // report redundancy restored.
+    if (mdCannotRebuild(md))
+      throw new Error(bandLostDuringWaitMessage(ctx.label, mdCounts(md)))
     const degraded = (md.raidDevices !== null && md.activeDevices !== null && md.activeDevices < md.raidDevices)
       || md.members.some(m => m.faulty)
     if (degraded && md.sync && !ctx.degradedNotified.has(ctx.kernelName)) {
@@ -1252,6 +1259,20 @@ function dmName(vg: string, lv: string): string {
   return `${vg.replaceAll('-', '--')}-${lv.replaceAll('-', '--')}`
 }
 
+/** Is a band of the pool past its redundancy right now? `unreadable` when the md read failed. */
+async function poolHasLostBand(executor: CommandExecutor, poolName: string, mdadmConfPath?: string): Promise<'lost' | 'none' | 'unreadable'> {
+  try {
+    const arrays = await resolveAhrArrays(executor, poolName, mdadmConfPath)
+    // A pool always has a band: an empty map is a read that could not see.
+    if (arrays.size === 0)
+      return 'unreadable'
+    return [...arrays.values()].some(a => mdCannotRebuild(a.md)) ? 'lost' : 'none'
+  }
+  catch {
+    return 'unreadable'
+  }
+}
+
 /**
  * Halt bookkeeping shared by the expansion and replace drivers — and, since
  * cr.38, by a job the guard refused before its first step (the intent it was
@@ -1263,14 +1284,24 @@ export async function haltWithFailure(
   intentDir: string,
   layer: string,
   message: string,
+  mdadmConfPath?: string,
 ): Promise<void> {
   await writeIntent(input.pool.name, { ...input.intent, state: 'halted' }, { dir: intentDir })
+  // cr5 C1: the tail is decided by the FACT, asked now — whichever door
+  // raised the halt (a wait loop, a step's re-check, the first re-check), a
+  // pool with a failed band is never called usable. A read that could not see
+  // claims neither.
+  const lost = await poolHasLostBand(executor, input.pool.name, mdadmConfPath)
+  const tail = lost === 'lost'
+    ? BAND_LOST_HALT_TAIL
+    : lost === 'none'
+      ? `the pool remains at its current (usable) layout. Fix the cause and Resume (recompute-and-continue), or Abandon the expansion.`
+      : `Fix the cause and Resume (recompute-and-continue), or Abandon the expansion.`
   await pveNotify(
     executor,
     'error',
     `AHR expansion halted: ${input.pool.name}`,
-    `${layer} failed: ${message} — the pool remains at its current (usable) layout. `
-    + `Fix the cause and Resume (recompute-and-continue), or Abandon the expansion.`,
+    `${layer} failed: ${message} — ${tail}`,
   )
 }
 
@@ -1361,7 +1392,7 @@ export async function executeExpansion(
 
   const steps = input.plan.steps.map(s => ({ ...s }))
   const halt = async (layer: string, message: string, failedStep?: AhrExpansionStep, cause?: unknown): Promise<ExpansionOutcome> => {
-    await haltWithFailure(executor, input, intentDir, layer, message)
+    await haltWithFailure(executor, input, intentDir, layer, message, opts.mdadmConfPath)
     return { ok: false, steps, failedStep, error: message, ...(cause !== undefined ? { cause } : {}) }
   }
 
@@ -1562,7 +1593,7 @@ export async function executeReplace(
   catch (err) {
     const message = err instanceof Error ? err.message : String(err)
     log(`ahr.replace pool=${pool.name} status=failed error=${message}`)
-    await haltWithFailure(executor, input, intentDir, `disk replace (${oldDiskId} → ${newDiskId})`, message)
+    await haltWithFailure(executor, input, intentDir, `disk replace (${oldDiskId} → ${newDiskId})`, message, opts.mdadmConfPath)
     return { ok: false, steps: input.plan.steps.map(s => ({ ...s })), error: message, cause: err }
   }
 
@@ -1650,6 +1681,8 @@ async function waitForReplaceDone(executor: CommandExecutor, ctx: ReplaceWaitCon
       throw new Error(`array ${ctx.label} (${ctx.kernelName}) disappeared from /proc/mdstat during the replace`)
     if (!md.active)
       throw new Error(`array ${ctx.label} went INACTIVE during the replace — daemon boot recovery (GT-8 ladder) is required before resuming`)
+    if (mdCannotRebuild(md))
+      throw new Error(bandLostDuringWaitMessage(ctx.label, mdCounts(md)))
     if (md.sync) {
       const speed = md.sync.speedKibPerSec !== null ? `${(md.sync.speedKibPerSec / 1024).toFixed(1)} MiB/s` : 'speed n/a'
       const eta = md.sync.finishMinutes !== null ? `ETA ${Math.ceil(md.sync.finishMinutes)} min` : 'ETA n/a'
@@ -1673,6 +1706,16 @@ async function waitForReplaceDone(executor: CommandExecutor, ctx: ReplaceWaitCon
 }
 
 // ---- Re-add (story 11.9: the returned-disk verb) ---------------------------
+
+/** md's `[n/m]` in the shape the band-lost sentences take. */
+function mdCounts(md: MdstatArray): { activeDevices?: number, raidDevices?: number } {
+  return { ...(md.activeDevices !== null ? { activeDevices: md.activeDevices } : {}), ...(md.raidDevices !== null ? { raidDevices: md.raidDevices } : {}) }
+}
+
+/** The Re-add's refusal for a band that cannot rebuild a member (the shared sentence, from md's own counts). */
+function readdBandLost(poolName: string, band: number, md: MdstatArray): string {
+  return bandLostRefusalMessage('re-add a disk', `${poolName}-r${band}`, mdCounts(md))
+}
 
 /** The md array UUID a slice's superblock names (`mdadm --examine`), or null. */
 async function sliceArrayUuid(executor: CommandExecutor, partPath: string): Promise<string | null> {
@@ -1743,6 +1786,14 @@ export async function executeReadd(
     )
   }
 
+  // cr5 C1: BEFORE the first md act, on every band of the pool — a member
+  // re-added to an array that cannot rebuild it is accepted by mdadm (exit 0)
+  // and md records what it cannot rebuild as unreadable (ground truth
+  // 2026-11-28). One failed band refuses the whole re-add: no partial rejoin.
+  const lostBand = [...arrays.entries()].find(([, array]) => mdCannotRebuild(array.md))
+  if (lostBand)
+    throw new Error(readdBandLost(pool.name, lostBand[0], lostBand[1].md))
+
   const results: ReaddBandResult[] = []
   const degradedNotified = new Set<string>()
   for (const first of candidates) {
@@ -1764,6 +1815,10 @@ export async function executeReadd(
         log(`ahr.readd pool=${pool.name} band=${c.band} status=already-member`)
         continue
       }
+      // The band as it is NOW (the previous band's recovery took hours): a
+      // second member lost meanwhile ends the re-add before this band's act.
+      if (mdCannotRebuild(now.md))
+        throw new Error(readdBandLost(pool.name, c.band, now.md))
       c = { ...c, array: now }
     }
     // Clear the stale faulty slot or `--re-add` is refused (and 11.9's

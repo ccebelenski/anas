@@ -11,7 +11,7 @@ import { guarded } from '../safety/guard.js'
 import { inventoryUnreadableMessage, isDiskStatusUnknown } from './ahr-disk-recheck.js'
 import { executeExpansion, executeReplace, haltWithFailure, projectExistingBands, pvCatchUpSteps, readDiskTree, syncCompletionSteps, syncingAhrBands, underSizedPvBands } from './ahr-expand-exec.js'
 import { matchPartitionLabel } from './ahr-geometry.js'
-import { ahrGuard, expansionStateRefusal, poolArrayUuids } from './ahr-guard.js'
+import { ahrGuard, bandLostRefusal, expansionStateRefusal, poolArrayUuids } from './ahr-guard.js'
 import { classifyPartition, readAhrPoolIdentity } from './ahr-identity.js'
 import { AhrIntentConflictError, readIntent, writeIntent } from './ahr-intent.js'
 import { AhrPlanError, existingLayoutUsableBytes, planExpansion } from './ahr-layout.js'
@@ -319,6 +319,8 @@ export function expansionGuard(
       : null
   }
   const stateGate: Gate<ExpansionObject> = async o => expansionStateRefusal(o)
+  const bandLostVerb = operation === 'ahr.replace' ? 'replace a disk' : 'resume the expansion'
+  const bandLostGate: Gate<ExpansionObject> = async o => bandLostRefusal(o, bandLostVerb)
 
   const disks = [...intent.approvedDisks, ...(replace ? [replace.oldDiskId] : [])]
   const spec: GuardSpec<ExpansionObject> = {
@@ -337,7 +339,10 @@ export function expansionGuard(
     // expansion whose mdadm.conf broke while it waited fails with S-refuse
     // before its next act (the halted-intent machinery then leaves it
     // resumable, exactly as the other refusals here do).
-    gates: operation === 'ahr.expand' ? [guard.confGate, stateGate, composableGate] : [guard.confGate, composableGate],
+    // cr5 C1: no member of the family adds a disk to a band that cannot
+    // rebuild one — the Resume and the Replace included, which carry no state
+    // gate of their own.
+    gates: operation === 'ahr.expand' ? [guard.confGate, stateGate, composableGate] : [guard.confGate, bandLostGate, composableGate],
     locks: async (o, bound) => guard.claims(o, bound, 'exclusive', { disks }),
   }
   // The confirm happened on the ROUTE's bound; this job door rebuilds its
@@ -365,12 +370,12 @@ export function expansionGuard(
  * but only while the file still holds THIS intent, still running: one
  * abandoned, halted or replaced meanwhile is somebody else's to keep.
  */
-async function haltUnstarted(executor: CommandExecutor, intentDir: string, pool: AhrPool, intent: AhrExpansionIntent, err: unknown): Promise<void> {
+async function haltUnstarted(executor: CommandExecutor, intentDir: string, pool: AhrPool, intent: AhrExpansionIntent, err: unknown, mdadmConfPath?: string): Promise<void> {
   const current = await readIntent(pool.name, intentDir)
   if (current?.id !== intent.id || current.state !== 'running')
     return
   const message = err instanceof Error ? err.message : String(err)
-  await haltWithFailure(executor, { pool, intent: current }, intentDir, 'the re-check before the first step', message)
+  await haltWithFailure(executor, { pool, intent: current }, intentDir, 'the re-check before the first step', message, mdadmConfPath)
 }
 
 /**
@@ -424,7 +429,7 @@ export function submitExpansion(
     }
     catch (err) {
       if (!started)
-        await haltUnstarted(executor, intentDir, pool, intent, err)
+        await haltUnstarted(executor, intentDir, pool, intent, err, mdadmConfPath)
       throw err
     }
   }, { locks: pass.locks, lane: 'long' })

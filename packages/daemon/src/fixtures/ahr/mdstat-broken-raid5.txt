@@ -1,0 +1,6 @@
+Personalities : [raid0] [raid1] [raid4] [raid5] [raid6] [raid10] [linear] 
+md127 : broken raid5 sdd[3](F) sdb[0]
+      524288 blocks super 1.2 level 5, 512k chunk, algorithm 2 [3/1] [U__]
+      bitmap: 1/1 pages [4KB], 65536KB chunk
+
+unused devices: <none>

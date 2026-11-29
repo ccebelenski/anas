@@ -64,6 +64,15 @@ export interface MdstatArray {
   kernelName: string
   /** false = `inactive` (GT-8: udev's conservative degraded-reshape assembly). */
   active: boolean
+  /**
+   * The kernel's own word for an array that has lost more members than its
+   * level can run without: `mdNNN : broken raid5 ...` (captured 2026-11-28,
+   * kernel 7.0). A broken array is STARTED (`active` stays true): its
+   * personality, members and counts print as usual, and after members are
+   * re-added every slot can read `U` while the word stays — so this flag, never
+   * the slot string, is the evidence.
+   */
+  broken: boolean
   /** `(read-only)` or `(auto-read-only)` marker present. */
   readOnly: boolean
   /** Specifically `(auto-read-only)` — normal until first write (GT-9). */
@@ -87,8 +96,11 @@ export interface MdstatArray {
   syncPending: boolean
 }
 
-/** `mdNNN : active|inactive [(...)] ...` header. */
-const HEADER_RE = /^(md\d+)\s*:\s*(active|inactive)\b(.*)$/
+/** `mdNNN : active|inactive|broken [(...)] ...` header. */
+const HEADER_RE = /^(md\d+)\s*:\s*(active|inactive|broken)\b(.*)$/
+
+/** Any array header, known word or not. */
+const UNKNOWN_HEADER_RE = /^md\d+\s*:/
 
 /** `sdc1[1]`, `sdb1[0](F)`, `sdg1[7](R)` — device + number + flag list. */
 const MEMBER_RE = /^([^\s[]+)\[(\d+)\]((?:\([A-Z]\))*)$/
@@ -116,7 +128,8 @@ export function parseMdstat(text: string): MdstatArray[] {
     if (header) {
       current = {
         kernelName: header[1],
-        active: header[2] === 'active',
+        active: header[2] !== 'inactive',
+        broken: header[2] === 'broken',
         readOnly: false,
         autoReadOnly: false,
         personality: null,
@@ -159,6 +172,13 @@ export function parseMdstat(text: string): MdstatArray[] {
       }
       continue
     }
+    // A `mdNNN :` line this rule does not know (a future kernel word) starts
+    // an array that is NOT read: its lines must never land on the array before
+    // it (a broken array's `[3/1]` once overwrote its neighbour's counts).
+    if (UNKNOWN_HEADER_RE.test(rawLine)) {
+      current = null
+      continue
+    }
 
     if (!current)
       continue
@@ -198,4 +218,67 @@ export function parseMdstat(text: string): MdstatArray[] {
   }
 
   return arrays
+}
+
+/** Members a level keeps running without, from mdstat's personality; null = not a level this rule knows. */
+function lossTolerance(md: MdstatArray): number | null {
+  switch (md.personality) {
+    case 'raid1': return md.raidDevices === null ? null : md.raidDevices - 1
+    case 'raid4':
+    case 'raid5': return 1
+    case 'raid6': return 2
+    default: return null
+  }
+}
+
+/**
+ * Can this array NOT rebuild a member — has it lost more than its level can
+ * run without? THE one answer (cr5 C1): the kernel's own `broken` word, or
+ * fewer slots in sync than the level needs. Ground truth 2026-11-28: a member
+ * added or re-added to such an array is accepted by mdadm (exit 0) and is not
+ * rebuilt; md records what it cannot rebuild as bad blocks. An array whose
+ * counts or level this cannot read answers false: never a failure verdict
+ * manufactured from evidence it does not have.
+ */
+export function mdCannotRebuild(md: MdstatArray): boolean {
+  if (md.broken)
+    return true
+  const tolerance = lossTolerance(md)
+  if (tolerance === null || md.raidDevices === null || md.activeDevices === null)
+    return false
+  return md.raidDevices - md.activeDevices > tolerance
+}
+
+/**
+ * Does mdstat show that a member was being rebuilt on this failed array, or
+ * was added to it since? (Reviews 2 and 3.) The proven hand recovery holds
+ * only while nothing was added: after an add md "recovers" without sources,
+ * records bad blocks, and the added member carries the array's CURRENT event
+ * count — "highest event count" would pick it. Evidence, any one (case J and
+ * the shapes derived from it): a sync line on an array that cannot rebuild; a
+ * member listed without `(F)` beyond the slots in sync (a spare counts: md
+ * rebuilds onto a spare at once); a `broken` array whose counts are back
+ * within what the level tolerates (a member was marked in sync after the
+ * failure). FAIL CLOSED: counts this cannot read answer true, so a read that
+ * could not see never offers the recovery. It CANNOT see every case (a member
+ * added and lost again leaves no trace here), which is why the advisory states
+ * the condition in words as well.
+ */
+export function mdMemberAddedOrRebuilding(md: MdstatArray): boolean {
+  if (!mdCannotRebuild(md))
+    return false
+  if (md.sync !== null)
+    return true
+  if (md.activeDevices === null || md.raidDevices === null)
+    return true
+  if (md.members.filter(m => !m.faulty).length > md.activeDevices)
+    return true
+  // A broken MIRROR keeps its last member counted in sync by design (captured
+  // 2026-11-29: `broken raid1 sdb[0] [2/1] [U_]`, nothing added), so "counts
+  // back within tolerance" says nothing there; an added mirror shows through
+  // the listed-member rule above.
+  if (md.personality === 'raid1')
+    return false
+  const tolerance = lossTolerance(md)
+  return md.broken && (tolerance === null || md.raidDevices - md.activeDevices <= tolerance)
 }

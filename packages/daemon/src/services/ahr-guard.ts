@@ -8,6 +8,7 @@ import type { IscsiPaths } from './iscsi.js'
 import type { MdadmDocRead } from './mdadm-conf-owner.js'
 import { currentLane } from '../executor/deadline.js'
 import { ahrPoolClaims, diskClaim } from '../safety/guard.js'
+import { bandLostRefusalMessage } from './ahr-band-lost.js'
 import { ahrConfChangeRefusal } from './ahr-conf-unreadable.js'
 import { readPoolIntent } from './ahr-intent.js'
 import { AHR_FINDMNT_ARGS, readAhrPools } from './ahr-topology.js'
@@ -87,6 +88,20 @@ export async function ahrConfUnreadableRefusal(mdadmConfPath?: string): Promise<
   return confRefusalFrom(await mdadmConf.read(mdadmFile.resolvedPath({ explicit: mdadmConfPath })))
 }
 
+/**
+ * No verb adds a disk to a band that cannot rebuild a member (cr5 C1): Re-add,
+ * Replace, an expansion and its Resume, and a spare (md starts rebuilding onto
+ * a spare at once). The state is the topology's `failed` (`mdCannotRebuild`);
+ * this is its ONE turn into a refusal, at the route and again in the job.
+ * `verb` completes "Cannot ...": "re-add a disk", "add a spare".
+ */
+export function bandLostRefusal(pool: Pick<AhrPool, 'name' | 'arrays'>, verb: string): Refusal | null {
+  const lost = pool.arrays.find(a => a.state === 'failed')
+  return lost
+    ? { status: 409, code: 'CONFLICT', message: bandLostRefusalMessage(verb, `${pool.name}-r${lost.band}`, lost) }
+    : null
+}
+
 /** The pool's array UUIDs, sorted — part of every AHR verb's bound identity. */
 export function poolArrayUuids(pool: Pick<AhrPool, 'arrays'>): string[] {
   return pool.arrays.map(a => a.uuid ?? `unknown:${a.band}`).sort()
@@ -101,6 +116,11 @@ export function poolArrayUuids(pool: Pick<AhrPool, 'arrays'>): string[] {
  * no confirm bypass.
  */
 export function expansionStateRefusal(pool: Pick<AhrPool, 'name' | 'state' | 'arrays'>): Refusal | null {
+  // cr5 C1: a band past its redundancy answers its own sentence at both doors
+  // — never "replace/rebuild first", the act that sentence forbids.
+  const lost = bandLostRefusal(pool, 'expand')
+  if (lost)
+    return lost
   const badArray = pool.arrays.find(a => a.state === 'degraded' || a.state === 'inactive' || a.state === 'failed')
   if (!badArray && pool.state !== 'offline' && pool.state !== 'failed' && pool.state !== 'readonly' && pool.state !== 'unknown')
     return null

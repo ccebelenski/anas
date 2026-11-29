@@ -1455,6 +1455,45 @@ unused devices: <none>
       ])
     })
 
+    it('cr5 C1: the band fails during the replace copy (no sync line, the outgoing member faulty): halted, never "complete"', async () => {
+      // Without the band-lost check the wait returns here (the old member reads
+      // faulty), the residual plan is empty, and the replace clears the intent
+      // and announces completion on a band that has failed.
+      const BROKEN = MDSTAT_REPLACE_DONE.replace('md127 : active raid5 sdv1[3] sds1[2] sdr1[1] sdq1[0](F)', 'md127 : broken raid5 sdv1[3] sds1[2] sdr1[1](F) sdq1[0](F)').replace('[3/3] [UUU]', '[3/1] [__U]')
+      assert.notEqual(BROKEN, MDSTAT_REPLACE_DONE)
+      const executor = world({ mdstat: [MDSTAT_BASE, BROKEN] })
+      executor.addFixture({ command: LSBLK, args: diskLsblkArgs(`/dev/disk/by-id/${N}`), result: { stdout: diskJson('sdv', SIZE_2G, [{ name: 'sdv1', size: B1_CLAMPED_2G, label: 'tank-d4-b1' }]), stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: MDADM, result: { stdout: '', stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: SGDISK, result: { stdout: '', stderr: '', exitCode: 0 } })
+      const intent = mkIntent([N, Y, Z], { trigger: 'replace-disk', replacedDisk: X, replacementDisk: N })
+      await writeIntent('tank', intent, { dir })
+      const outcome = await executeReplace(executor, { pool: mkPool(), intent, plan: mkPlan([B1, B2], []), oldDiskId: X, newDiskId: N }, () => {}, { intentDir: dir, pollIntervalMs: 1, log: () => {} })
+      assert.equal(outcome.ok, false)
+      assert.match(outcome.error ?? '', /^array tank-r1 lost more members than it can rebuild from while ANAS waited on it \(1 of 3 in sync\)/)
+      assert.equal((await readIntent('tank', dir))?.state, 'halted', 'the intent is halted, never cleared')
+      const notices = executor.calls.filter(c => c.command === PERL).map(c => c.args.slice(2).join(' | '))
+      assert.equal(notices.length, 1, notices.join(' || '))
+      assert.match(notices[0], /^error \| AHR expansion halted: tank \| /)
+      assert.match(notices[0], /The expansion is halted and the pool is NOT usable as it stands: recover the array first, then Resume or Abandon the expansion\.$/)
+      assert.ok(!notices[0].includes('(usable)'))
+    })
+
+    it('cr5 C1: the band fails during an expansion\'s reshape wait: halted with the band-lost notice, nothing more run', { timeout: 20_000 }, async () => {
+      const BROKEN_MID_RESHAPE = MDSTAT_RESHAPING.replace(/md127 : [^\n]*\n[^\n]*\n/, 'md127 : broken raid5 sdt1[3] sds1[2] sdr1[1](F) sdq1[0](F)\n      4190208 blocks super 1.2 level 5, 512k chunk, algorithm 2 [4/2] [__UU]\n')
+      assert.notEqual(BROKEN_MID_RESHAPE, MDSTAT_RESHAPING)
+      const executor = world({ mdstat: [MDSTAT_RESHAPING, MDSTAT_RESHAPING, BROKEN_MID_RESHAPE] })
+      const intent = mkIntent([X, Y, Z, W])
+      await writeIntent('tank', intent, { dir })
+      const outcome = await executeExpansion(executor, { pool: mkPool(), intent, plan: mkPlan([B1_GROWN, B2], [{ kind: 'reshape-wait', target: 'md/tank-r1' }, { kind: 'pv-resize', target: 'md/tank-r1' }]) }, () => {}, { intentDir: dir, pollIntervalMs: 1, log: () => {} })
+      assert.equal(outcome.ok, false)
+      assert.match(outcome.error ?? '', /lost more members than it can rebuild from while ANAS waited on it/)
+      assert.equal((await readIntent('tank', dir))?.state, 'halted')
+      assert.deepEqual(mutatingCalls(executor), [], 'the pv-resize after the wait never runs')
+      const notices = executor.calls.filter(c => c.command === PERL).map(c => c.args.slice(2).join(' | '))
+      assert.ok(notices.some(n => n.endsWith('The expansion is halted and the pool is NOT usable as it stands: recover the array first, then Resume or Abandon the expansion.')), notices.join(' || '))
+      assert.ok(!notices.some(n => n.includes('(usable)')))
+    })
+
     it('cr.38: a refusal at a band\'s reguard halts the replace before its --add — the refusal is the cause', async () => {
       // md finishes the copy at once if it is ever issued, so a run that skips
       // the refusal ends (and fails the assertions) instead of waiting forever.

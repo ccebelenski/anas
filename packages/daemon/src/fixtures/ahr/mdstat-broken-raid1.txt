@@ -1,0 +1,6 @@
+Personalities : [raid0] [raid1] [raid4] [raid5] [raid6] [raid10] [linear] 
+md127 : broken (auto-read-only) raid1 sdb[0]
+      262144 blocks super 1.2 [2/1] [U_]
+      bitmap: 1/1 pages [4KB], 65536KB chunk
+
+unused devices: <none>

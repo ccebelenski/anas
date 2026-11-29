@@ -7,6 +7,7 @@ import type { DiskIdentityCache } from '../services/disk-identity-cache.js'
 import { AhrCacheEventRequest, AttachAhrCacheRequest, isComposableDisk, PoolName } from '@anas/shared'
 import { dmCacheHealth, DMSETUP_BIN, dmsetupStatusArgs, parseDmsetupStatus } from '../parsers/dmsetup.js'
 import { guardCheck, guarded, sendRefusal } from '../safety/guard.js'
+import { bandLostPoolClosedMessage } from '../services/ahr-band-lost.js'
 import { attachAhrCache, cacheDeviceVerdict, detachAhrCache, notifyCacheHeldByConf, notifyCacheRecoveryFailed, recoverFailedAhrCache } from '../services/ahr-cache.js'
 import { inventoryUnreadableRefusal, isDiskStatusUnknown } from '../services/ahr-disk-recheck.js'
 import { ahrGuard } from '../services/ahr-guard.js'
@@ -263,9 +264,16 @@ export async function ahrCacheRoutes(server: FastifyInstance, opts: AhrCacheRout
         // A pool whose volume is not assembled has nothing to put a cache in
         // front of, and `lvconvert` would fail on an inactive LV after the
         // disks were already sliced.
-        async pool => pool.state === 'offline' || pool.state === 'failed'
-          ? { status: 409, code: 'CONFLICT', message: `AHR pool '${pool.name}' is ${pool.state}: its volume is not assembled, so there is nothing to cache. See the Hybrid RAID view` }
-          : null,
+        async (pool) => {
+          // cr5 C1: `failed` is also a band past its redundancy — the volume
+          // is assembled then, and the true reason is the array.
+          const lost = pool.arrays.find(a => a.state === 'failed')
+          if (lost)
+            return { status: 409, code: 'CONFLICT', message: bandLostPoolClosedMessage('attach a cache', `${pool.name}-r${lost.band}`) }
+          return pool.state === 'offline' || pool.state === 'failed'
+            ? { status: 409, code: 'CONFLICT', message: `AHR pool '${pool.name}' is ${pool.state}: its volume is not assembled, so there is nothing to cache. See the Hybrid RAID view` }
+            : null
+        },
         // cr3 (handed, 12c): an attach changes the VG — never on a pool whose
         // state could not be decided (the mount table could not be read).
         async pool => pool.state === 'unknown'

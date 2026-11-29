@@ -2222,8 +2222,10 @@
                 ? ''
                 : (!absentish
                     ? t('This pool already has a read cache — detach it first')
-                    : (state === 'offline' || state === 'failed')
-                        ? t('The pool\'s volume is not assembled — there is nothing to cache')
+                    : state === 'failed'
+                        ? t('The pool has failed — recover it before attaching a cache')
+                        : state === 'offline'
+                            ? t('The pool\'s volume is not assembled — there is nothing to cache')
                         : state === 'unknown' ? t(STATE_UNKNOWN_REASON) : ''));
         }
         // Detach is live for TWO shapes (the route's own test): a live cache

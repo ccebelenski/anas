@@ -14,7 +14,7 @@ import { executeReadd } from '../services/ahr-expand-exec.js'
 // The §5.3 recompute-and-continue core is shared with the daemon boot scan
 // (services/ahr-boot-scan.ts) — ONE implementation, no drift (single source).
 import { computePlan, resolveApproved, resumeExpansion, submitExpansion } from '../services/ahr-expand-resume.js'
-import { ahrConfUnreadableRefusal, ahrGuard, expansionStateRefusal } from '../services/ahr-guard.js'
+import { ahrConfUnreadableRefusal, ahrGuard, bandLostRefusal, expansionStateRefusal } from '../services/ahr-guard.js'
 import { poolIntentIdentity } from '../services/ahr-identity.js'
 import { AhrIntentConflictError, clearIntent, readPoolIntent, writeIntent } from '../services/ahr-intent.js'
 import { AhrPlanError, expansionGain, fmtBytes, fmtKnownBytes } from '../services/ahr-layout.js'
@@ -446,6 +446,11 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
     if (!pool)
       return
     const intent = (await readPoolIntent(pool, intentDir)).intent
+    // cr5 C1: refused HERE, before a confirm code is minted for a verb the job
+    // would refuse.
+    const lostAtResume = intent?.state === 'halted' ? bandLostRefusal(pool, 'resume the expansion') : null
+    if (lostAtResume)
+      return sendRefusal(reply, lostAtResume)
     if (!intent || intent.state !== 'halted') {
       reply.code(409)
       return { error: { code: 'CONFLICT', message: intent
@@ -616,6 +621,12 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
       return
     if (await refuseExistingIntent(pool, reply))
       return
+    // cr5 C1: refused before the confirm and before the intent is written — a
+    // replace the job refuses would leave a halted intent that then blocks the
+    // Re-add the recovery ends with.
+    const lostAtReplace = bandLostRefusal(pool, 'replace a disk')
+    if (lostAtReplace)
+      return sendRefusal(reply, lostAtReplace)
 
     const replace: AhrReplacePair = { oldDiskId: oldParsed.data, newDiskId: bodyParsed.data.newDiskId }
     // prepareExpand validates membership + availability and runs the §2.5
@@ -714,6 +725,7 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
       gates: [
         guard.confGate,
         guard.intentGate('Resume or Abandon it first; a member rejoin is never interleaved with an expansion'),
+        async pool => bandLostRefusal(pool, 're-add a disk'),
         async pool => pool.arrays.some(a => a.sync?.action === 'reshape')
           ? { status: 409, code: 'CONFLICT', message: `pool '${pool.name}' is reshaping — wait for the reshape to finish before re-adding a member` }
           : null,

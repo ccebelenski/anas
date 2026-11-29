@@ -8,7 +8,7 @@ import type { DiskIdentityCache } from './disk-identity-cache.js'
 import { mountOptionTokens } from '../parsers/fstab.js'
 import { isLvmReport, parsePvsReport, parseVgsReport, PVS_ARGS, VGS_ARGS } from '../parsers/lvm-report.js'
 import { getProgram } from '../parsers/mdadm-conf.js'
-import { MDSTAT_CAT_ARGS, parseMdstat } from '../parsers/mdstat.js'
+import { mdCannotRebuild, MDSTAT_CAT_ARGS, parseMdstat } from '../parsers/mdstat.js'
 import { guardCheck, guarded, GuardRefusalError } from '../safety/guard.js'
 import { IdentityMismatchError } from '../safety/stable-id.js'
 import { cachedVgNames, notifyCacheHeldByConf, notifyCacheRecoveryFailed, recoverFailedAhrCache } from './ahr-cache.js'
@@ -382,7 +382,7 @@ export async function ahrBootScan(executor: CommandExecutor, opts: BootScanOptio
     // not healthy. An active reshaping/auto-read-only array is healthy.
     const countDegraded = md.raidDevices !== null && md.activeDevices !== null && md.activeDevices < md.raidDevices
     const faulted = md.members.some(m => m.faulty)
-    noteArrayHealth(named.pool, md.active && !countDegraded && !faulted)
+    noteArrayHealth(named.pool, md.active && !countDegraded && !faulted && !mdCannotRebuild(md))
 
     if (!md.active && md.members.length > 0 && md.members.every(m => m.spare)) {
       // (a) GT-8: inactive, all-spares. Drive the verified ladder — but only

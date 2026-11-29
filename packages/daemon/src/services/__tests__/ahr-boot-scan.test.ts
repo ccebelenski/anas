@@ -618,3 +618,35 @@ describe('ahr-boot-scan re-attach (issue #1 — healthy interrupted reshape)', (
     assert.equal(submitted.length, 0, 'GT-8 recovery path is an operator verb, never auto-driven')
   })
 })
+
+/**
+ * cr5 C1 (review 1 finding 8): the scan's own health test counted slots and
+ * `(F)` marks, so a broken band whose members were added back — every slot
+ * `U` under the kernel's `broken` word (captured) — read healthy and a running
+ * expansion was re-attached onto it.
+ */
+describe('ahr-boot-scan — a broken band is never healthy (cr5 C1)', () => {
+  let dir: string
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'anas-boot-broken-'))
+    await pinConf(dir)
+  })
+  afterEach(async () => {
+    delete process.env.ANAS_MDADM_CONF
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  it('a running expansion over a broken [3/3] band is halted, never re-attached, and no md command runs', async () => {
+    const broken = TANK_MDSTAT_CLEAN.replace('md127 : active raid5', 'md127 : broken raid5')
+    assert.notEqual(broken, TANK_MDSTAT_CLEAN)
+    const executor = buildTankExecutor(broken)
+    const { submitted, queue } = stubJobQueue()
+    await writeIntent('tank', mkTankIntent('running', [TX, TY, TZ]), { dir })
+    const report = await ahrBootScan(executor, { intentDir: dir, log: () => {}, jobQueue: queue, diskCache: new DiskIdentityCache(executor) })
+    assert.deepEqual(report.reattached, [])
+    assert.deepEqual(report.haltedIntents, ['tank'])
+    assert.equal(submitted.length, 0, 'no re-attach job is submitted')
+    assert.equal((await readIntent('tank', dir))?.state, 'halted')
+    assert.deepEqual(executor.calls.filter(c => c.command === MDADM && c.args[0] !== '--detail'), [])
+  })
+})

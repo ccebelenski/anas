@@ -27,6 +27,8 @@ import { dmsetupStatusArgs, parseDmsetupStatus } from '../parsers/dmsetup.js'
 import { optionsReadOnly, parseFindmnt, parseFindmntTable } from '../parsers/findmnt.js'
 import { isLvmReport, lvIsActive, lvIsCacheTarget, LVS_ARGS, parseLvsReport, parsePvsReport, parseVgsReport, PVS_ARGS, VGS_ARGS } from '../parsers/lvm-report.js'
 import { matchAhrArrayName } from '../parsers/mdadm-detail.js'
+import { mdCannotRebuild, mdMemberAddedOrRebuilding } from '../parsers/mdstat.js'
+import { bandLostAdvisory, bandLostCardClause } from './ahr-band-lost.js'
 import { buildAhrCacheState, cacheFailedAdvisory, foreignVgPvAdvisory } from './ahr-cache-state.js'
 import { isSubvolLayoutMount } from './ahr-fstab.js'
 import { matchPartitionLabel } from './ahr-geometry.js'
@@ -515,6 +517,11 @@ function syncTargetIndex(md: MdstatArray): number | null {
 function arrayState(md: MdstatArray): ArrayState {
   if (!md.active)
     return 'inactive'
+  // cr5 C1: past its redundancy the band is FAILED, whatever else the lines
+  // say — a broken array can print a `recovery` it has no sources for, and
+  // every slot as `U` after members were re-added (captured 2026-11-28).
+  if (mdCannotRebuild(md))
+    return 'failed'
   if (md.sync?.action === 'recovery')
     return 'recovering'
   // A sync the kernel has QUEUED behind another array's (they share physical
@@ -1019,6 +1026,9 @@ async function buildAhrTopology(
       else if (state === 'degraded') {
         advisories.push(`array ${poolName}-r${entry.band} is degraded — replace the failed disk before a second failure`)
       }
+      else if (state === 'failed') {
+        advisories.push(bandLostAdvisory(poolName, entry.band, { activeDevices: entry.mdstat.activeDevices ?? undefined, raidDevices: entry.mdstat.raidDevices ?? undefined }, mdMemberAddedOrRebuilding(entry.mdstat)))
+      }
 
       const sync: AhrArraySync | undefined = entry.mdstat.sync
         ? {
@@ -1053,6 +1063,7 @@ async function buildAhrTopology(
         // md's own slot count (cr3): the rows above include spares, replace
         // targets and failed members, so they are never the slot count.
         ...(entry.mdstat.raidDevices !== null && entry.mdstat.raidDevices > 0 ? { raidDevices: entry.mdstat.raidDevices } : {}),
+        ...(entry.mdstat.activeDevices !== null ? { activeDevices: entry.mdstat.activeDevices } : {}),
       }
     })
 
@@ -1341,11 +1352,16 @@ async function buildAhrTopology(
     let state: AhrPoolState
     if (!vg || !lv)
       state = 'failed'
+    // cr5 C1: a band past its redundancy. The volume is assembled and may be
+    // mounted, but what sits on that band cannot be read — data is MISSING,
+    // which is `failed`, never the reduced-redundancy `degraded`.
+    else if (arrays.some(a => a.state === 'failed'))
+      state = 'failed'
     // Total unavailability OUTRANKS every other verdict below it: a pool that
     // serves nothing must not wear a reduced-redundancy (`degraded`), an
     // in-progress (`building`/`expanding`/`rebuilding`/`scrubbing`) or a
     // still-readable (`readonly`) badge. Only `failed` — the LVM layer gone
-    // outright — ranks above it.
+    // outright, or a band past its redundancy (cr5 C1) — ranks above it.
     else if (offline)
       state = 'offline'
     // INVENTED-STATE-H3: read-only is unknown — every verdict below this
@@ -1620,7 +1636,10 @@ export function buildAhrWarnings(pools: AhrPool[]): DashboardWarning[] {
     }
     else if (pool.state === 'failed') {
       level = 'critical'
-      clauses.push('has FAILED — its LVM/filesystem layer is missing or inactive; see the Hybrid RAID view')
+      const lost = pool.arrays.filter(a => a.state === 'failed').map(a => `${pool.name}-r${a.band}`)
+      clauses.push(lost.length > 0
+        ? bandLostCardClause(lost)
+        : 'has FAILED — its LVM/filesystem layer is missing or inactive; see the Hybrid RAID view')
     }
     else if (pool.state === 'readonly') {
       level = 'critical'

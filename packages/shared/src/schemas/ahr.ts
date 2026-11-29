@@ -245,6 +245,12 @@ export const AhrArray = z.object({
    * mdstat carries no `[n/m]` (an inactive array) or on an older daemon.
    */
   raidDevices: z.number().int().positive().optional(),
+  /**
+   * md's own count of the slots IN SYNC — the `m` of mdstat's `[n/m]`. With
+   * `raidDevices` it is what a `failed` array's sentences count from (cr5 C1).
+   * Absent when mdstat carries no `[n/m]` or on an older daemon.
+   */
+  activeDevices: z.number().int().nonnegative().optional(),
 })
 export type AhrArray = z.infer<typeof AhrArray>
 

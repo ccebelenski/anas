@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { parseMdstat } from '../mdstat.js'
+import { mdCannotRebuild, mdMemberAddedOrRebuilding, parseMdstat } from '../mdstat.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const fixturesDir = join(__dirname, '../../fixtures/ahr')
@@ -126,5 +126,88 @@ describe('parseMdstat', () => {
   it('is total: garbage and empty input yield an empty list', () => {
     assert.deepEqual(parseMdstat(''), [])
     assert.deepEqual(parseMdstat('not mdstat at all\nnope'), [])
+  })
+})
+
+/**
+ * cr5 C1 (whole-codebase review 2026-11-28, node ground truth the same night).
+ * A RAID5 that loses a second member reads `broken` in /proc/mdstat (kernel
+ * 7.0, mdadm 4.4) — a word the header rule did not know, so the array was not
+ * parsed at all. Every text here is a CAPTURE (fixtures/ahr/mdstat-broken.PROVENANCE.md).
+ */
+describe('parseMdstat — an array the kernel calls broken', () => {
+  for (const [file, members, counts] of [
+    ['mdstat-broken-raid5.txt', ['sdd', 'sdb'], [3, 1]],
+    ['mdstat-broken-auto-read-only.txt', ['sdb'], [3, 1]],
+    ['mdstat-broken-after-readd.txt', ['sdc', 'sdb'], [3, 1]],
+    ['mdstat-broken-all-readded.txt', ['sdd', 'sdc', 'sdb'], [3, 3]],
+  ] as const) {
+    it(`${file}: parsed, started, and marked broken`, () => {
+      const arrays = parseMdstat(loadFixture(file))
+      assert.equal(arrays.length, 1)
+      const md = arrays[0]
+      assert.equal(md.kernelName, 'md127')
+      assert.equal(md.broken, true)
+      assert.equal(md.active, true, 'a broken array is a started array')
+      assert.equal(md.personality, 'raid5')
+      assert.deepEqual(md.members.map(m => m.device), [...members])
+      assert.deepEqual([md.raidDevices, md.activeDevices], [...counts])
+      assert.equal(mdCannotRebuild(md), true, 'the kernel word alone decides: every slot reading U changes nothing')
+    })
+  }
+
+  it('the auto-read-only marker is still read beside the broken word', () => {
+    const md = parseMdstat(loadFixture('mdstat-broken-auto-read-only.txt'))[0]
+    assert.equal(md.autoReadOnly, true)
+  })
+
+  it('an array the kernel has not marked is judged by its level: in sync members against what the level can lose', () => {
+    const one = (line: string, status: string) => parseMdstat(`md9 : ${line}\n      100 blocks super 1.2 ${status}\n`)[0]
+    assert.equal(one('active raid5 sdc1[2] sdb1[1](F) sda1[0]', '[3/2] [U_U]').broken, false)
+    assert.equal(mdCannotRebuild(one('active raid5 sdc1[2] sdb1[1](F) sda1[0]', '[3/2] [U_U]')), false, 'raid5 minus one rebuilds')
+    assert.equal(mdCannotRebuild(one('active raid5 sdc1[2] sdb1[1](F) sda1[0](F)', '[3/1] [__U]')), true, 'raid5 minus two cannot')
+    assert.equal(mdCannotRebuild(one('active raid6 sdd1[3] sdc1[2] sdb1[1](F) sda1[0](F)', '[4/2] [__UU]')), false, 'raid6 minus two rebuilds')
+    assert.equal(mdCannotRebuild(one('active raid6 sdd1[3] sdc1[2](F) sdb1[1](F) sda1[0](F)', '[4/1] [___U]')), true)
+    assert.equal(mdCannotRebuild(one('active raid1 sdb1[1](F) sda1[0]', '[2/1] [U_]')), false, 'a mirror rebuilds from one member')
+    assert.equal(mdCannotRebuild(one('active raid1 sdb1[1](F) sda1[0](F)', '[2/0] [__]')), true)
+    assert.equal(mdCannotRebuild(parseMdstat(loadFixture('mdstat-clean.txt'))[0]), false)
+  })
+
+  it('an array header with a word this parser does not know is not read, and its lines never land on the array before it (review finding 11)', () => {
+    const text = 'md9 : active raid5 sdc1[2] sdb1[1] sda1[0]\n      100 blocks super 1.2 [3/3] [UUU]\n\nmd8 : frozen raid5 sdf1[2] sde1[1](F)\n      100 blocks super 1.2 [3/1] [__U]\n'
+    const arrays = parseMdstat(text)
+    assert.deepEqual(arrays.map(a => a.kernelName), ['md9'])
+    assert.deepEqual([arrays[0].raidDevices, arrays[0].activeDevices, arrays[0].statusFlags], [3, 3, 'UUU'])
+  })
+
+  it('whether a member was added after the failure is read from the captured shapes (review 2 finding A)', () => {
+    const added = (file: string) => mdMemberAddedOrRebuilding(parseMdstat(loadFixture(file))[0])
+    assert.equal(added('mdstat-broken-raid5.txt'), false, 'two lost, nothing added')
+    assert.equal(added('mdstat-broken-auto-read-only.txt'), false)
+    assert.equal(added('mdstat-broken-after-readd.txt'), true, 'a recovery line on an array that cannot rebuild')
+    assert.equal(added('mdstat-broken-all-readded.txt'), true, 'every slot U under the broken word')
+    assert.equal(added('mdstat-clean.txt'), false, 'never said of an array that can rebuild')
+  })
+
+  it('the shapes the third review derived: within tolerance under the broken word, a spare listed, counts unreadable (all fail closed)', () => {
+    const one = (line: string, status: string) => parseMdstat(`md9 : ${line}\n      100 blocks super 1.2 ${status}\n`)[0]
+    // The stale member's sourceless recovery finished, the other disk not back yet.
+    assert.equal(mdMemberAddedOrRebuilding(one('broken raid5 sdc[1] sdb[0]', '[3/2] [UU_]')), true)
+    assert.equal(mdMemberAddedOrRebuilding(one('broken raid6 sdd[3] sdc[1] sdb[0]', '[5/3] [UUU__]')), true)
+    // An added member md lists as a spare.
+    assert.equal(mdMemberAddedOrRebuilding(one('broken raid5 sdc[3](S) sdb[0]', '[3/1] [U__]')), true)
+    // Counts this cannot read: never "nothing added".
+    assert.equal(mdMemberAddedOrRebuilding(parseMdstat('md9 : broken raid5 sdb[0]\n')[0]), true)
+    // Nothing added, RAID6 three lost.
+    assert.equal(mdMemberAddedOrRebuilding(one('broken raid6 sdc[1] sdb[0]', '[5/2] [UU___]')), false)
+  })
+
+  it('a mirror that lost both members, nothing added (captured): failed, and never read as "a member was added" (review 4 finding 1)', () => {
+    const md = parseMdstat(loadFixture('mdstat-broken-raid1.txt'))[0]
+    assert.deepEqual([md.broken, md.personality, md.raidDevices, md.activeDevices], [true, 'raid1', 2, 1])
+    assert.equal(mdCannotRebuild(md), true)
+    assert.equal(mdMemberAddedOrRebuilding(md), false)
+    // A mirror re-added to it shows through the listed members.
+    assert.equal(mdMemberAddedOrRebuilding(parseMdstat('md9 : broken raid1 sdc[1] sdb[0]\n      100 blocks super 1.2 [2/1] [U_]\n')[0]), true)
   })
 })
