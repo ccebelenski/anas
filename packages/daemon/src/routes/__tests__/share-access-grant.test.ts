@@ -4,15 +4,17 @@ import type { ExecResult } from '../../executor/types.js'
 import type { WalkRun } from './real-path-echo.js'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { materializeConfigfsManifest } from '../../fixtures/configfs-manifest.js'
+import { mockFixtures } from '../../fixtures/loader.js'
 import { zfsListArgs } from '../../parsers/zfs-list.js'
 import { createServer as createDevServer } from '../../server.js'
 import { createAccessService, PINNED_DIR, sharePrincipals } from '../../services/access.js'
+import { sharePathProbeArgs } from '../../services/share-path.js'
 import { grantRelevantChange } from '../shares-smb.js'
 import { echoRealPaths, pinnedPaths, walkRuns } from './real-path-echo.js'
 
@@ -120,7 +122,7 @@ describe('access.1 — the share-path grant', () => {
   })
 
   /** A mock server over a temp smb.conf, recording every command; stubs answer first. */
-  function start(stubs: Stub[] = [], conf = BASE_CONF, storageCfg?: string): { calls: Call[] } {
+  function start(stubs: Stub[] = [], conf = BASE_CONF, storageCfg?: string): { calls: Call[], mock: MockExecutor } {
     dir = mkdtempSync(join(tmpdir(), 'anas-share-grant-'))
     confPath = join(dir, 'smb.conf')
     writeFileSync(confPath, conf, 'utf8')
@@ -155,7 +157,7 @@ describe('access.1 — the share-path grant', () => {
       }
       return orig(command, args, opts)
     }
-    return { calls }
+    return { calls, mock }
   }
 
   async function waitForJob(id: string): Promise<Job> {
@@ -527,7 +529,9 @@ describe('access.1 — the share-path grant', () => {
 
   it('a share job never runs a recursive apply the request did not confirm (the path changed after the check)', async () => {
     const { calls } = start()
-    const access = createAccessService({ executor: (server as any).executor })
+    // cr5.spg: the SAME fstab the server's own access service reads (the mock
+    // seeds a copy) — a service built here must not fall back to the host's.
+    const access = createAccessService({ executor: (server as any).executor, fstabPath: (server as any).fstabPath })
     const grant = await access.grantOnSharePath(MP, { validUsers: ['media'], guestOk: false, readOnly: false }, true, () => {}, { recursiveConfirmed: false })
     assert.equal(grant.status, 'refused')
     assert.match(grant.message!, /was not confirmed/)
@@ -646,6 +650,161 @@ describe('access.1 — the share-path grant', () => {
     assert.equal(job.status, 'completed', JSON.stringify(job.error))
     assert.deepEqual(pinnedPaths(), [MP], 'cr3: the writer pinned exactly the planned directory')
     assert.deepEqual(find(calls, '/usr/bin/chmod', () => true), ['750', '--', PINNED_DIR])
+  })
+
+  // --- cr5.spg: the doors refuse a share whose storage is not mounted ------------------
+  //
+  // The doors run the SAME check the share lists run (`checkSharePaths`), so
+  // the editor refuses on exactly the state the Shares panel shows. Nothing
+  // here may touch the directory underneath: no `stat` of it, no ACL read, no
+  // writer — the owner, mode and ACL of the empty mountpoint directory are not
+  // this share's, and reading them is what made the editor report success on
+  // changes that vanished when the storage mounted.
+
+  /** The mount facts read the source guard asks (services/source-guard.ts). */
+  const MOUNT_FACTS = ['list', '-H', '-p', '-t', 'filesystem', '-o', 'name,mountpoint,canmount,mounted']
+  /** Every command that would read or change the share directory itself. */
+  const PATH_TOOLS = new Set(['/usr/bin/stat', '/usr/bin/getfacl', '/usr/bin/setfacl', '/usr/bin/chmod', '/usr/bin/chown'])
+  const touchedPath = (calls: Call[]): boolean => calls.some(c => PATH_TOOLS.has(c.command))
+  /** The refusal, pinned word for word: a dataset not mounted with the share path AT it. */
+  const S_NOT_MOUNTED = '/testpool/media is the mountpoint of ZFS dataset testpool/media but not mounted - what is at the path now is not this share\'s storage, so its permissions were not read or changed. Mount it, then try again.'
+  /** The refusal when the mount facts could not be read at all (the sealed fstab is a directory: EISDIR). */
+  const S_NOT_CHECKED = 'Whether \'/testpool/media\' is on its storage could not be checked (/etc/fstab could not be read (EISDIR)) - its permissions were not read or changed. Try again once that can be read.'
+  /** The dataset away: the fact read names testpool/media unmounted, and nothing is mounted there. */
+  const DATASET_AWAY: Stub[] = [{ command: '/usr/sbin/zfs', args: MOUNT_FACTS, result: ok('testpool/media\t/testpool/media\ton\tno\n') }]
+
+  it('access GET and PUT refuse a share whose dataset is not mounted, naming the mount, and touch nothing (cr5.spg)', async () => {
+    const { calls } = start(DATASET_AWAY, MEDIA_SHARE)
+    const get = await server!.inject({ method: 'GET', url: '/v1/shares/smb/media/access', headers: IDENTITY_HEADERS })
+    assert.equal(get.statusCode, 409, get.body)
+    assert.equal(get.json().error.code, 'CONFLICT')
+    assert.equal(get.json().error.message, S_NOT_MOUNTED)
+    const put = await server!.inject({ method: 'PUT', url: '/v1/shares/smb/media/access', headers: JSON_HEADERS, payload: JSON.stringify({ owner: 'media' }) })
+    assert.equal(put.statusCode, 409, put.body)
+    assert.equal(put.json().error.code, 'CONFLICT')
+    assert.equal(put.json().error.message, S_NOT_MOUNTED)
+    assert.equal(touchedPath(calls), false, 'no stat, no ACL read and no writer reached the executor')
+  })
+
+  it('the share create still saves the share and reports the grant refused with the same sentence (cr5.spg)', async () => {
+    const { calls } = start(DATASET_AWAY)
+    const job = await create({ name: 'media', path: MP, validUsers: ['media'], grantAccess: {} })
+    assert.equal(job.status, 'completed', JSON.stringify(job.error))
+    assert.ok(readFileSync(confPath, 'utf8').includes('[media]'), 'the share definition is written whatever the grant decides')
+    const grant = grantOf(job)!
+    assert.equal(grant.status, 'refused')
+    assert.equal(grant.message, S_NOT_MOUNTED)
+    assert.equal(touchedPath(calls), false, 'the grant refused before reading the directory underneath')
+  })
+
+  it('access GET and PUT refuse when whether the path is on its storage could not be checked (cr5.spg)', async () => {
+    const savedFstab = process.env.ANAS_FSTAB_PATH
+    const fstabDir = mkdtempSync(join(tmpdir(), 'anas-share-grant-fstab-'))
+    const fstabPath = join(fstabDir, 'fstab')
+    // cr5.spg fold 1: an unreadable fstab is a DIRECTORY at its path, never a
+    // mode-000 file — root reads a mode-000 file as if nothing happened, so the
+    // refusal would never fire when the suite runs as root. A directory cannot
+    // be read as a file (EISDIR), whatever the uid.
+    mkdirSync(fstabPath)
+    process.env.ANAS_FSTAB_PATH = fstabPath
+    try {
+      const { calls } = start([], MEDIA_SHARE)
+      const get = await server!.inject({ method: 'GET', url: '/v1/shares/smb/media/access', headers: IDENTITY_HEADERS })
+      assert.equal(get.statusCode, 409, get.body)
+      assert.equal(get.json().error.message, S_NOT_CHECKED)
+      const put = await server!.inject({ method: 'PUT', url: '/v1/shares/smb/media/access', headers: JSON_HEADERS, payload: JSON.stringify({ owner: 'media' }) })
+      assert.equal(put.statusCode, 409, put.body)
+      assert.equal(put.json().error.message, S_NOT_CHECKED)
+      assert.equal(touchedPath(calls), false, 'unknown is never treated as mounted')
+    }
+    finally {
+      rmSync(fstabDir, { recursive: true, force: true })
+      if (savedFstab === undefined)
+        delete process.env.ANAS_FSTAB_PATH
+      else
+        process.env.ANAS_FSTAB_PATH = savedFstab
+    }
+  })
+
+  it('cr5.spg fold 1 (D1): a share whose subdir is ABSENT below an unmounted fstab mount refuses 409, not 404 (the usual dead-mount shape)', async () => {
+    const savedFstab = process.env.ANAS_FSTAB_PATH
+    const fstabDir = mkdtempSync(join(tmpdir(), 'anas-share-grant-fstab-'))
+    const fstabPath = join(fstabDir, 'fstab')
+    // `/mnt/nas` is configured but the node does not have it right now, and the
+    // share is BELOW it — so the share directory is simply not there underneath.
+    writeFileSync(fstabPath, 'server:/export  /mnt/nas  nfs4  nofail  0  0\n', 'utf8')
+    process.env.ANAS_FSTAB_PATH = fstabPath
+    try {
+      const conf = `${BASE_CONF}\n[nas]\n\tpath = /mnt/nas/films\n\tread only = no\n\tguest ok = no\n\tvalid users = alice\n`
+      const { calls } = start(
+        // The stat says ENOENT: the directory does not exist on the filesystem underneath.
+        [{ command: '/usr/bin/timeout', args: sharePathProbeArgs('/mnt/nas/films'), result: mockFixtures.statF('nonexistent path') }],
+        conf,
+      )
+      const get = await server!.inject({ method: 'GET', url: '/v1/shares/smb/nas/access', headers: IDENTITY_HEADERS })
+      assert.equal(get.statusCode, 409, get.body)
+      assert.equal(get.json().error.code, 'CONFLICT')
+      assert.equal(get.json().error.message, '/mnt/nas/films is under /mnt/nas, which is configured in /etc/fstab but not mounted - nothing is at the path now, so there were no permissions to read or change. Mount it, then try again.')
+      assert.equal(touchedPath(calls), false, 'an absent path below a dead mount never reads the mountpoint directory as the share')
+    }
+    finally {
+      rmSync(fstabDir, { recursive: true, force: true })
+      if (savedFstab === undefined)
+        delete process.env.ANAS_FSTAB_PATH
+      else
+        process.env.ANAS_FSTAB_PATH = savedFstab
+    }
+  })
+
+  it('cr5.spg fold 1 (D4a): a refused GET does not resolve the home — no mdadm / lvs / btrfs / zfs get ran', async () => {
+    // Both doors refuse first on a storage refusal, so which dataset / AHR pool
+    // backs the path is never read. resolveSelfServiceTarget would otherwise run
+    // ~13 mount commands for a non-ZFS path on a request already decided.
+    const savedFstab = process.env.ANAS_FSTAB_PATH
+    const fstabDir = mkdtempSync(join(tmpdir(), 'anas-share-grant-fstab-'))
+    const fstabPath = join(fstabDir, 'fstab')
+    // A plain (non-ZFS) share below an unmounted fstab mount: the storage
+    // refusal is set, and this is the path whose home probe would fan out.
+    writeFileSync(fstabPath, 'server:/export  /mnt/nas  nfs4  nofail  0  0\n', 'utf8')
+    process.env.ANAS_FSTAB_PATH = fstabPath
+    try {
+      const conf = `${BASE_CONF}\n[nas]\n\tpath = /mnt/nas/films\n\tread only = no\n\tguest ok = no\n\tvalid users = alice\n`
+      const { calls } = start([], conf)
+      const get = await server!.inject({ method: 'GET', url: '/v1/shares/smb/nas/access', headers: IDENTITY_HEADERS })
+      assert.equal(get.statusCode, 409, get.body)
+      const selfService = calls.filter(c => /mdadm|lvs|btrfs/.test(c.command) || (c.command === '/usr/sbin/zfs' && c.args[0] === 'get'))
+      assert.deepEqual(selfService, [], `a refused GET still ran the home probe: ${JSON.stringify(selfService)}`)
+    }
+    finally {
+      rmSync(fstabDir, { recursive: true, force: true })
+      if (savedFstab === undefined)
+        delete process.env.ANAS_FSTAB_PATH
+      else
+        process.env.ANAS_FSTAB_PATH = savedFstab
+    }
+  })
+
+  it('control: a share whose dataset IS mounted reads, and a PUT still runs the writer (cr5.spg)', async () => {
+    const { calls, mock } = start(
+      [{ command: '/usr/sbin/zfs', args: MOUNT_FACTS, result: ok('testpool\t/testpool\ton\tyes\ntestpool/media\t/testpool/media\ton\tyes\n') }],
+      MEDIA_SHARE,
+    )
+    // The kernel table now has the dataset at the path — the one fact that says
+    // "mounted" (findmnt is the live authority, not `zfs list`).
+    mock.prependFixture({ command: '/usr/bin/findmnt', args: ['--json'], result: ok(JSON.stringify({
+      filesystems: [
+        { target: '/', source: '/dev/sda1', fstype: 'ext4', options: 'rw' },
+        { target: '/testpool', source: 'testpool', fstype: 'zfs', options: 'rw' },
+        { target: '/testpool/media', source: 'testpool/media', fstype: 'zfs', options: 'rw' },
+      ],
+    })) })
+    const get = await server!.inject({ method: 'GET', url: '/v1/shares/smb/media/access', headers: IDENTITY_HEADERS })
+    assert.equal(get.statusCode, 200, get.body)
+    const put = await server!.inject({ method: 'PUT', url: '/v1/shares/smb/media/access', headers: JSON_HEADERS, payload: JSON.stringify({ entries: [{ kind: 'everyone', level: 'none' }] }) })
+    assert.equal(put.statusCode, 202, put.body)
+    const job = await waitForJob((put.json() as JobAccepted).job.id)
+    assert.equal(job.status, 'completed', JSON.stringify(job.error))
+    assert.ok(calls.some(c => c.command === '/usr/bin/chmod'), 'the writer ran on the mounted share')
   })
 
   it('nfs export access GET/PUT open the editor on the export path; unknown export → 404', async () => {

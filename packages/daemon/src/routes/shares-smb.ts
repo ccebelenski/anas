@@ -76,7 +76,7 @@ export async function smbShareRoutes(
   opts: SmbShareRouteOptions,
 ) {
   const { executor, jobQueue, confirmStore, smbConfPath, fstabPath, systemdDir, mdadmConfPath } = opts
-  const access = opts.accessService ?? createAccessService({ executor, mdadmConfPath })
+  const access = opts.accessService ?? createAccessService({ executor, fstabPath, mdadmConfPath })
   const shareAccess = shareAccessHandlers({ access, jobQueue, confirmStore })
 
   /**

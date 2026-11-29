@@ -7,6 +7,7 @@ import type { ParsedAcl, ParsedAclSet } from '../parsers/getfacl.js'
 import type { Gate, GuardReads, GuardSpec, Refusal } from '../safety/guard.js'
 import type { WalkScope } from './access-walk.js'
 import type { IscsiPaths } from './iscsi.js'
+import type { StorageRefusal } from './share-path.js'
 import { createHash } from 'node:crypto'
 import { constants as FS_CONSTANTS } from 'node:fs'
 import { access, lstat, open, readFile, readlink } from 'node:fs/promises'
@@ -23,11 +24,12 @@ import { parseDatasetGet, parseZfsList, zfsListArgs } from '../parsers/zfs-list.
 import { ahrPoolClaims, zfsDatasetClaims } from '../safety/guard.js'
 import { readPoolGuid } from '../safety/stable-id.js'
 import { mountRowOf, nestedSubvolumes, notChangedList, walkScopeFrom } from './access-walk.js'
+import { fstabFile } from './fstab-file.js'
 import { heldByLunOnce, heldHolderPhrase } from './iscsi-held.js'
 import { probeMount } from './mounts.js'
 import { isProbeableKind, kindOfMount, mountIndex, normalizePath } from './nested-filesystems.js'
 import { loadPveFootprint, pveDescendantsUnlistedMessage, pveRecursiveRefusalMessage } from './pve-footprint.js'
-import { cannotSeeMessage, probeSharePath } from './share-path.js'
+import { accessNotCheckedSentence, accessNotMountedSentence, cannotSeeMessage, checkSharePaths, storageRefusalState } from './share-path.js'
 import { resolveSelfServiceTarget } from './share-selfservice.js'
 
 // ============================================================================
@@ -313,7 +315,22 @@ export interface AhrAccessTarget {
  * `configuredPath` is the path as smb.conf / exports names it, present when
  * it differs, so the symlink rule can be asked of it.
  */
-export interface ShareAccessTarget { kind: 'share', path: string, home: ShareHome, configuredPath?: string, /** The safe-path walk's refusal, when it refused. */ pathRefusal?: string }
+export interface ShareAccessTarget {
+  kind: 'share'
+  path: string
+  home: ShareHome
+  configuredPath?: string
+  /** The safe-path walk's refusal, when it refused. */
+  pathRefusal?: string
+  /**
+   * cr5.spg: WHICH storage fact `pathRefusal` states — the share's storage is
+   * not mounted, or whether it is there could not be checked. Present exactly
+   * together with `pathRefusal`, and ONLY for those two states (a
+   * `not-answering` or walk refusal leaves it absent): both doors refuse on it
+   * BEFORE they touch the directory, so the read never needs the sentence.
+   */
+  storage?: StorageRefusal
+}
 
 export type AccessTarget = ZfsAccessTarget | AhrAccessTarget | ShareAccessTarget
 
@@ -630,6 +647,20 @@ function fail(status: AccessFailure['status'], code: string, message: string): {
   return { ok: false, failure: { status, body: { error: { code, message } } } }
 }
 
+/**
+ * cr5.spg: the refusal of a share target whose storage is not mounted, or
+ * whose storage could not be checked — the SAME 409 both doors answer (the
+ * GET, the plan, and through them the share grant), and the state — never the
+ * sentence — decides it. Null for every other target: a dataset or pool
+ * mountpoint is its own storage, and the existing refusals (a hung path, the
+ * safe-path walk's) keep their own place in the flow.
+ */
+function storageRefusalOutcome(t: AccessTarget): { ok: false, failure: AccessFailure } | null {
+  return t.kind === 'share' && t.storage !== undefined && t.pathRefusal !== undefined
+    ? fail(409, 'CONFLICT', t.pathRefusal)
+    : null
+}
+
 /** Everything the writer decided before the job; the job only executes it. */
 export interface SetAccessPlan {
   target: AccessTarget
@@ -759,6 +790,12 @@ export interface AccessServiceOptions {
   /** The server's resolved mdadm.conf path — the share-home AHR read asks the same file. */
   mdadmConfPath?: string
   /**
+   * cr5.spg: the server's resolved /etc/fstab — the share-path check asks the
+   * SAME file the share lists, the Mounts view and the backup guard do
+   * (`fstabFile.configuredPath()` when unset).
+   */
+  fstabPath?: string
+  /**
    * The walk helper run for "apply to existing files" (default
    * {@link ANAS_ACL_WALK}, the copy beside this module); a test may name
    * another script.
@@ -773,6 +810,8 @@ export function createAccessService(opts: AccessServiceOptions) {
   const iscsiPaths = opts.iscsiPaths ?? {}
   const mdadmConfPath = opts.mdadmConfPath
   const aclWalkScript = opts.aclWalkScript ?? ANAS_ACL_WALK
+  // cr5.spg: the share-path check's fstab — the server's own resolved path.
+  const fstabPath = opts.fstabPath ?? fstabFile.configuredPath()
 
   /** Stat a directory for owner/group/mode, or null if it can't be read. */
   async function statMountpoint(mountpoint: string): Promise<MountpointPermissions | null> {
@@ -869,16 +908,36 @@ export function createAccessService(opts: AccessServiceOptions) {
     // process, and a dead hard mount on the path would block a libuv thread
     // for ever — so the path first gets the share-path family's bounded child
     // probe (`timeout 2 stat -f`); one that does not answer is refused.
-    const probe = await probeSharePath(executor, configured)
+    // cr5.spg: the check is the share list's own (`checkSharePaths`), so the
+    // door refuses on exactly the state the Shares panel shows. A path whose
+    // storage is not there, or whose storage could not be checked, is refused
+    // as a hung one is: no in-process walk and nothing read from the directory.
+    const { probes, mountFactsUnreadable } = await checkSharePaths(executor, fstabPath, [configured])
+    const probe = probes.get(configured)!
+    const storage = storageRefusalState(probe)
+    // checkSharePaths always names the mount it judged a `not-mounted` path
+    // against, and the one reason for a path it could not check.
     const walked = probe.state === 'not-answering'
       ? { refusal: `'${configured}' is not answering (${probe.detail ?? 'no answer'}) — the storage under it, usually a network mount, is hung; nothing was read or changed` }
-      : await safeResolve(configured)
+      : storage === null
+        ? await safeResolve(configured)
+        : { refusal: storage === 'not-mounted'
+            ? accessNotMountedSentence(configured, probe.mount!, probe.absent === true)
+            : accessNotCheckedSentence(configured, mountFactsUnreadable!) }
     const real = 'real' in walked ? walked.real : null
     const path = real ?? configured
     const extra = {
       ...(real !== null && real !== normalizePath(configured) ? { configuredPath: configured } : {}),
       ...('refusal' in walked ? { pathRefusal: walked.refusal } : {}),
+      ...(storage === null ? {} : { storage }),
     }
+    // cr5.spg fold 1: a storage refusal means BOTH doors refuse first — the
+    // home (which ZFS dataset / AHR pool backs the path) is never read by the
+    // grant or the editor, so resolving it would spend ~13 mount commands
+    // (mdadm, lvs, btrfs, zfs get) on a request already decided. Return with no
+    // home; the refusal rides in `extra`, exactly as before.
+    if (storage !== null)
+      return { kind: 'share', path, home: null, ...extra }
     const home = await resolveSelfServiceTarget(executor, path, mdadmConfPath)
     if (home?.kind === 'zfs')
       return { kind: 'share', path, home: { kind: 'zfs', dataset: home.dataset }, ...extra }
@@ -1214,6 +1273,11 @@ export function createAccessService(opts: AccessServiceOptions) {
 
   /** The layered access state of the target's directory (GET …/access). */
   async function readAccess(t: AccessTarget): Promise<AccessOutcome<DatasetAccess>> {
+    // cr5.spg: a share on storage that is not there (or unchecked) never shows
+    // the permissions of the directory underneath as this share's.
+    const refused = storageRefusalOutcome(t)
+    if (refused)
+      return refused
     const dir = targetDir(t)
     const perm = await statMountpoint(dir)
     if (!perm)
@@ -1300,6 +1364,11 @@ export function createAccessService(opts: AccessServiceOptions) {
    * an unreadable ACL (D1 below).
    */
   async function planSetAccess(t: AccessTarget, req: SetAccessRequest): Promise<AccessOutcome<SetAccessPlan>> {
+    // cr5.spg: refused before the first stat — the plan must not be built from
+    // the directory underneath the share's storage.
+    const refused = storageRefusalOutcome(t)
+    if (refused)
+      return refused
     const dir = targetDir(t)
     const perm = await statMountpoint(dir)
     if (!perm)

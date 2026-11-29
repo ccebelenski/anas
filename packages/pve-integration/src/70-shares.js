@@ -431,8 +431,9 @@
     // danger-styled "path missing" tag (hook class 'anas-share-stale');
     // not-answering → an amber "path not answering" tag (hung mount);
     // not-mounted → an amber "not mounted" tag: the storage this path belongs
-    // on is not mounted and clients are served the directory below it, with
-    // the daemon's own sentence (naming the mount) as the tooltip;
+    // on is not mounted (clients are served the directory below it, or
+    // nothing when that directory is absent), with the daemon's own sentence
+    // (naming the mount) as the tooltip;
     // unreadable → a muted "path unreadable" tag, whose tooltip is the
     // daemon's sentence when it decided the path through the mount facts.
     // exists, or no check at all (an old daemon), renders the bare path. An

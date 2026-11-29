@@ -13,7 +13,16 @@ import { MockExecutor as Mock } from '../../executor/mock.js'
 import { mockFixtures } from '../../fixtures/loader.js'
 import { sharePathWarnings } from '../../routes/dashboard.js'
 import { createServer } from '../../server.js'
-import { checkSharePaths, probeSharePath, probeSharePaths, sharePathFields, sharePathProbeArgs } from '../share-path.js'
+import {
+  accessNotCheckedSentence,
+  accessNotMountedSentence,
+  checkSharePaths,
+  probeSharePath,
+  probeSharePaths,
+  sharePathFields,
+  sharePathProbeArgs,
+  storageRefusalState,
+} from '../share-path.js'
 
 /**
  * cr.35 (WAVE3-DESIGN §6.1 gap 1): a share's path is checked by a child
@@ -374,21 +383,81 @@ describe('cr5.sp checkSharePaths: a path whose storage is not mounted says so', 
     assert.deepEqual(probes.get('/tank/media/x'), { state: 'exists' })
   })
 
-  it('a missing or not-answering path never reads the mount facts', async () => {
+  it('a not-answering path never reads the mount facts', async () => {
     const fstabPath = fstabFile(`${ROOT_LINE}\n`)
     const mock = mountWorld({
       stats: {
-        '/gone': mockFixtures.statF('nonexistent path'),
         '/mnt/hung': mockFixtures.statF('nfs-server STOPPED; hard mount -> stat hangs -> timeout kills it'),
       },
     })
-    const { probes, mountFactsUnreadable } = await checkSharePaths(mock, fstabPath, ['/gone', '/mnt/hung'])
-    assert.equal(probes.get('/gone')!.state, 'missing')
+    const { probes, mountFactsUnreadable } = await checkSharePaths(mock, fstabPath, ['/mnt/hung'])
     assert.equal(probes.get('/mnt/hung')!.state, 'not-answering')
     assert.equal(mountFactsUnreadable, null)
     assert.equal(callsFor(mock, a => a === '/usr/bin/findmnt'), 0, 'no findmnt')
     assert.equal(callsFor(mock, a => a === '/usr/sbin/zfs'), 0, 'no zfs list')
     assert.equal(callsFor(mock, a => a === '/usr/bin/realpath'), 0, 'no realpath')
+  })
+
+  // cr5.spg fold 1 (D1): the common shape of an unmounted network mount is a
+  // share BELOW the mountpoint, so the share directory is absent underneath and
+  // the stat says `missing`. That state is judged against the mount facts too
+  // (as written, no realpath) — a dead mount must read `not-mounted`, never
+  // "missing" / "owns nothing".
+  it('a share BELOW an unmounted fstab mount, the subdir absent underneath: not-mounted (D1)', async () => {
+    const fstabPath = fstabFile(`${ROOT_LINE}\nserver:/export  /mnt/nas  nfs4  nofail  0  0\n`)
+    const mock = mountWorld({ stats: { '/mnt/nas/films': mockFixtures.statF('nonexistent path') } })
+    const { probes } = await checkSharePaths(mock, fstabPath, ['/mnt/nas/films'])
+    const probe = probes.get('/mnt/nas/films')!
+    assert.equal(probe.state, 'not-mounted')
+    assert.equal(probe.mount?.mountpoint, '/mnt/nas')
+    // Second review (N1): nothing is served from an absent path, so the
+    // sentence must not say clients are served what is there.
+    assert.equal(probe.absent, true)
+    assert.equal(probe.detail, '/mnt/nas/films is under /mnt/nas, which is configured in /etc/fstab but not mounted. Nothing is at the path now, so clients cannot use the share. The share is right again once its storage is mounted there.')
+    assert.deepEqual(sharePathFields(probe), { pathState: 'not-mounted', pathExists: false, pathDetail: probe.detail })
+  })
+
+  it('a share BELOW an unmounted ZFS dataset, the subdir absent underneath: not-mounted (D1)', async () => {
+    const fstabPath = fstabFile(`${ROOT_LINE}\n`)
+    const mock = mountWorld({
+      mounted: { '/': { source: '/dev/sda1', fstype: 'ext4' }, '/mnttest': { source: 'mnttest', fstype: 'zfs' } },
+      zfs: 'mnttest\t/mnttest\ton\tyes\nmnttest/media\t/mnttest/media\ton\tno\n',
+      stats: { '/mnttest/media/films': mockFixtures.statF('nonexistent path') },
+    })
+    const { probes } = await checkSharePaths(mock, fstabPath, ['/mnttest/media/films'])
+    const probe = probes.get('/mnttest/media/films')!
+    assert.equal(probe.state, 'not-mounted')
+    assert.equal(probe.mount?.source, 'mnttest/media')
+  })
+
+  it('a missing path on no configured mount stays missing', async () => {
+    const fstabPath = fstabFile(`${ROOT_LINE}\n`)
+    const mock = mountWorld({ stats: { '/gone': mockFixtures.statF('nonexistent path') } })
+    const { probes, mountFactsUnreadable } = await checkSharePaths(mock, fstabPath, ['/gone'])
+    assert.deepEqual(probes.get('/gone'), { state: 'missing' })
+    assert.equal(mountFactsUnreadable, null)
+  })
+
+  it('a missing path with an unreadable /etc/fstab: unreadable with the mount-facts cause', async () => {
+    fstabFile(`${ROOT_LINE}\n`)
+    const mock = mountWorld({ stats: { '/gone': mockFixtures.statF('nonexistent path') } })
+    // A DIRECTORY cannot be read as a file: EISDIR, an unreadable fstab.
+    const { probes, mountFactsUnreadable } = await checkSharePaths(mock, dir!, ['/gone'])
+    const probe = probes.get('/gone')!
+    assert.equal(probe.state, 'unreadable')
+    assert.equal(probe.cause, 'mount-facts')
+    assert.equal(probe.detail, '/etc/fstab could not be read (EISDIR), so whether this path is on its storage is not known.')
+    assert.equal(mountFactsUnreadable, '/etc/fstab could not be read (EISDIR)')
+  })
+
+  it('a missing path spawns no realpath child', async () => {
+    const fstabPath = fstabFile(`${ROOT_LINE}\n`)
+    const mock = mountWorld({ stats: { '/gone': mockFixtures.statF('nonexistent path') } })
+    await checkSharePaths(mock, fstabPath, ['/gone'])
+    // The facts ARE read for a missing path (findmnt / zfs list), but ENOENT is
+    // an answer, so no realpath runs for it.
+    assert.equal(callsFor(mock, a => a === '/usr/bin/findmnt'), 1)
+    assert.equal(callsFor(mock, a => a === '/usr/bin/realpath'), 0, 'a missing path is judged as written')
   })
 
   it('an unreadable /etc/fstab: unreadable with the mount-facts cause, the S-unknown sentence, and the section reason set', async () => {
@@ -441,5 +510,53 @@ describe('cr5.sp checkSharePaths: a path whose storage is not mounted says so', 
     assert.equal(probes.get('/tank/media')!.state, 'not-mounted')
     assert.equal(callsFor(mock, a => a === '/usr/bin/stat'), 1)
     assert.equal(callsFor(mock, a => a === '/usr/bin/findmnt'), 1)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// cr5.spg: the sentences the two doors refuse with, and the ONE state they
+// branch on. The mount objects are the ones checkSharePaths hands out in the
+// worlds above (a dataset not mounted with the path AT the mountpoint, an
+// fstab line with the path BELOW it), so each pin is the word the operator
+// reads at the door.
+// ---------------------------------------------------------------------------
+
+/** A ZFS dataset not mounted, the path AT its mountpoint (the world of the first cr5.sp case). */
+const ZFS_UNMOUNTED = { mountpoint: '/tank/media', source: 'tank/media', fstype: 'zfs', origin: 'zfs' as const, canmount: 'on' }
+/** An fstab line not mounted, the path BELOW its mountpoint. */
+const FSTAB_UNMOUNTED = { mountpoint: '/mnt/nas', source: 'server:/export', fstype: 'nfs4' }
+/** The ONE reason checkSharePaths reports when the guard's fstab read fails. */
+const REASON = '/etc/fstab could not be read (EACCES)'
+
+describe('cr5.spg the two doors\' refusals for a path whose storage is away or unchecked', () => {
+  it('permissions door, a dataset not mounted at the path: the sentence word for word', () => {
+    assert.equal(
+      accessNotMountedSentence('/tank/media', ZFS_UNMOUNTED),
+      '/tank/media is the mountpoint of ZFS dataset tank/media but not mounted - what is at the path now is not this share\'s storage, so its permissions were not read or changed. Mount it, then try again.',
+    )
+  })
+
+  it('permissions door, an fstab mount below the path: the same sentence, the mount named below', () => {
+    assert.equal(
+      accessNotMountedSentence('/mnt/nas/films', FSTAB_UNMOUNTED),
+      '/mnt/nas/films is under /mnt/nas, which is configured in /etc/fstab but not mounted - what is at the path now is not this share\'s storage, so its permissions were not read or changed. Mount it, then try again.',
+    )
+  })
+
+  it('permissions door, whether the path is on its storage could not be checked: the sentence word for word', () => {
+    assert.equal(
+      accessNotCheckedSentence('/tank/media', REASON),
+      'Whether \'/tank/media\' is on its storage could not be checked (/etc/fstab could not be read (EACCES)) - its permissions were not read or changed. Try again once that can be read.',
+    )
+  })
+
+  it('storageRefusalState: the two states refuse, every other probe answer does not', () => {
+    assert.equal(storageRefusalState({ state: 'not-mounted', mount: ZFS_UNMOUNTED }), 'not-mounted')
+    assert.equal(storageRefusalState({ state: 'unreadable', cause: 'mount-facts', detail: 'x' }), 'unknown')
+    // The stat's own answers are not this question (the doors keep their handling).
+    assert.equal(storageRefusalState({ state: 'exists' }), null)
+    assert.equal(storageRefusalState({ state: 'missing' }), null)
+    assert.equal(storageRefusalState({ state: 'not-answering', detail: 'the stat did not return within 2 s' }), null)
+    assert.equal(storageRefusalState({ state: 'unreadable', detail: 'stat: Stale file handle' }), null)
   })
 })

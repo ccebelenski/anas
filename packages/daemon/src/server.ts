@@ -973,7 +973,9 @@ export function createServer(opts?: ServerOptions) {
   // AHR editor and the share grant all run through this instance.
   // cr.32r: the access service takes the resolved path too — without it its
   // directory-storage lookup falls back to env → the real /etc/pve on a mock.
-  const accessService = createAccessService({ executor, iscsiPaths, pveStorageCfg: mountsStoragePath, mdadmConfPath })
+  // cr5.spg: the permissions door checks a share path against the SAME fstab
+  // the share lists and the Mounts view read.
+  const accessService = createAccessService({ executor, iscsiPaths, pveStorageCfg: mountsStoragePath, mdadmConfPath, fstabPath })
   // datasetRoutes also reads the share configs to report associated shares
   // (Epic 4.4) and warn on destroy — same paths the share routes edit.
   server.register(datasetRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, smbConfPath, exportsPath, transport, iscsiPaths, accessService, systemdDir, membersFile })

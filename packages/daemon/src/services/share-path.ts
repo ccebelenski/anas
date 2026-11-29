@@ -45,6 +45,13 @@ export interface SharePathProbe {
   mount?: UnmountedMount
   /** `unreadable`: the mount facts could not decide the path (cr5.sp). */
   cause?: 'mount-facts'
+  /**
+   * `not-mounted` only: the stat said the path is ABSENT (the usual shape of a
+   * share below a mountpoint whose mount is not there). Nothing is served
+   * from an absent path, so the sentences say that instead of "what is at
+   * the path now".
+   */
+  absent?: true
 }
 
 /**
@@ -86,8 +93,9 @@ export async function probeSharePath(executor: CommandExecutor, path: string): P
  * The wire fields for a share's path check: `pathState` always, the older
  * `pathExists` only where it is a fact (exists / missing), and `pathDetail`
  * only where the daemon has a sentence for it (`not-mounted`, and `unreadable`
- * decided by the mount facts). A `not-mounted` path is NOT a "missing": the
- * directory is there, so `pathExists` stays absent (cr5.sp).
+ * decided by the mount facts). A `not-mounted` path whose directory is there
+ * is NOT a "missing", so `pathExists` stays absent for it; one whose directory
+ * is absent carries `pathExists: false`, which is the fact (cr5.sp, cr5.spg).
  */
 export function sharePathFields(probe: SharePathProbe): { pathState: SharePathState, pathExists?: boolean, pathDetail?: string } {
   if (probe.state === 'exists')
@@ -95,7 +103,7 @@ export function sharePathFields(probe: SharePathProbe): { pathState: SharePathSt
   if (probe.state === 'missing')
     return { pathState: 'missing', pathExists: false }
   if ((probe.state === 'not-mounted' || probe.cause === 'mount-facts') && probe.detail !== undefined)
-    return { pathState: probe.state, pathDetail: probe.detail }
+    return { pathState: probe.state, ...(probe.absent ? { pathExists: false } : {}), pathDetail: probe.detail }
   return { pathState: probe.state }
 }
 
@@ -117,10 +125,11 @@ export async function probeSharePaths(executor: CommandExecutor, paths: readonly
  * so the dashboard card, the share rows and the guard's refusal name the mount
  * the one way.
  */
-export function notMountedSentence(path: string, mount: UnmountedMount): string {
-  return `${mountWhere(path, mount)} ${notThereClause(mount)}. `
-    + 'Clients are served what is at the path now, not this storage, and anything written through the share lands there instead. '
-    + 'The share is right again once its storage is mounted there.'
+export function notMountedSentence(path: string, mount: UnmountedMount, absent = false): string {
+  const served = absent
+    ? 'Nothing is at the path now, so clients cannot use the share.'
+    : 'Clients are served what is at the path now, not this storage, and anything written through the share lands there instead.'
+  return `${mountWhere(path, mount)} ${notThereClause(mount)}. ${served} The share is right again once its storage is mounted there.`
 }
 
 /** The mount facts could not be read: whether the path is on its storage is unknown. */
@@ -134,14 +143,62 @@ function unprovedMountSentence(path: string, mount: UnmountedMount): string {
 }
 
 /**
- * cr5.sp: the share readers' path check. The stat decides first (missing /
- * not-answering / unreadable are the stat's own answers and the mount facts are
- * NOT consulted for them — no realpath runs on a path that did not answer).
- * For the paths that answered, the source-guard facts are read ONCE for the
- * whole list, and a path on a configured mount that is not there is
- * `not-mounted` rather than `exists`. When the facts themselves could not be
- * read the path is `unreadable` with `cause: 'mount-facts'` — a path whose
- * storage cannot be checked never reads as fine.
+ * cr5.spg: the two states a mutation door refuses on. `not-mounted` — the
+ * storage is known to be away; `unknown` — the mount facts could not say
+ * whether it is there. Both refuse (operator ruling 2026-11-29: "Refusal
+ * please - unknown state"); nothing else does. The doors branch on
+ * {@link storageRefusalState} alone, never on a sentence.
+ */
+export type StorageRefusal = 'not-mounted' | 'unknown'
+
+/**
+ * The ONE decision: does this probe refuse a mutation on the path, and on
+ * which fact? `not-answering`, `missing`, `exists` and a `unreadable` that is
+ * the stat's own answer (ESTALE) are not this question — the doors keep their
+ * existing handling for those.
+ */
+export function storageRefusalState(probe: SharePathProbe): StorageRefusal | null {
+  if (probe.state === 'not-mounted')
+    return 'not-mounted'
+  if (probe.state === 'unreadable' && probe.cause === 'mount-facts')
+    return 'unknown'
+  return null
+}
+
+/**
+ * cr5.spg: the permissions door's refusal for a share whose storage
+ * is not mounted. `<where>` and `<clause>` are source-guard's own, so the list
+ * card, the source guard and this door name the mount the one way; the ending
+ * is the door's own, because it says what did NOT happen here.
+ */
+export function accessNotMountedSentence(path: string, mount: UnmountedMount, absent = false): string {
+  const what = absent
+    ? 'nothing is at the path now, so there were no permissions to read or change.'
+    : 'what is at the path now is not this share\'s storage, so its permissions were not read or changed.'
+  return `${mountWhere(path, mount)} ${notThereClause(mount)} - ${what} Mount it, then try again.`
+}
+
+/** The permissions door's refusal when whether the path is on its storage could not be checked. */
+export function accessNotCheckedSentence(path: string, reason: string): string {
+  return `Whether '${path}' is on its storage could not be checked (${reason}) - `
+    + 'its permissions were not read or changed. Try again once that can be read.'
+}
+
+/**
+ * cr5.sp: the share readers' path check. The stat decides `not-answering` and
+ * its own `unreadable` alone — the mount facts are NOT consulted for them and no
+ * realpath runs. An `exists` path is asked whether it sits on its storage, and a
+ * `missing` one too: the common shape of an unmounted network mount is a share
+ * BELOW the mountpoint (`/mnt/nas` did not mount, the share is
+ * `/mnt/nas/films`), so the directory is simply absent underneath and must be
+ * judged against the facts as well — otherwise a dead mount reads as "missing"
+ * and the id walk answers "owns nothing". A `missing` path is judged AS WRITTEN
+ * (ENOENT is an answer, there is nothing to resolve), so only `exists` paths get
+ * a realpath child; the facts are read when at least one path is `exists` or
+ * `missing`. On a configured mount that is not there the path is `not-mounted`;
+ * when the facts themselves could not be read it is `unreadable` with
+ * `cause: 'mount-facts'` — a path whose storage cannot be checked never reads
+ * as fine, and never as "owns nothing".
  *
  * `mountFactsUnreadable` is the ONE reason a share path could not be proved on
  * its storage (null when every path was judged): the guard's `<what>` when a
@@ -155,17 +212,23 @@ export async function checkSharePaths(
   paths: readonly string[],
 ): Promise<{ probes: Map<string, SharePathProbe>, mountFactsUnreadable: string | null }> {
   const probes = await probeSharePaths(executor, paths)
-  const answered = [...probes].filter(([, p]) => p.state === 'exists').map(([path]) => path)
-  if (answered.length === 0)
+  // Two stat answers still need the mount facts: `exists` (the directory is
+  // there — is it on its storage?) and `missing` (absent — the usual shape of an
+  // unmounted network mount, judged as written). `not-answering` and the stat's
+  // own `unreadable` never read the facts.
+  const judged = [...probes].filter(([, p]) => p.state === 'exists' || p.state === 'missing')
+  if (judged.length === 0)
     return { probes, mountFactsUnreadable: null }
-  const facts = await readSourceGuardFacts(executor, fstabPath, answered)
+  // Only `exists` paths get resolved: there is nothing to resolve below an
+  // ENOENT, so a `missing` path spawns no realpath child.
+  const facts = await readSourceGuardFacts(executor, fstabPath, judged.filter(([, p]) => p.state === 'exists').map(([path]) => path))
   // A failed `zfs list` is NOT a whole-facts failure (a path on no ZFS is still
   // judgeable), so it does not enter `factsUnreadable`; but once a path below a
   // live ZFS mount could not be proved mounted, its reason is named once for
   // the section rather than carded per share.
   const factsUnreadable = unreadableFactsWhat(facts)
   let mountFactsUnreadable = factsUnreadable
-  for (const path of answered) {
+  for (const [path, stat] of judged) {
     if (factsUnreadable !== null) {
       probes.set(path, { state: 'unreadable', cause: 'mount-facts', detail: mountFactsUnknownSentence(factsUnreadable) })
       continue
@@ -184,7 +247,8 @@ export async function checkSharePaths(
       mountFactsUnreadable = zfsFactsUnreadableWhat()
       continue
     }
-    probes.set(path, { state: 'not-mounted', mount, detail: notMountedSentence(path, mount) })
+    const absent = stat.state === 'missing'
+    probes.set(path, { state: 'not-mounted', mount, ...(absent ? { absent } : {}), detail: notMountedSentence(path, mount, absent) })
   }
   return { probes, mountFactsUnreadable }
 }

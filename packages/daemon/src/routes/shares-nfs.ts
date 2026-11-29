@@ -58,7 +58,7 @@ export async function nfsExportRoutes(
   opts: { executor: CommandExecutor, jobQueue: JobQueue, confirmStore: ConfirmStore, exportsPath: string, fstabPath: string, accessService?: AccessService },
 ) {
   const { executor, jobQueue, confirmStore, exportsPath, fstabPath } = opts
-  const shareAccess = shareAccessHandlers({ access: opts.accessService ?? createAccessService({ executor }), jobQueue, confirmStore: opts.confirmStore })
+  const shareAccess = shareAccessHandlers({ access: opts.accessService ?? createAccessService({ executor, fstabPath }), jobQueue, confirmStore: opts.confirmStore })
 
   // --- The export guard specs (story cr.43, WAVE3-DESIGN §2.5/§3.3, ruling (j))
   //

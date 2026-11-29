@@ -933,7 +933,7 @@ export function sharePathWarnings(protocol: 'smb' | 'nfs', ref: string, path: st
       return [{
         level: 'warning',
         category: 'share',
-        message: `${what}: ${notMountedSentence(path, probe.mount!)}`,
+        message: `${what}: ${notMountedSentence(path, probe.mount!, probe.absent === true)}`,
         ref,
       }]
     case 'unreadable':
