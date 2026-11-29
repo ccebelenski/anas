@@ -1999,6 +1999,38 @@
         }
     }
 
+    // ahr.ro: mdadm.conf exists but cannot be read — Hybrid RAID is read-only
+    // until it can be read. Empty when there is nothing to say (the field is
+    // absent); one t('...') call per fixed fragment, every value from the daemon
+    // encoded (the same pattern as the unreadable notice above).
+    function ahrConfNoticeHtml(info) {
+        if (!info || !info.path) {
+            return '';
+        }
+        return '<span style="color:var(--anas-warn,#b06a12);">'
+            + '<i class="fa fa-exclamation-triangle" style="margin-right:5px;"></i>'
+            + enc(t('mdadm.conf cannot be read')) + ' ('
+            + enc(info.path) + ': ' + enc(info.reason) + '). '
+            + enc(t('Hybrid RAID is read-only until it can be read.'))
+            + '</span>';
+    }
+
+    // Shown on every load that carries the field and hidden on the next one
+    // without it (a stale notice after the file became readable is a defect).
+    function showConfNotice(grid, info) {
+        try {
+            var notice = grid.down('#ahrConfNotice');
+            if (!notice) {
+                return;
+            }
+            var html = ahrConfNoticeHtml(info);
+            notice.update(html);
+            notice.setHidden(!html);
+        } catch (e) {
+            // non-fatal — a notice must never break the list
+        }
+    }
+
     function loadPools(grid, node) {
         if (!grid || grid.destroyed || grid.destroying) {
             return;
@@ -2017,6 +2049,8 @@
             var rows = (res && res.data) || [];
             grid.getStore().loadData(rows);
             showUnreadable(grid, res && res.unreadable);
+            // ahr.ro: the read carried on without its pins — say so once.
+            showConfNotice(grid, res && res.ahrConfUnreadable);
             // Restore the previous selection so the detail panel survives reloads.
             if (keep) {
                 var rec = grid.getStore().findRecord('name', keep, 0, false, true, true);
@@ -3821,6 +3855,17 @@
                         dock: 'top',
                         itemId: 'ahrUnreadableNotice',
                         cls: 'anas-ahr-unreadable-notice',
+                        hidden: true,
+                        padding: '6 10',
+                        style: 'color:var(--anas-warn,#b06a12);',
+                    }, {
+                        // ahr.ro: filled by loadPools while the list response
+                        // carries ahrConfUnreadable (its html is built per
+                        // load, so the notice hides again without the field).
+                        xtype: 'component',
+                        dock: 'top',
+                        itemId: 'ahrConfNotice',
+                        cls: 'anas-ahr-conf-notice',
                         hidden: true,
                         padding: '6 10',
                         style: 'color:var(--anas-warn,#b06a12);',

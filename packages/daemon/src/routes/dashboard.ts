@@ -41,6 +41,7 @@ import { parseSmbConf } from '../parsers/smb-conf.js'
 import { nodeToIoStats, parseZpoolIostat } from '../parsers/zpool-iostat.js'
 import { execZpool, parseZpoolList, unmanagedPoolName, zfsUnavailableReason, zpoolListUnreadable } from '../parsers/zpool-list.js'
 import { readZpoolStatusAnswer } from '../parsers/zpool-status.js'
+import { ahrConfDashboardMessage } from '../services/ahr-conf-unreadable.js'
 import { buildFailedCreateWarnings, withAhrCreateStatus } from '../services/ahr-create-status.js'
 import { collectAhrTelemetry } from '../services/ahr-io.js'
 import { buildAhrCapacityWarnings, collectAhrPoolBriefs, collectAhrWarnings } from '../services/ahr-topology.js'
@@ -49,6 +50,7 @@ import { collectCloudWarnings } from '../services/cloud-units.js'
 import { ConfigFileUnreadableError } from '../services/config-file-owner.js'
 import { exportsFile } from '../services/exports-file.js'
 import { collectIscsiWarnings } from '../services/iscsi-warnings.js'
+import { mdadmConf } from '../services/mdadm-conf-owner.js'
 import { collectMountWarnings } from '../services/mounts.js'
 import { buildReplicationWarnings, deriveTaskStatus, driftUnreadTasks, readAllTasksChecked } from '../services/replication-units.js'
 import { restoreJobsOf } from '../services/restore-mark.js'
@@ -159,6 +161,15 @@ export async function dashboardRoutes(
 
   // --- GET /v1/status ------------------------------------------------------
   server.get('/status', async () => {
+    // ahr.ro (the 2026-11-28 ruling): ONE read of mdadm.conf, asked BEFORE
+    // any section — a conf that exists but cannot be read makes Hybrid RAID
+    // read-only and mount changes refused, and the dashboard SAYS it. Read
+    // here, outside every readSection, so no section's throw or timeout can
+    // lose the warning (a throwing 'ahr' section still reports itself
+    // unavailable as ever — the S-dash card rides beside it). The topology
+    // reads its own pins further down (same owner, different question);
+    // this read serves the warning alone.
+    const ahrConf = await mdadmConf.read(mdadmConfPath)
     // Each section is read by its own collector, through its own watched
     // executor, under its own wall budget (cr.35). A section that throws,
     // overruns, or whose read timed out — even a timeout its collector
@@ -233,6 +244,11 @@ export async function dashboardRoutes(
         ...mountWarnings.value,
         ...backupWarnings.value,
         ...cloudWarnings.value,
+        // The conf fact cards as ONE critical 'ahr' warning whatever the
+        // rest of the section could read (ahr.ro).
+        ...(ahrConf.code === 'unreadable'
+          ? [{ level: 'critical' as const, category: 'ahr' as const, message: ahrConfDashboardMessage(ahrConf.path, ahrConf.reason) }]
+          : []),
         ...ahrWarnings.value,
         ...buildAhrCapacityWarnings(ahrPools.value),
         ...buildFailedCreateWarnings(ahrPools.value.map(p => p.name), jobQueue),

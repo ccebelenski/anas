@@ -122,6 +122,7 @@ export {
   AhrCacheEventRequest,
   AhrCacheState,
   AhrCapacity,
+  AhrConfUnreadable,
   AhrCreateRequest,
   AhrCreateSnapshotRequest,
   AhrDisk,

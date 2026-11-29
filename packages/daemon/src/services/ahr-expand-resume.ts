@@ -333,7 +333,11 @@ export function expansionGuard(
       revision: async o => revisionOf(o.intent),
       unbound: () => `Could not read the identity of AHR pool '${pool.name}' — refusing an expansion that cannot be bound to it`,
     },
-    gates: operation === 'ahr.expand' ? [stateGate, composableGate] : [composableGate],
+    // ahr.ro: the conf gate leads the family's list at the job door too — an
+    // expansion whose mdadm.conf broke while it waited fails with S-refuse
+    // before its next act (the halted-intent machinery then leaves it
+    // resumable, exactly as the other refusals here do).
+    gates: operation === 'ahr.expand' ? [guard.confGate, stateGate, composableGate] : [guard.confGate, composableGate],
     locks: async (o, bound) => guard.claims(o, bound, 'exclusive', { disks }),
   }
   // The confirm happened on the ROUTE's bound; this job door rebuilds its

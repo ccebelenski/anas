@@ -253,6 +253,7 @@ function makeGrid(rowData) {
     }
   }
   buttons.mountsTableNotice = { hidden: true, setHidden(v) { this.hidden = !!v } }
+  buttons.mountsAhrConfNotice = { hidden: true, html: '', setHidden(v) { this.hidden = !!v }, setHtml(v) { this.html = v } }
   const record = { data: rowData, get: k => rowData[k], getData: () => rowData }
   const view = {
     destroyed: false,
@@ -416,6 +417,38 @@ const baseRow = { mountpoint: '/mnt/share', type: 'cifs', source: '//nas/media',
   await flush()
   await flush()
   check(g.grid.buttons.mountsTableNotice.hidden === true, '(3): a readable table hides it again')
+}
+
+// ---- ahr.ro: an unreadable mdadm.conf is said above the grid ----------------------
+
+{
+  const g = select({ ...baseRow })
+  const noticeDock = gridCfg.dockedItems && gridCfg.dockedItems.find(d => d.itemId === 'mountsAhrConfNotice')
+  check(!!noticeDock && noticeDock.hidden === true, 'ahr.ro: the conf notice is declared docked and starts hidden')
+
+  listResponse = { data: [], ahrConfUnreadable: { path: '/etc/mdadm/mdadm.conf', reason: 'EACCES' } }
+  ANAS.mounts.reload(g.view, 'node1', true)
+  await flush()
+  await flush()
+  check(g.grid.buttons.mountsAhrConfNotice.hidden === false, 'ahr.ro: an unreadable mdadm.conf shows the notice')
+  check(/mdadm\.conf cannot be read \(\/etc\/mdadm\/mdadm\.conf: EACCES\)\. Hybrid RAID pools cannot be told from other mounts, so mount changes are refused until it can be read\./.test(g.grid.buttons.mountsAhrConfNotice.html),
+    `ahr.ro: it says what cannot be read, with the path and the reason (got ${g.grid.buttons.mountsAhrConfNotice.html})`)
+
+  listResponse = { data: [], ahrConfUnreadable: { path: '/x/<img src=x onerror=alert(1)>', reason: 'EACCES <b>' } }
+  ANAS.mounts.reload(g.view, 'node1', true)
+  await flush()
+  await flush()
+  check(g.grid.buttons.mountsAhrConfNotice.html.indexOf('<img') === -1 && g.grid.buttons.mountsAhrConfNotice.html.indexOf('<b>') === -1,
+    `ahr.ro: the path and reason carry no raw markup (got ${g.grid.buttons.mountsAhrConfNotice.html})`)
+  check(/&lt;img src=x onerror=alert\(1\)&gt;/.test(g.grid.buttons.mountsAhrConfNotice.html) && /&lt;b&gt;/.test(g.grid.buttons.mountsAhrConfNotice.html),
+    'ahr.ro: the path and reason are encoded once')
+
+  listResponse = { data: [] }
+  ANAS.mounts.reload(g.view, 'node1', true)
+  await flush()
+  await flush()
+  check(g.grid.buttons.mountsAhrConfNotice.hidden === true, 'ahr.ro: a load without the field hides it again')
+  check(g.grid.buttons.mountsAhrConfNotice.html === '', `ahr.ro: and clears its html (got ${g.grid.buttons.mountsAhrConfNotice.html})`)
 }
 
 // ---- follow-up (4): PVE ownership unknown is never an ANAS share ------------------

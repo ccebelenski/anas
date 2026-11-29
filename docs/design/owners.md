@@ -123,6 +123,7 @@ Enforced by the exports row of `config-file-owners.test.ts` and by `resource-bou
 | Which file does an edit write when the path is a symbolic link? | `writableConfPath` in `services/mdadm-conf-owner.ts`: the link's target, so the link stays a link; a link that does not resolve is never written |
 | What do the AHR jobs say about a change? | `services/ahr-mdadm-conf.ts`: sentences and progress lines only |
 | How is one reload command run and reported? | `runReload` in `services/service-reload.ts`, shared with the fstab owner |
+| What is said, and refused, while the file exists and cannot be read? | The sentences: `services/ahr-conf-unreadable.ts`, one function each. The refusal of every Hybrid RAID change: `confGate` and `ahrConfUnreadableRefusal` in `services/ahr-guard.ts`. The notification for a held-off automatic cache recovery: `notifyCacheHeldByConf` in `services/ahr-cache.ts` |
 
 Rules for everything else in the daemon:
 

@@ -14,10 +14,13 @@ import {
   SGDISK_LVM_TYPE,
   UNKNOWN_PV_NAME,
 } from './ahr-cache-state.js'
+import { ahrConfCacheUncheckedBody } from './ahr-conf-unreadable.js'
 import { LVM_MIXED_BLOCK_ARGS, run } from './ahr-exec.js'
 import { readDiskTree } from './ahr-expand-exec.js'
 import { readPoolBandCount, requirePoolVg } from './ahr-identity.js'
 import { isAhrMountReadOnly } from './ahr-topology.js'
+import { mdadmFile } from './mdadm-conf-file.js'
+import { mdadmConf } from './mdadm-conf-owner.js'
 import { BLKID_FOUND, BLKID_NOTHING, blkidContentSignatures } from './partition-device.js'
 import { pveNotify } from './pve-notify.js'
 import { UDEVADM, UDEVADM_SETTLE_BUDGET_MS, udevSettleArgs } from './udev-settle.js'
@@ -1168,4 +1171,26 @@ export async function notifyCacheRecoveryFailed(
     + `The pool cannot serve reads until the cache is removed — every read through a dead dm-cache returns an I/O error. `
     + `Detach the cache from the Hybrid RAID view once the reason above is dealt with.`,
   )
+}
+
+/**
+ * A node-started cache recovery that an unreadable mdadm.conf holds off is
+ * NOT silent (ahr.ro, operator ruling 2026-11-28): ONE question to the file's
+ * owner, and one warning per VG when it answers `unreadable`. Answers whether
+ * the conf is unreadable, so the caller skips its rung on the same read. Both
+ * rungs call it — the boot scan for every cached VG, the udev event for its
+ * pool — and an absent or readable file notifies nobody.
+ */
+export async function notifyCacheHeldByConf(
+  executor: CommandExecutor,
+  vgs: Iterable<string>,
+  when: 'boot' | 'udev',
+  mdadmConfPath?: string,
+): Promise<{ code: 'held', path: string, reason: string } | { code: 'readable' }> {
+  const read = await mdadmConf.read(mdadmFile.resolvedPath({ explicit: mdadmConfPath }))
+  if (read.code !== 'unreadable')
+    return { code: 'readable' }
+  for (const vg of vgs)
+    await pveNotify(executor, 'warning', `AHR read cache not checked: ${vg}`, ahrConfCacheUncheckedBody(vg, when, read.path, read.reason))
+  return { code: 'held', path: read.path, reason: read.reason }
 }

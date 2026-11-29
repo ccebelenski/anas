@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { cifsCredentialKeyKind, FstabOptionList, fstabOptionTokens, isFstabOptionToken, X_ANAS_DISABLED_AUTOMOUNT_TOKEN, X_ANAS_DISABLED_TOKEN } from '../formats/fstab.js'
+import { AhrConfUnreadable } from './ahr.js'
 import { AbsolutePath, SingleLine } from './common.js'
 import { IscsiHeldByLun } from './iscsi.js'
 
@@ -437,6 +438,15 @@ export const MountSummary = z.object({
    * mounted" and the mounts not in fstab vanished.
    */
   tableUnreadable: z.boolean().optional(),
+  /**
+   * ahr.ro (additive; declared beside `tableUnreadable`, the only other
+   * list-level fact keyed here): GET /v1/mounts could not read mdadm.conf
+   * (it EXISTS — an absent conf adds nothing). Hybrid RAID pools cannot be
+   * told from other mounts, so mount changes are refused until it can be
+   * read. This rides the LIST response once, never a row: the rows carry no
+   * per-row variant (a pool just reads un-tagged, the list says why once).
+   */
+  ahrConfUnreadable: AhrConfUnreadable.optional(),
   /**
    * cr3.mounts follow-up (4) (additive): PVE's storage.cfg exists but could
    * not be read, so whether PVE owns this mount is UNKNOWN — `pveManaged`

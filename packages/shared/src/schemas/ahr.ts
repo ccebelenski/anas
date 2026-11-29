@@ -526,6 +526,22 @@ export const AhrUnreadable = z.object({
 })
 export type AhrUnreadable = z.infer<typeof AhrUnreadable>
 
+/**
+ * The `ahrConfUnreadable` fact the GET /v1/ahr and GET /v1/mounts LIST
+ * responses carry (ahr.ro, additive) — mdadm.conf EXISTS but could not be
+ * read, so Hybrid RAID is read-only and mount changes are refused until it
+ * can be read (the 2026-11-28 ruling). The owner's path and errno word, verbatim.
+ * It rides the LIST once and never a row (rows carry no per-row variant);
+ * an ABSENT conf is not this case and adds nothing.
+ */
+export const AhrConfUnreadable = z.object({
+  /** The mdadm.conf path the read tried. */
+  path: z.string(),
+  /** The read's own errno word (for example EISDIR or EACCES). */
+  reason: z.string(),
+})
+export type AhrConfUnreadable = z.infer<typeof AhrConfUnreadable>
+
 /** An AHR pool (GET /v1/ahr/:name — the full §3 structure). */
 export const AhrPool = z.object({
   /** Pool name — also the VG name and the md-name prefix. */

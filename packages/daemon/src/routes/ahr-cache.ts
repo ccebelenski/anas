@@ -7,7 +7,7 @@ import type { DiskIdentityCache } from '../services/disk-identity-cache.js'
 import { AhrCacheEventRequest, AttachAhrCacheRequest, isComposableDisk, PoolName } from '@anas/shared'
 import { dmCacheHealth, DMSETUP_BIN, dmsetupStatusArgs, parseDmsetupStatus } from '../parsers/dmsetup.js'
 import { guardCheck, guarded, sendRefusal } from '../safety/guard.js'
-import { attachAhrCache, cacheDeviceVerdict, detachAhrCache, notifyCacheRecoveryFailed, recoverFailedAhrCache } from '../services/ahr-cache.js'
+import { attachAhrCache, cacheDeviceVerdict, detachAhrCache, notifyCacheHeldByConf, notifyCacheRecoveryFailed, recoverFailedAhrCache } from '../services/ahr-cache.js'
 import { inventoryUnreadableRefusal, isDiskStatusUnknown } from '../services/ahr-disk-recheck.js'
 import { ahrGuard } from '../services/ahr-guard.js'
 import { readPoolBandCount, requirePoolVg } from '../services/ahr-identity.js'
@@ -258,6 +258,7 @@ export async function ahrCacheRoutes(server: FastifyInstance, opts: AhrCacheRout
         },
       },
       gates: [
+        guard.confGate,
         cacheIntentGate,
         // A pool whose volume is not assembled has nothing to put a cache in
         // front of, and `lvconvert` would fail on an inactive LV after the
@@ -337,6 +338,7 @@ export async function ahrCacheRoutes(server: FastifyInstance, opts: AhrCacheRout
       operation: 'ahr.cache.detach',
       object: guard.poolView(poolName, 'a cache detach'),
       gates: [
+        guard.confGate,
         cacheIntentGate,
         // Nothing to detach. TWO things count as something: a live cache
         // target, and a `<pool>-cache<n>` slice still sitting on a disk with
@@ -439,12 +441,20 @@ export async function ahrCacheRoutes(server: FastifyInstance, opts: AhrCacheRout
     const spec: GuardSpec<AhrPool> = {
       operation: 'ahr.cache.detach',
       object: guard.poolView(poolName, 'a cache recovery'),
-      gates: [guard.intentGate('the automatic cache recovery is skipped; it re-runs on the next event or at the next daemon start')],
+      gates: [
+        guard.confGate,
+        guard.intentGate('the automatic cache recovery is skipped; it re-runs on the next event or at the next daemon start'),
+      ],
       locks: async (pool, bound) => guard.claims(pool, bound, 'exclusive'),
     }
     const pre = await guardCheck(spec)
-    if ('refusal' in pre)
+    if ('refusal' in pre) {
+      // ahr.ro: nobody is at a keyboard when udev raises this, so a recovery
+      // held off by an unreadable mdadm.conf is announced (the helper asks
+      // the file's owner and notifies only for that cause).
+      await notifyCacheHeldByConf(executor, [poolName], 'udev', mdadmConfPath)
       return sendRefusal(reply, pre.refusal)
+    }
 
     // A cache job already in flight IS the recovery (a detach submitted by the
     // operator a second earlier does the same three commands). Answering 409

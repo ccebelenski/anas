@@ -727,6 +727,23 @@ describe('ahr-boot-scan branch (d) — the skips the rung must not keep silent o
     return executor
   }
 
+  it('ahr.ro: mdadm.conf unreadable and a VG carries a cache: the recovery is held off and the operator is told, once per cached VG', async () => {
+    // A directory at the conf path: the file exists and cannot be read (EISDIR).
+    const confDir = join(dir, 'conf-as-dir')
+    await mkdir(confDir)
+    process.env.ANAS_MDADM_CONF = confDir
+    const executor = buildExecutor('missing')
+    const lines: string[] = []
+    const report = await ahrBootScan(executor, { intentDir: dir, log: l => lines.push(l), jobQueue: new JobQueue() })
+    assert.deepEqual(report.cacheRecovered, [])
+    assert.deepEqual(rungCalls(executor), [], 'no recovery while the pools cannot be identified')
+    assert.ok(lines.some(l => /cache-rung=skipped reason=mdadm-conf-unreadable vgs=tank /.test(l)), lines.join('\n'))
+    const told = executor.calls.filter(c => c.command === '/usr/bin/perl' && c.args[3] === 'AHR read cache not checked: tank')
+    assert.equal(told.length, 1, 'one notification for the one cached VG')
+    assert.equal(told[0].args[2], 'warning')
+    assert.equal(told[0].args[4], `Volume group 'tank' carries a read cache, and mdadm.conf cannot be read (${confDir}: EISDIR), so ANAS did not check at start-up whether that cache has failed; the automatic recovery of a failed or missing cache device did not run. If 'tank' is an AHR pool whose cache device has failed, every read on the pool returns an I/O error until the cache is removed. Make the file readable, then check the pool in the Hybrid RAID view and Detach the cache there if it reads failed.`)
+  })
+
   it('topology unreadable and a VG carries a cache: the operator is told, once per cached VG, and nothing acts (M8)', async () => {
     const executor = unreadableTopology(lvsJson('missing'))
     const lines: string[] = []

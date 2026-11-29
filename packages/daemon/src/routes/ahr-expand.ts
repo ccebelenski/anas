@@ -14,7 +14,7 @@ import { executeReadd } from '../services/ahr-expand-exec.js'
 // The §5.3 recompute-and-continue core is shared with the daemon boot scan
 // (services/ahr-boot-scan.ts) — ONE implementation, no drift (single source).
 import { computePlan, resolveApproved, resumeExpansion, submitExpansion } from '../services/ahr-expand-resume.js'
-import { ahrGuard, expansionStateRefusal } from '../services/ahr-guard.js'
+import { ahrConfUnreadableRefusal, ahrGuard, expansionStateRefusal } from '../services/ahr-guard.js'
 import { poolIntentIdentity } from '../services/ahr-identity.js'
 import { AhrIntentConflictError, clearIntent, readPoolIntent, writeIntent } from '../services/ahr-intent.js'
 import { AhrPlanError, expansionGain, fmtBytes, fmtKnownBytes } from '../services/ahr-layout.js'
@@ -76,6 +76,17 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
   const guard = ahrGuard({ executor, intentDir, iscsiPaths: () => ({}), mdadmConfPath })
 
   // ---- shared helpers ------------------------------------------------------
+
+  /**
+   * ahr.ro (the 2026-11-28 ruling): while mdadm.conf exists but cannot be
+   * read, nothing that changes a pool runs. The expand/replace/resume routes
+   * confirm through `boundPass` (no gate list at the route), so they ask the
+   * conf gate (`ahrConfUnreadableRefusal`, services/ahr-guard.ts) as their
+   * first act, before the pool is even read — a conf the read cannot see
+   * never answers "pool not found" at a changing door. The job door is
+   * covered by `confGate` inside the expansion job's own spec
+   * (services/ahr-expand-resume.ts, `expansionGuard`).
+   */
 
   /**
    * The bound confirm of a door whose job runs on the expansion job's own
@@ -349,6 +360,9 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
     const identity = requireIdentity(request, reply)
     if (!identity)
       return
+    const confRefused = await ahrConfUnreadableRefusal(mdadmConfPath)
+    if (confRefused)
+      return sendRefusal(reply, confRefused)
     const pool = await loadPool(request.params.name, reply)
     if (!pool)
       return
@@ -425,6 +439,9 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
     const identity = requireIdentity(request, reply)
     if (!identity)
       return
+    const confRefused = await ahrConfUnreadableRefusal(mdadmConfPath)
+    if (confRefused)
+      return sendRefusal(reply, confRefused)
     const pool = await loadPool(request.params.name, reply)
     if (!pool)
       return
@@ -530,6 +547,7 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
           : base.unbound(part),
       },
       gates: [
+        guard.confGate,
         async o => !o.intent
           ? { status: 409, code: 'CONFLICT', message: `Pool '${o.name}' has no expansion intent to abandon.` }
           : null,
@@ -590,6 +608,9 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
     const identity = requireIdentity(request, reply)
     if (!identity)
       return
+    const confRefused = await ahrConfUnreadableRefusal(mdadmConfPath)
+    if (confRefused)
+      return sendRefusal(reply, confRefused)
     const pool = await loadPool(request.params.name, reply)
     if (!pool)
       return
@@ -691,6 +712,7 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
       operation: 'ahr.readd',
       object: guard.poolView(poolName, 'a re-add'),
       gates: [
+        guard.confGate,
         guard.intentGate('Resume or Abandon it first; a member rejoin is never interleaved with an expansion'),
         async pool => pool.arrays.some(a => a.sync?.action === 'reshape')
           ? { status: 409, code: 'CONFLICT', message: `pool '${pool.name}' is reshaping — wait for the reshape to finish before re-adding a member` }

@@ -211,6 +211,7 @@ export async function ahrSnapshotRoutes(server: FastifyInstance, opts: AhrSnapsh
       operation: 'ahr.snapshot.create',
       object: guard.poolView(poolName, 'a snapshot'),
       gates: [
+        guard.confGate,
         ...SNAPSHOT_GATES,
         // Reject a name that already exists (a snapshot create should never clobber).
         async (pool, reads) => (await snapshotsOnce(pool, reads)).some(s => s.name === name)
@@ -248,7 +249,7 @@ export async function ahrSnapshotRoutes(server: FastifyInstance, opts: AhrSnapsh
     const spec: GuardSpec<AhrPool> = {
       operation: 'ahr.snapshot.delete',
       object: guard.poolView(poolName, 'a snapshot delete'),
-      gates: [...SNAPSHOT_GATES, snapshotExistsGate(snap)],
+      gates: [guard.confGate, ...SNAPSHOT_GATES, snapshotExistsGate(snap)],
       locks: async (pool, bound) => guard.claims(pool, bound, 'shared'),
     }
     const pre = await guardCheck(spec)
@@ -302,6 +303,7 @@ export async function ahrSnapshotRoutes(server: FastifyInstance, opts: AhrSnapsh
       operation: 'ahr.snapshot.rollback',
       object: guard.poolView(poolName, 'a rollback'),
       gates: [
+        guard.confGate,
         ...SNAPSHOT_GATES,
         guard.systemPoolGate,
         guard.lunGate('Rolling back'),

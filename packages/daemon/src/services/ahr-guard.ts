@@ -5,11 +5,15 @@ import type { Gate, GuardBound, GuardReads, ObjectView, Refusal } from '../safet
 import type { PoolIntent } from './ahr-intent.js'
 import type { IscsiClaimCache } from './iscsi-held.js'
 import type { IscsiPaths } from './iscsi.js'
+import type { MdadmDocRead } from './mdadm-conf-owner.js'
 import { currentLane } from '../executor/deadline.js'
 import { ahrPoolClaims, diskClaim } from '../safety/guard.js'
+import { ahrConfChangeRefusal } from './ahr-conf-unreadable.js'
 import { readPoolIntent } from './ahr-intent.js'
 import { AHR_FINDMNT_ARGS, readAhrPools } from './ahr-topology.js'
 import { createIscsiClaimCache, heldByLun, heldByLunRefusal } from './iscsi-held.js'
+import { mdadmFile } from './mdadm-conf-file.js'
+import { mdadmConf } from './mdadm-conf-owner.js'
 import { ahrSystemMountRefusal, systemMountPoolsFromJson } from './system-mounts.js'
 
 /**
@@ -60,6 +64,27 @@ export async function ahrPoolHeldByLun(
 export function ahrHeldByLunConflict(what: string, action: string, held: IscsiHeldByLun) {
   const refusal = heldByLunRefusal(what, action, held)
   return { error: { code: 'CONFLICT', reason: refusal.reason, message: refusal.message } }
+}
+
+/**
+ * The S-refuse for an unreadable mdadm.conf read, or null when the read SAW
+ * the file (or it is honestly absent — a node with no array has no file, and
+ * everything behaves as today). The ONE turn of the owner's fact into the
+ * refusal; the sentence itself lives in services/ahr-conf-unreadable.ts.
+ */
+function confRefusalFrom(read: MdadmDocRead): Refusal | null {
+  return read.code === 'unreadable' ? ahrConfChangeRefusal(read.path, read.reason) : null
+}
+
+/**
+ * Ask the mdadm.conf fact NOW — the refusal an AHR door answers with before
+ * its first act, for the doors that run no guard gate list at the route (the
+ * create family's expand/replace/resume confirms, the access PUT). A door
+ * that runs the guard gets the same refusal from `confGate` (or from the
+ * pool view's answer to a missing pool) instead of asking twice.
+ */
+export async function ahrConfUnreadableRefusal(mdadmConfPath?: string): Promise<Refusal | null> {
+  return confRefusalFrom(await mdadmConf.read(mdadmFile.resolvedPath({ explicit: mdadmConfPath })))
 }
 
 /** The pool's array UUIDs, sorted — part of every AHR verb's bound identity. */
@@ -121,6 +146,8 @@ export function ahrGuard(deps: AhrGuardDeps) {
 
   /** One guard run's reads (never shared between the route's run and the job's). */
   const reads = {
+    /** Can mdadm.conf be read? Asked through its owner, once per guard run (ahr.ro). */
+    conf: (r: GuardReads): Promise<MdadmDocRead> => r.once('ahr-conf', () => mdadmConf.read(mdadmFile.resolvedPath({ explicit: deps.mdadmConfPath }))),
     /** The AHR topology — every pool `readAhrPools` names now. */
     pools: (r: GuardReads): Promise<AhrPool[]> => r.once('ahr-pools', () => readAhrPools(executor, deps.mdadmConfPath)),
     /** `findmnt` in the AHR table shape — the system-pool gate and the mountpoint collision gate share it. */
@@ -139,9 +166,18 @@ export function ahrGuard(deps: AhrGuardDeps) {
    * job is another pool: the job fails IDENTITY_MISMATCH and nothing runs.
    */
   function poolView(name: string, noun: string): ObjectView<AhrPool> {
+    // This run's conf refusal, held from the object read: with an unreadable
+    // conf `readAhrPools` reads "no pins" and may not name the pool at all —
+    // the answer to a missing pool is then S-refuse, never a 404 derived
+    // from a read that did not see (ahr.ro).
+    let unreadableConf: Refusal | null = null
     return {
       what: `AHR pool '${name}'`,
-      read: async r => (await reads.pools(r)).find(p => p.name === name) ?? null,
+      read: async (r) => {
+        unreadableConf = confRefusalFrom(await reads.conf(r))
+        return (await reads.pools(r)).find(p => p.name === name) ?? null
+      },
+      notFound: () => unreadableConf ?? { status: 404, code: 'NOT_FOUND', message: `AHR pool '${name}' not found` },
       id: async pool => ({
         arrays: poolArrayUuids(pool).join(','),
         ...(pool.vg.uuid ? { vgUuid: pool.vg.uuid } : {}),
@@ -243,7 +279,19 @@ export function ahrGuard(deps: AhrGuardDeps) {
     return [...ahrPoolClaims(pool.name, pool.vg.uuid, mode, { namespace: opts.namespace }), ...disks.map(id => diskClaim(id)), ...(opts.extra ?? [])]
   }
 
-  return { reads, poolView, systemPoolGate, lunGate, intentGate, inFlightGate, claims }
+  /**
+   * The CONF gate (ahr.ro, the 2026-11-28 ruling): while mdadm.conf exists
+   * but cannot be read, the node's Hybrid RAID pools cannot be identified
+   * safely, so every verb that CHANGES a pool refuses with S-refuse (503
+   * UNAVAILABLE) — FIRST in every changing verb's gate list, at both doors
+   * (a job whose conf broke while it waited fails before its first act).
+   * An ABSENT conf passes: a node with no array has no file.
+   */
+  // `unknown` so it fits every AHR spec's object type (the create's
+  // NewAhrPool as much as a read pool) — the gate never looks at the object.
+  const confGate: Gate<unknown> = async (_pool, r) => confRefusalFrom(await reads.conf(r))
+
+  return { reads, confGate, poolView, systemPoolGate, lunGate, intentGate, inFlightGate, claims }
 }
 
 export type AhrGuard = ReturnType<typeof ahrGuard>

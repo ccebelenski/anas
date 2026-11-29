@@ -7,6 +7,7 @@ import type { IscsiPaths } from '../services/iscsi.js'
 import { PoolName, SetAccessRequest } from '@anas/shared'
 import { guardCheck, guardConfirm, guarded, sendRefusal } from '../safety/guard.js'
 import { createAccessService, SET_ACCESS_PRESENTATION_ONLY, signedAccessRequest } from '../services/access.js'
+import { ahrConfUnreadableRefusal } from '../services/ahr-guard.js'
 import { readAhrPools } from '../services/ahr-topology.js'
 import { requireIdentity } from './identity.js'
 
@@ -98,6 +99,13 @@ export async function ahrAccessRoutes(
     if (!identity)
       return
 
+    // ahr.ro: an access write on a pool CHANGES it, and this door resolves
+    // the pool itself (no ahrGuard gate list) — so the conf gate is asked as
+    // its first act: while mdadm.conf exists but cannot be read, S-refuse.
+    const confRefused = await ahrConfUnreadableRefusal(mdadmConfPath)
+    if (confRefused)
+      return sendRefusal(reply, confRefused)
+
     // Story cr.37: the one `fs.setAccess` guard spec — the pool resolves to
     // its mount (404), a PVE storage path at or above the mount (400) and,
     // for applyToExisting, one inside the tree (400), the directory read and
@@ -108,6 +116,9 @@ export async function ahrAccessRoutes(
       address: { pool: request.params.name },
       req,
       resolve: () => resolve(request.params.name),
+      // ahr.ro review: the SAME refusal at the job door — a write accepted
+      // while the conf could be read must not act after it became unreadable.
+      before: [async () => ahrConfUnreadableRefusal(mdadmConfPath)],
     })
     const pre = await guardCheck(spec)
     if ('refusal' in pre)

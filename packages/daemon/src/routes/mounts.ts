@@ -960,14 +960,21 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
       readAhrSpecs(),
     ])
     // The LIST keeps the documented fail-open (an unreadable conf shows no AHR
-    // tags); only the mutation gate refuses on it.
+    // tags; only the mutation gate refuses on it), and since ahr.ro it SAYS
+    // so: the unreadable answer rides the response as `ahrConfUnreadable`
+    // (additive, list-level — the rows keep showing what they can, the list
+    // names the problem once; the panel notices beside the grid).
     const rows = buildInventory(findmntText, fstabText, pveMountPaths, ahrRead.code === 'ok' ? ahrRead.specs : new Set<string>())
     await probeInventoryHealth(executor, rows)
     // Story iscsi.6: which mounts a LUN's image file sits under, so Unmount and
     // Remove can be greyed with the reason attached. ONE claims read for the
     // whole grid; additive, so a mount nothing holds carries no field.
     await annotateHeldByLun(rows)
-    return { data: rows, ...(findmntText === null ? { tableUnreadable: true } : {}) }
+    return {
+      data: rows,
+      ...(findmntText === null ? { tableUnreadable: true } : {}),
+      ...(ahrRead.code === 'unreadable' ? { ahrConfUnreadable: { path: ahrRead.path, reason: ahrRead.reason } } : {}),
+    }
   })
 
   // --- GET /mounts/:mountpoint — detail (mountpoint is URL-encoded) --------

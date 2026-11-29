@@ -11,7 +11,7 @@ import { getProgram } from '../parsers/mdadm-conf.js'
 import { MDSTAT_CAT_ARGS, parseMdstat } from '../parsers/mdstat.js'
 import { guardCheck, guarded, GuardRefusalError } from '../safety/guard.js'
 import { IdentityMismatchError } from '../safety/stable-id.js'
-import { cachedVgNames, notifyCacheRecoveryFailed, recoverFailedAhrCache } from './ahr-cache.js'
+import { cachedVgNames, notifyCacheHeldByConf, notifyCacheRecoveryFailed, recoverFailedAhrCache } from './ahr-cache.js'
 import { resumeExpansion } from './ahr-expand-resume.js'
 import { isSubvolLayoutMount, mountAhrPool, readAhrPoolLine } from './ahr-fstab.js'
 import { ahrGuard } from './ahr-guard.js'
@@ -513,7 +513,18 @@ export async function ahrBootScan(executor: CommandExecutor, opts: BootScanOptio
   // what is known: the VG carries a cache and its state was not checked.
   const cachedVgs = await cachedVgNames(executor)
   let cacheCandidates: AhrPool[] = []
-  if (cachedVgs.size > 0) {
+  // ahr.ro (operator ruling 2026-11-28): while mdadm.conf cannot be read the
+  // pools cannot be identified safely, so the rung acts on nothing — and says
+  // so, once per cached VG, as it does for an unreadable topology. Asked
+  // BEFORE the pool read: with an unreadable conf that read may not name the
+  // pool at all, and the skip would be silent.
+  const confHold = cachedVgs.size > 0
+    ? await notifyCacheHeldByConf(executor, cachedVgs, 'boot', opts.mdadmConfPath)
+    : { code: 'readable' as const }
+  if (confHold.code === 'held') {
+    log(`ahr.boot cache-rung=skipped reason=mdadm-conf-unreadable vgs=${[...cachedVgs].join(',')} detail=${confHold.path}: ${confHold.reason}`)
+  }
+  else if (cachedVgs.size > 0) {
     try {
       cacheCandidates = [...(await loadPools()).values()].filter(p => cachedVgs.has(p.name))
     }
@@ -802,6 +813,9 @@ function bootCacheSpec(guard: ReturnType<typeof ahrGuard>, poolName: string): Gu
     operation: 'ahr.cache.detach',
     object: guard.poolView(poolName, 'a boot cache recovery'),
     gates: [
+      // ahr.ro: an unreadable mdadm.conf holds the boot rung off too — it
+      // says why, and the next daemon start or cache event re-runs it.
+      guard.confGate,
       guard.intentGate('the automatic cache recovery is skipped at start-up; it re-runs at the next daemon start or cache event once the expansion completes or is abandoned'),
       // The evidence, asked again on the pool each door reads: only `failed`
       // is evidence enough to act on (see the rung's comment above).

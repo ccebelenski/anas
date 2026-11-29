@@ -1,7 +1,7 @@
 import type { Job } from '@anas/shared'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
@@ -488,6 +488,26 @@ describe('AHR cache removal event (ahrcache.1 slice 2)', () => {
     assert.match(body, /Pool 'tank' has a read cache that has failed/)
     // The reason, verbatim from the gate that refused the recovery (cr.22).
     assert.match(body, /volume group 'tank' has no physical volume that is this pool's own array or cache slice/)
+  })
+
+  it('ahr.ro: mdadm.conf unreadable — the recovery is refused, nothing runs, and the operator is told once', async () => {
+    await build('failed')
+    const confDir = join(dir, 'conf-as-dir')
+    await mkdir(confDir)
+    process.env.ANAS_MDADM_CONF = confDir
+    try {
+      const res = await postEvent()
+      assert.equal(res.statusCode, 503, res.body)
+      assert.equal(executor.calls.filter(c => c.command === '/usr/sbin/lvconvert' || c.command === '/usr/sbin/vgreduce').length, 0)
+      const told = executor.calls.filter(c => c.command === '/usr/bin/perl')
+      assert.equal(told.length, 1, 'one notification')
+      assert.equal(told[0].args[2], 'warning')
+      assert.equal(told[0].args[3], 'AHR read cache not checked: tank')
+      assert.equal(told[0].args[4], `A read cache device of 'tank' was reported removed, and mdadm.conf cannot be read (${confDir}: EISDIR), so ANAS did not check whether that cache has failed; the automatic recovery of a failed or missing cache device did not run. If 'tank' is an AHR pool whose cache device has failed, every read on the pool returns an I/O error until the cache is removed. Make the file readable, then check the pool in the Hybrid RAID view and Detach the cache there if it reads failed.`)
+    }
+    finally {
+      delete process.env.ANAS_MDADM_CONF
+    }
   })
 
   it('refuses while a cache job is already in flight on the pool', async () => {

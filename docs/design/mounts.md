@@ -6,7 +6,7 @@ Identity is the URL-encoded mountpoint (the NFS-exports precedent). Pure managem
 
 | Method | Path | Description | Response |
 |--------|------|-------------|----------|
-| `GET` | `/v1/mounts` | Inventory: remote + local + PVE-tagged; configured (fstab) vs actual (findmnt) vs health per entry. A mount table that could not be read leaves each row's `mounted` `null` and the list carries `tableUnreadable: true`; a `storage.cfg` that exists and could not be read marks rows `pveOwnershipUnknown`, and every mutation refuses on that read | `200` |
+| `GET` | `/v1/mounts` | Inventory: remote + local + PVE-tagged; configured (fstab) vs actual (findmnt) vs health per entry. A mount table that could not be read leaves each row's `mounted` `null` and the list carries `tableUnreadable: true`; an `/etc/mdadm/mdadm.conf` that exists and could not be read adds `ahrConfUnreadable: { path, reason }` to the list (Hybrid RAID pools cannot be told from other mounts; mount changes are refused); a `storage.cfg` that exists and could not be read marks rows `pveOwnershipUnknown`, and every mutation refuses on that read | `200` |
 | `POST` | `/v1/mounts` | Create: write fstab (if persistent) + mount now | `202` with job |
 | `GET` | `/v1/mounts/:mountpoint` | Detail: fstab line as written, effective options, health, capacity | `200` |
 | `PUT` | `/v1/mounts/:mountpoint` | Edit options/credentials → fstab rewrite + remount. A save whose line would be unchanged and that sends no credentials writes nothing and remounts nothing (`{updated, unchanged: true}`) | `202` with job |

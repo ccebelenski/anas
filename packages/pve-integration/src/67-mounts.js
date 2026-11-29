@@ -616,6 +616,9 @@
             // be listed) and nothing in it is known mounted or not. Said above
             // the grid, never left to read as "No mounts found".
             setTableNotice(grid, !!(res && res.tableUnreadable));
+            // ahr.ro: mdadm.conf could not be read — the rows show what they
+            // can and the list says once why Hybrid RAID is read-only here.
+            setAhrConfNotice(grid, res && res.ahrConfUnreadable);
             var rows = [];
             for (var i = 0; i < list.length; i++) {
                 rows.push(mountRow(list[i]));
@@ -668,6 +671,7 @@
 
     ANAS.mounts = ANAS.mounts || {};
     ANAS.mounts.reload = loadMounts;
+    ANAS.mounts.ahrConfNotice = ahrConfNoticeHtml;
 
     // Show or hide the "mount table could not be read" notice docked above the
     // grid (cr3.mounts follow-up (3)).
@@ -676,6 +680,38 @@
             var notice = grid.down('#mountsTableNotice');
             if (notice) {
                 notice.setHidden(!unreadable);
+            }
+        } catch (e) {
+            // non-fatal
+        }
+    }
+
+    // ahr.ro: the notice for an mdadm.conf that exists but cannot be read —
+    // Hybrid RAID pools cannot be told from other mounts, so mount changes
+    // are refused until it can be read. Empty when there is nothing to say
+    // (the field is absent); one t('...') call per fixed fragment, every value
+    // from the daemon encoded (the smbOtherConfigNotice pattern).
+    function ahrConfNoticeHtml(info) {
+        if (!info || !info.path) {
+            return '';
+        }
+        return '<span style="color:var(--anas-warn,#b06a12);">'
+            + '<i class="fa fa-exclamation-triangle" style="margin-right:5px;"></i>'
+            + enc(t('mdadm.conf cannot be read')) + ' ('
+            + enc(info.path) + ': ' + enc(info.reason) + '). '
+            + enc(t('Hybrid RAID pools cannot be told from other mounts, so mount changes are refused until it can be read.'))
+            + '</span>';
+    }
+
+    // Shown on every load that carries the field and hidden on the next one
+    // without it (a stale notice after the file became readable is a defect).
+    function setAhrConfNotice(grid, info) {
+        try {
+            var notice = grid.down('#mountsAhrConfNotice');
+            if (notice) {
+                var html = ahrConfNoticeHtml(info);
+                notice.setHtml(html);
+                notice.setHidden(!html);
             }
         } catch (e) {
             // non-fatal
@@ -3075,6 +3111,17 @@
                             + '<i class="fa fa-exclamation-triangle" style="margin-right:5px;"></i>'
                             + enc(t('ANAS could not read the kernel mount table (findmnt). Whether anything is mounted is unknown, and mounts that are not in /etc/fstab cannot be listed until it can be read.'))
                             + '</span>',
+                    }, {
+                        // ahr.ro: shown by loadMounts while the list response
+                        // carries ahrConfUnreadable (its html is built per
+                        // load, so the notice hides again without the field).
+                        xtype: 'component',
+                        dock: 'top',
+                        itemId: 'mountsAhrConfNotice',
+                        cls: 'anas-mounts-ahr-conf-notice',
+                        hidden: true,
+                        padding: '6 10',
+                        html: '',
                     }],
                     viewConfig: {
                         getRowClass: function (record) {

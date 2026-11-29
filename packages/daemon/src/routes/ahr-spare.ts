@@ -105,6 +105,7 @@ export async function ahrSpareRoutes(server: FastifyInstance, opts: AhrSpareRout
         },
       },
       gates: [
+        guard.confGate,
         spareIntentGate,
         async (pool) => {
           const already = pool.disks.find(d => d.id === diskId)
@@ -204,6 +205,7 @@ export async function ahrSpareRoutes(server: FastifyInstance, opts: AhrSpareRout
       operation: 'ahr.spare.remove',
       object: guard.poolView(poolName, 'a spare removal'),
       gates: [
+        guard.confGate,
         spareIntentGate,
         async pool => pool.disks.some(d => d.id === diskId)
           ? null

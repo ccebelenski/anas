@@ -191,7 +191,7 @@ const Ext = {
 const sandbox = { window: { ANAS, document }, document, Ext, console, Promise, Date, setTimeout: (fn) => { fn(); return 1 }, clearTimeout() {} }
 vm.createContext(sandbox)
 vm.runInContext(splice('39-ahr-composer.js', '{ makeState: makeState, loadDisks: loadDisks, wireStatic: wireStatic, commit: commit, nameValid: nameValid, syncCreateButton: syncCreateButton }'), sandbox, { filename: '39-ahr-composer.js' })
-vm.runInContext(splice('39-ahr.js', '{ detailHtml: detailHtml, poolBands: poolBands, renderUsed: renderUsed, renderFree: renderFree, renderCapacityPct: renderCapacityPct, renderUsable: renderUsable, renderActivity: renderActivity, renderGridState: renderGridState, renderMount: renderMount, updateButtons: updateButtons, changeMountpoint: changeMountpoint, openExpand: openExpand, openReplace: openReplace, openAddSpare: openAddSpare, openAttachCache: openAttachCache, expandConfirmIntro: expandConfirmIntro, fmtSnapCreated: fmtSnapCreated, renderPoolState: renderPoolState, planLiveHtml: planLiveHtml, loadPools: loadPools }'), sandbox, { filename: '39-ahr.js' })
+vm.runInContext(splice('39-ahr.js', '{ detailHtml: detailHtml, poolBands: poolBands, renderUsed: renderUsed, renderFree: renderFree, renderCapacityPct: renderCapacityPct, renderUsable: renderUsable, renderActivity: renderActivity, renderGridState: renderGridState, renderMount: renderMount, updateButtons: updateButtons, changeMountpoint: changeMountpoint, openExpand: openExpand, openReplace: openReplace, openAddSpare: openAddSpare, openAttachCache: openAttachCache, expandConfirmIntro: expandConfirmIntro, fmtSnapCreated: fmtSnapCreated, renderPoolState: renderPoolState, planLiveHtml: planLiveHtml, loadPools: loadPools, ahrConfNoticeHtml: ahrConfNoticeHtml }'), sandbox, { filename: '39-ahr.js' })
 const C = ANAS['__harness_39-ahr-composer.js']
 const A = ANAS['__harness_39-ahr.js']
 
@@ -945,6 +945,58 @@ const OFFERABLE = ['ata-BLANK']
   A.loadPools(g, 'n1')
   await settle()
   ok('ahr.r1: no rows and nothing unreadable brings the empty text back', g.view.emptyText === EMPTY, JSON.stringify(g.view.emptyText))
+}
+
+// ---- ahr.ro — the mdadm.conf-unreadable notice above the grid ---------------
+// The read carried on WITHOUT its pins: the daemon says so once on the list
+// response, the panel says it above the grid, and the notice hides again on
+// the next load that comes back without the field.
+
+{
+  const conf = { hidden: true, html: '', update(h) { this.html = h }, setHidden(b) { this.hidden = b } }
+  const store = { rows: [], loadData(r) { this.rows = r }, findRecord() { return null }, getCount() { return this.rows.length } }
+  const btns = {}
+  const g = {
+    conf,
+    store,
+    destroyed: false,
+    destroying: false,
+    setLoading() {},
+    getStore() { return store },
+    getView() { return { emptyText: '', refresh() {} } },
+    getSelection() { return [] },
+    getSelectionModel() { return { select() {} } },
+    down(sel) {
+      const id = sel.replace(/^#/, '')
+      if (id === 'ahrConfNotice') { return conf }
+      if (!btns[id]) {
+        btns[id] = { id, setDisabled(d) { this.disabled = d }, setHidden(h) { this.hidden = h }, setTooltip(t) { this.tip = t } }
+      }
+      return btns[id]
+    },
+  }
+
+  ok('ahr.ro: no field builds no notice', A.ahrConfNoticeHtml(undefined) === '' && A.ahrConfNoticeHtml(null) === '')
+
+  routes = { 'GET /ahr': { data: [pool()], ahrConfUnreadable: { path: '/etc/mdadm/mdadm.conf', reason: 'EACCES' } } }
+  A.loadPools(g, 'n1')
+  await settle()
+  ok('ahr.ro: the notice is shown while the field is on the response', conf.hidden === false)
+  ok('ahr.ro: it carries the sentence, the path and the reason',
+    text(conf.html).includes('mdadm.conf cannot be read (/etc/mdadm/mdadm.conf: EACCES). Hybrid RAID is read-only until it can be read.'), conf.html)
+  ok('ahr.ro: the readable pools still load beside the notice', g.store.rows.length === 1 && g.store.rows[0].name === 'tank')
+
+  routes = { 'GET /ahr': { data: [pool()], ahrConfUnreadable: { path: '/x/<img src=x onerror=alert(1)>', reason: 'EACCES <b>' } } }
+  A.loadPools(g, 'n1')
+  await settle()
+  ok('ahr.ro: the path and reason are encoded — no raw markup',
+    !/<img|<b>/.test(conf.html) && /&lt;img src=x onerror=alert\(1\)&gt;/.test(conf.html) && /&lt;b&gt;/.test(conf.html), conf.html)
+
+  routes = { 'GET /ahr': { data: [pool()] } }
+  A.loadPools(g, 'n1')
+  await settle()
+  ok('ahr.ro: a load without the field hides the notice again', conf.hidden === true)
+  ok('ahr.ro: and clears its html', conf.html === '', conf.html)
 }
 
 console.log(`cr3-ahr-panel: ${passed} passed, ${failed} failed`)

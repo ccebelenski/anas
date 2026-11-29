@@ -657,6 +657,10 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
         unbound: () => `Could not bind the create of AHR pool '${req.name}'`,
       },
       gates: [
+        // ahr.ro: no pool is built while mdadm.conf cannot be read — the
+        // create's own list gets the same conf gate first (the service's
+        // re-check behind it asks the same owner, never this sentence).
+        guard.confGate,
         // cr.52 (review H1): the create's mountpoint runs the one shared
         // system-path refusal (like every door that sets one) — at the route
         // and again in the job, before a single disk is wiped.
@@ -840,6 +844,7 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
       operation: 'ahr.mountpoint',
       object: guard.poolView(name, 'a mountpoint change'),
       gates: [
+        guard.confGate,
         async pool => mp === pool.mountpoint
           ? { status: 400, code: 'VALIDATION_ERROR', message: `'${mp}' is already this pool's mountpoint` }
           : null,
@@ -960,6 +965,7 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
       operation: 'ahr.remount',
       object: guard.poolView(name, 'a remount'),
       gates: [
+        guard.confGate,
         async (pool) => {
           // cr3 review 5: an ABSENT `mountedReadOnly` (the mount table could
           // not be read) is not "read-write" — say what could not be read.
@@ -1154,6 +1160,7 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
       operation: 'ahr.destroy',
       object: guard.poolView(name, 'a destroy'),
       gates: [
+        guard.confGate,
         guard.inFlightGate(AHR_JOB_OPERATIONS),
         runningIntentGate,
         guard.systemPoolGate,
@@ -1329,6 +1336,7 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
       operation: 'ahr.scrub',
       object: guard.poolView(name, 'a scrub'),
       gates: [
+        guard.confGate,
         // Unreachable before busy (issue #18): a scrub reads every byte
         // through the btrfs filesystem and then checks each band array, and an
         // offline pool has neither — the volume is not assembled. "is offline"
@@ -1473,6 +1481,7 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
           : view.unbound(part),
       },
       gates: [
+        guard.confGate,
         async pool => (!pool.mounted || pool.mountpoint.startsWith('/dev/'))
           ? { status: 409, code: 'CONFLICT', message: `AHR pool '${pool.name}' is not mounted: a repair resolves the block through the live filesystem` }
           : null,
@@ -1651,6 +1660,9 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
     bandRefusal: (pool: AhrPool) => Promise<{ reason: string, code: string } | null>
   }): Gate<AhrPool>[] {
     return [
+      // ahr.ro: the band verbs (parity rewrite, mirror reconcile) write md
+      // state through the pool — the conf gate leads their shared list.
+      guard.confGate,
       async pool => pool.arrays.some(a => a.band === args.band)
         ? null
         : { status: 400, code: 'VALIDATION_ERROR', message: `AHR pool '${pool.name}' has no band r${args.band}: its bands are ${pool.arrays.map(a => `r${a.band}`).join(', ') || 'none'}` },

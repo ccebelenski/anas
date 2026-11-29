@@ -15,6 +15,8 @@ import { AhrPlanError, planFreshLayout } from '../services/ahr-layout.js'
 import { ahrPoolNamed, AhrTopologyUnreadableError, ahrUnreadableEntries, readAhrTopology, withExpansionIntent } from '../services/ahr-topology.js'
 import { createIscsiClaimCache, heldByLun } from '../services/iscsi-held.js'
 import { kernelInfo } from '../services/kernel-version.js'
+import { mdadmFile } from '../services/mdadm-conf-file.js'
+import { mdadmConf } from '../services/mdadm-conf-owner.js'
 import { collectDisks } from './disks.js'
 
 /**
@@ -116,7 +118,18 @@ export async function ahrRoutes(
     }
     const unreadable = ahrUnreadableEntries(topology)
     const data = await annotateHeldByLun(await Promise.all(topology.pools.map(withIntent)))
-    return unreadable.length > 0 ? { data, unreadable } : { data }
+    // ahr.ro (additive): the read carried on WITHOUT its pins — mdadm.conf
+    // exists but could not be read — so the list says it once, beside the
+    // rows it could still build (Hybrid RAID is read-only until the file can
+    // be read). A THROWING topology read above is unchanged: the operator
+    // sees the existing 503 sentence, which already names the file when
+    // arrays are unread too (AhrConfUnreadableError, row 5).
+    const conf = await mdadmConf.read(mdadmFile.resolvedPath({ explicit: mdadmConfPath }))
+    return {
+      data,
+      ...(unreadable.length > 0 ? { unreadable } : {}),
+      ...(conf.code === 'unreadable' ? { ahrConfUnreadable: { path: conf.path, reason: conf.reason } } : {}),
+    }
   })
 
   // --- GET /ahr/:name — full pool detail ----------------------------------
