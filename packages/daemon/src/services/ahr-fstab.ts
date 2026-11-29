@@ -1,4 +1,5 @@
 import type { MountEntry } from '@anas/shared'
+import type { CommandExecutor } from '../executor/types.js'
 import { directMountOptionArgs, parseFstab } from '../parsers/fstab.js'
 import { ahrLvPath } from './ahr-paths.js'
 import { fstabFile } from './fstab-file.js'
@@ -10,6 +11,9 @@ export const SUBVOL_DATA = '@data'
 export const SUBVOL_SNAPSHOTS = '@snapshots'
 
 const LEADING_SLASHES_RE = /^\/+/
+
+/** The filesystem type ANAS writes for a pool line — the only type a pool's line can name (plus `auto`). */
+const AHR_FSTYPE = 'btrfs'
 
 /**
  * The fstab option ordering AHR pool mounts after the iSCSI target service
@@ -59,7 +63,7 @@ export function ahrFstabEntry(name: string, mountpoint: string, subvolLayout: bo
   return {
     spec: ahrLvPath(name),
     mountpoint,
-    fstype: 'btrfs',
+    fstype: AHR_FSTYPE,
     options: {
       common: {
         readOnly: false,
@@ -130,78 +134,417 @@ export function isAhrSnapshotsLine(entry: MountEntry): boolean {
 }
 
 /**
- * THE rule for "the pool's OWN fstab line" (cr3 AHR-CORE-M3), one predicate
- * for every reader and writer that looks for it: the line whose spec is the
- * pool's LV path and that is NOT the `@snapshots` line. Before, each reader
- * took the first line with the LV spec — after a Change mountpoint moved the
- * pool's line below the `@snapshots` one, the Remount verb and the snapshot
- * rollback re-mounted the POOL `ro,subvol=@snapshots`, the boot cache rung
- * mounted the wrong line, and a second Change mountpoint moved the
- * `@snapshots` line instead of the pool's.
+ * Whether `entry` is written in THE spelling ANAS writes for the pool's LV, and
+ * is not the `@snapshots` line (cr3 AHR-CORE-M3). It is a spelling answer, not
+ * the whole rule: a line written another way (`UUID=`, `LABEL=`, ...) may still
+ * BE the pool's, which {@link ahrPoolLines} answers by device identity. A
+ * writer that must know where ANAS's own line is, and a reader that gives it
+ * priority over a hand-written line, ask this one.
  */
 export function isAhrPoolOwnLine(entry: MountEntry, name: string): boolean {
   return entry.spec === ahrLvPath(name) && !isAhrSnapshotsLine(entry)
 }
 
+/** `realpath` — resolves a device path to the node the kernel actually has. */
+const REALPATH = '/usr/bin/realpath'
+
 /**
- * The pool's own ACTIVE line in `text` — the first line
- * {@link isAhrPoolOwnLine} accepts that is not disabled, or undefined. This is
- * the line a mount uses: a disabled line is a line the next boot skips.
+ * The node a device path names, or null when it does not resolve (an absent
+ * device, a broken link) or the read could not run at all. A failed read is
+ * null here, never a thrown error: the caller turns null into its own answer.
  */
-export function ahrPoolActiveLine(text: string, name: string): MountEntry | undefined {
-  return parseFstab(text).find(e => isAhrPoolOwnLine(e, name) && !e.disabled)
+export async function resolveDeviceNode(executor: CommandExecutor, path: string): Promise<string | null> {
+  try {
+    const r = await executor.exec(REALPATH, ['-e', '--', path])
+    return r.exitCode === 0 && r.stdout.trim() !== '' ? r.stdout.trim() : null
+  }
+  catch {
+    return null
+  }
+}
+
+/** The `by-*` link a `KEY=value` fstab spec names (libmount escapes the quotes). */
+const SPEC_DEVICE_DIRS: readonly { prefix: string, dir: string }[] = [
+  { prefix: 'UUID=', dir: '/dev/disk/by-uuid/' },
+  { prefix: 'LABEL=', dir: '/dev/disk/by-label/' },
+  { prefix: 'PARTUUID=', dir: '/dev/disk/by-partuuid/' },
+  { prefix: 'PARTLABEL=', dir: '/dev/disk/by-partlabel/' },
+  // mount(8) documents `ID=<name>` for the by-id link (operator ruling 2026-11-28).
+  { prefix: 'ID=', dir: '/dev/disk/by-id/' },
+]
+/** The `KEY=` of any OTHER tag-shaped spec — a device ANAS cannot look up. */
+const SPEC_TAG_RE = /^([A-Z][A-Z0-9_]*)=/
+/** A double-quoted fstab value: `UUID="..."` — the parser leaves the quotes on, so strip them once here. */
+const SPEC_QUOTED_RE = /^"(.*)"$/
+
+/** How one fstab spec reads: a device path, a tag ANAS does not know, or not a device at all. */
+type SpecPath
+  = | { code: 'device', path: string }
+    | { code: 'tag', tag: string }
+    | { code: 'not-device' }
+
+/**
+ * The device path an fstab spec stands for, a tag ANAS cannot look up, or
+ * `not-device` for a spec that is not a block device at all (an NFS
+ * `host:/path`, a CIFS `//server/share`, `tmpfs`, a bare name).
+ * `parsers/fstab.ts` keeps a value's double quotes on the spec, so a
+ * `UUID="..."` loses them here, once.
+ */
+function specPath(spec: string): SpecPath {
+  for (const { prefix, dir } of SPEC_DEVICE_DIRS) {
+    if (spec.startsWith(prefix))
+      return { code: 'device', path: `${dir}${spec.slice(prefix.length).replace(SPEC_QUOTED_RE, '$1')}` }
+  }
+  const tag = SPEC_TAG_RE.exec(spec)
+  if (tag !== null)
+    return { code: 'tag', tag: tag[1] }
+  return spec.startsWith('/dev/') ? { code: 'device', path: spec } : { code: 'not-device' }
 }
 
 /**
- * The pool's OWN line in `text`, a disabled line counted — the first line
- * {@link isAhrPoolOwnLine} accepts, or undefined. A reader that wants the
- * path the pool is configured at takes `.mountpoint` of this; no caller tests
- * the path itself, because the parser yields only absolute mountpoints (a
- * line with a relative one is not an entry at all).
+ * Whose device an fstab spec names, resolved to the node it points at
+ * (operator ruling 2026-11-28). The pool's own LV spelling is a `pool` answer
+ * with no command; every other block-device spec resolves through `realpath`
+ * and compares its node with the LV's. A spec that is not a block device is
+ * another device's line by definition; a tag ANAS cannot look up (`FOO=bar`)
+ * is `unresolved`, never `other` — ANAS cannot see what it names. A resolve
+ * that could not happen — the pool's volume absent, the spec's path absent, an
+ * exec that failed — is `unresolved`, never `other` and never `pool`: a read
+ * that could not see never claims a line either way.
  */
-export function ahrPoolLine(text: string, name: string): MountEntry | undefined {
-  return parseFstab(text).find(e => isAhrPoolOwnLine(e, name))
+export type SpecOwner
+  = | { code: 'pool' }
+    | { code: 'other', device: string }
+    | { code: 'unresolved', reason: string }
+
+/**
+ * Whose device each distinct spec among `entries` names — THE one place that
+ * resolves a spec and does the resolving (operator ruling 2026-11-28). The
+ * spelling ANAS writes is the pool's with no command. EVERY other block-device
+ * spec is resolved through `realpath` once — the pool's volume at most once for
+ * the whole call — and compared with its node; the filesystem word on the line
+ * is not part of the question, so a line that would fail to mount is still the
+ * pool's line. A spec that is not a block device names another device by
+ * definition, and a tag ANAS cannot look up names a device ANAS cannot see:
+ * both are judged without a command, one `other` and one `unresolved`. A
+ * resolve that could not happen is `unresolved`, never `other` and never
+ * `pool`.
+ */
+async function resolvePoolSpecs(
+  executor: CommandExecutor,
+  entries: readonly MountEntry[],
+  name: string,
+): Promise<{ owners: Map<string, SpecOwner>, volume: VolumeResolution }> {
+  const lvSpec = ahrLvPath(name)
+  const specs = new Set(entries.map(entry => entry.spec))
+  const owners = new Map<string, SpecOwner>()
+  let lvNode: string | null | undefined
+  for (const spec of specs) {
+    if (spec === lvSpec) {
+      owners.set(spec, { code: 'pool' })
+      continue
+    }
+    const path = specPath(spec)
+    if (path.code === 'not-device') {
+      owners.set(spec, { code: 'other', device: spec })
+      continue
+    }
+    if (path.code === 'tag') {
+      owners.set(spec, { code: 'unresolved', reason: `the spec ${spec} names the tag ${path.tag}, which ANAS cannot resolve to a device` })
+      continue
+    }
+    if (lvNode === undefined)
+      lvNode = await resolveDeviceNode(executor, lvSpec)
+    if (lvNode === null) {
+      owners.set(spec, { code: 'unresolved', reason: `the volume of pool '${name}' (${lvSpec}) could not be resolved` })
+      continue
+    }
+    const specNode = await resolveDeviceNode(executor, path.path)
+    owners.set(spec, specNode === null
+      ? { code: 'unresolved', reason: `${path.path} could not be resolved` }
+      : specNode === lvNode
+        ? { code: 'pool' }
+        : { code: 'other', device: specNode })
+  }
+  return { owners, volume: lvNode === undefined ? 'not-asked' : lvNode === null ? 'unresolved' : 'resolved' }
 }
 
 /**
- * The line that STANDS FOR the pool in `text` at `mountpoint`: the pool's OWN
- * line ({@link isAhrPoolOwnLine}) wherever it sits in the file, else the first
- * line that is not the `@snapshots` line and names `mountpoint` (the exact
- * spelling the caller read) — so an unmounted or hand-edited pool (one written
- * by `UUID=`) still matches. The own line WINS: a foreign line that merely
- * shares the mountpoint answers only when the pool has no own line at all
- * (own.9 b fold 2, review3 T2 — before, file order let such a line answer in
- * the pool's place, and a mountpoint change then left the volume on two
- * lines).
+ * How the pool's OWN volume (`ahrLvPath(name)`) read in an ALL-lines answer:
+ * `resolved` — `realpath` named its node, so a line with the same node is the
+ * pool's; `unresolved` — `realpath` could not name it, so no line can be
+ * compared with it; `not-asked` — the file held nothing but the pool's own
+ * spelling (or nothing), so no resolve was needed. It is a fact of its own, not
+ * a reason string: destroy acts on it (a line that cannot be compared with a
+ * pool it could not read is left, never refused).
  */
-export function ahrPoolLineAt(text: string, name: string, mountpoint: string): MountEntry | undefined {
+export type VolumeResolution = 'resolved' | 'unresolved' | 'not-asked'
+
+/**
+ * ALL the pool's lines in `text` — the SECOND question (destroy, operator
+ * ruling 2026-11-28): a line is the pool's when its DEVICE IS the pool's
+ * volume — the spelling ANAS writes, or another spelling (`UUID=`, `LABEL=`,
+ * `ID=`, the kernel's node) that resolves to the same node — and it is not the
+ * `@snapshots` line — the pool's own lines in `own`, its `@snapshots` lines
+ * (however spelled) listed apart in `snapshots`. In file order, disabled lines
+ * included. Destroy resolves every block-device line; that cost is accepted
+ * there, and nowhere else asks this question.
+ *
+ * `unresolved` names every line (the `@snapshots` ones included) that could be
+ * the pool's and could not be judged. Its line MAY be the pool's, so a caller
+ * that would otherwise answer "no line" must refuse instead.
+ */
+export interface PoolLines {
+  own: MountEntry[]
+  snapshots: MountEntry[]
+  unresolved: { entry: MountEntry, reason: string }[]
+  /**
+   * Whether the pool's OWN volume resolved in this answer (see
+   * {@link VolumeResolution}) — the fact that tells a caller whether an
+   * `unresolved` line could be compared with the pool at all. `not-asked` when
+   * the answer needed no resolve.
+   */
+  volume: VolumeResolution
+}
+
+export async function ahrPoolLines(executor: CommandExecutor, text: string, name: string): Promise<PoolLines> {
   const entries = parseFstab(text)
-  return entries.find(e => isAhrPoolOwnLine(e, name))
-    ?? entries.find(e => !isAhrSnapshotsLine(e) && e.mountpoint === mountpoint)
+  const { owners, volume } = await resolvePoolSpecs(executor, entries, name)
+  const own: MountEntry[] = []
+  const snapshots: MountEntry[] = []
+  const unresolved: { entry: MountEntry, reason: string }[] = []
+  for (const entry of entries) {
+    const owner = owners.get(entry.spec)
+    if (owner?.code === 'pool')
+      (isAhrSnapshotsLine(entry) ? snapshots : own).push(entry)
+    else if (owner?.code === 'unresolved')
+      unresolved.push({ entry, reason: owner.reason })
+  }
+  return { own, snapshots, unresolved, volume }
+}
+
+/** A `SpecOwner` that is not `pool` — the two verdicts that make a line foreign. */
+type ForeignSpecOwner = Exclude<SpecOwner, { code: 'pool' }>
+
+/**
+ * What {@link ahrPoolLineAt} found: the line that STANDS for the pool, the
+ * pool's DISABLED line in ANAS's spelling (a mount never takes it, an edit
+ * works on it), a line at the mountpoint that is another device's (or one that
+ * could not be resolved), or nothing.
+ */
+export type PoolLineAt
+  = | { code: 'line', entry: MountEntry }
+    | { code: 'disabled', entry: MountEntry }
+    | { code: 'foreign', entry: MountEntry, owner: ForeignSpecOwner }
+    | { code: 'none' }
+
+/**
+ * The verdict for a line the map does not carry (the file changed under the
+ * lock) — never "the pool's". A spec that is not a block device names another
+ * device by definition and needs no command, even when it entered the file
+ * after the resolve; a block-device (or unknown-tag) spec the map does not
+ * carry was never resolved, so it stays `unresolved`.
+ */
+function foreignOwnerOf(owners: ReadonlyMap<string, SpecOwner>, spec: string): ForeignSpecOwner {
+  const owner = owners.get(spec)
+  if (owner !== undefined && owner.code !== 'pool')
+    return owner
+  if (owner === undefined && specPath(spec).code === 'not-device')
+    return { code: 'other', device: spec }
+  return { code: 'unresolved', reason: 'its device was not resolved' }
 }
 
 /**
- * The pool's OWN fstab line as stored, three-valued (cr.52s-a): `line` — the
- * active line whose spec is the pool's LV path; `none` — the file was read and
- * carries no such active line; `unreadable` — the file could not be read, which
- * is never reported as "no line" (a read that could not see never answers
- * "nothing there"). A missing file is answered `unreadable` here too (detail
- * `the file does not exist`): a pool whose fstab is gone is never remounted on
- * ANAS's defaults as if it simply had no line.
+ * How a FIRST-QUESTION reader asks (operator ruling 2026-11-28). The first
+ * question is "which ONE line is the pool's?" — asked by the remount, the
+ * snapshot rollback, the remount route gate, the boot cache-recovery mount,
+ * the configured mountpoint, the mountpoint change and the boot-ordering
+ * options. Destroy asks the other question, ALL the pool's lines, through
+ * {@link ahrPoolLines}.
+ */
+export interface PoolLineQuery {
+  /**
+   * The mountpoint the caller knows the pool by, when it has one. Among lines
+   * that resolve to the pool's volume, one at this path is preferred; a line
+   * at this path that is another device's or unresolved is what its reader
+   * refuses on. Absent (the boot rung, a pool whose mountpoint is unreadable):
+   * the unscoped question — any unresolved line may be the pool's.
+   */
+  mountpoint?: string
+  /**
+   * A reader that only DISPLAYS the configured mountpoint accepts a disabled
+   * line in ANAS's spelling when there is no active one (definition (2)); a
+   * reader that MOUNTS never does.
+   */
+  display?: boolean
+}
+
+/**
+ * THE line that STANDS FOR the pool (operator ruling 2026-11-28) — the ONE
+ * definition every first-question caller shares:
+ *
+ *  1. the first ACTIVE line in ANAS's spelling ({@link isAhrPoolOwnLine})
+ *     wherever it sits in the file, with no command spent on any other line;
+ *  2. else, for a reader that only DISPLAYS (`display`), a disabled line in
+ *     ANAS's spelling, as it always answered;
+ *  3. else the first ACTIVE line that RESOLVES to the pool's volume (`pool` in
+ *     `owners`), preferring one at the caller's `mountpoint` when it has one;
+ *  4. else a line AT the mountpoint that is `unresolved` (or absent from
+ *     `owners` — the file changed under the lock): the caller must refuse
+ *     rather than take a line that may be the pool's, and one that is another
+ *     device's (`other`) answers as it always did — the move refuses, the
+ *     remount says "has no line";
+ *  5. else the pool's DISABLED line in ANAS's spelling (`disabled`): a reader
+ *     that MOUNTS never takes it (answers none), a reader that EDITS — the
+ *     move, the boot-ordering options — works on it as it always did;
+ *  6. else nothing.
+ *
+ * Only a caller that passes no spelled line comes here with work in `owners`:
+ * {@link resolveSpecOwners} answers an empty map when the pool has a line in
+ * ANAS's spelling, so a normal node costs ZERO commands at every door.
+ */
+export function ahrPoolLineAt(text: string, name: string, query: PoolLineQuery, owners: ReadonlyMap<string, SpecOwner>): PoolLineAt {
+  const entries = parseFstab(text)
+  const spelled = entries.filter(e => isAhrPoolOwnLine(e, name))
+  const activeSpelled = spelled.find(e => !e.disabled)
+  if (activeSpelled !== undefined)
+    return { code: 'line', entry: activeSpelled }
+  if (query.display === true && spelled.length > 0)
+    return { code: 'line', entry: spelled[0] }
+  const resolvedPool = entries.filter(e => !isAhrSnapshotsLine(e) && !e.disabled && owners.get(e.spec)?.code === 'pool')
+  const atKnown = query.mountpoint === undefined ? undefined : resolvedPool.find(e => e.mountpoint === query.mountpoint)
+  const stands = atKnown ?? resolvedPool[0]
+  if (stands !== undefined)
+    return { code: 'line', entry: stands }
+  if (query.display === true)
+    return { code: 'none' }
+  // A line the pool owns by DEVICE is never "foreign": the answers above
+  // already consumed the active ones, and a line whose spec is the pool's
+  // volume is excluded here.
+  const atPath = (query.mountpoint === undefined ? entries : entries.filter(e => e.mountpoint === query.mountpoint))
+    .filter(e => !isAhrSnapshotsLine(e) && !isAhrPoolOwnLine(e, name) && owners.get(e.spec)?.code !== 'pool')
+  const unresolved = atPath.find(e => foreignOwnerOf(owners, e.spec).code === 'unresolved')
+  if (unresolved !== undefined)
+    return { code: 'foreign', entry: unresolved, owner: foreignOwnerOf(owners, unresolved.spec) }
+  const first = atPath[0]
+  if (first !== undefined)
+    return { code: 'foreign', entry: first, owner: foreignOwnerOf(owners, first.spec) }
+  const disabled = spelled[0]
+  return disabled === undefined ? { code: 'none' } : { code: 'disabled', entry: disabled }
+}
+
+/**
+ * Resolve every block-device spec of every line that is not the `@snapshots`
+ * line, keyed by its spec — the input {@link ahrPoolLineAt} reads, resolved by
+ * the same {@link resolvePoolSpecs} every pool-line reader uses. A pool that
+ * HAS an active line in ANAS's spelling answers without any of this, so the
+ * resolve is skipped and NO command runs — the normal node's zero cost at every
+ * door of the first question. A reader that only displays accepts a disabled
+ * spelled line too (definition (2)).
+ */
+export async function resolveSpecOwners(
+  executor: CommandExecutor,
+  text: string,
+  name: string,
+  query: Pick<PoolLineQuery, 'display'> = {},
+): Promise<ReadonlyMap<string, SpecOwner>> {
+  const entries = parseFstab(text)
+  if (entries.some(e => isAhrPoolOwnLine(e, name) && (query.display === true || !e.disabled)))
+    return new Map()
+  return (await resolvePoolSpecs(executor, entries.filter(e => !isAhrSnapshotsLine(e)), name)).owners
+}
+
+/** THE first question asked of `text` (operator ruling 2026-11-28): resolve once, then decide. */
+export async function ahrPoolLineFor(executor: CommandExecutor, text: string, name: string, query: PoolLineQuery = {}): Promise<PoolLineAt> {
+  const owners = await resolveSpecOwners(executor, text, name, query)
+  return ahrPoolLineAt(text, name, query, owners)
+}
+
+/**
+ * THE line for a reader that only DISPLAYS the pool's configured mountpoint
+ * (cr.57 (f)): the first-question answer in display mode, or undefined. A pool
+ * with a line in ANAS's spelling (even a disabled one) answers with no command.
+ */
+export async function ahrConfiguredLine(executor: CommandExecutor, text: string, name: string): Promise<MountEntry | undefined> {
+  const at = await ahrPoolLineFor(executor, text, name, { display: true })
+  return at.code === 'line' ? at.entry : undefined
+}
+
+/**
+ * The TWO sentences for a line at the pool's mountpoint that is not the pool's
+ * (operator ruling 2026-11-28), built in one place so the mountpoint change and
+ * the destroy say them word for word. A `device` is the node the spec resolved
+ * to (`other`); `null` is a spec that could not be told apart from the pool's
+ * (`unresolved`, or one the lock's text gained after the resolve) and carries
+ * the sentence destroy has always given that case.
+ *
+ * `moment` is which moment the refusal is said at: `'before'` (the default) is
+ * before anything was done, so "nothing was changed" is true; `'under-lock'`
+ * is the move's use AFTER its own unmount, where the pool is down — each
+ * sentence says "the line was not moved" in place of "nothing was changed"
+ * (the "cannot be told" one with its "so"), and nothing else altered.
+ *
+ * A spec whose device IS the spec itself (an NFS `host:/path` is not a block
+ * device, so the spec is the device) omits the `, which is <device>` clause.
+ */
+export function foreignPoolLineSentence(facts: {
+  fstabPath: string
+  mountpoint: string
+  spec: string
+  name: string
+  device: string | null
+  moment?: 'before' | 'under-lock'
+}): string {
+  const lvSpec = ahrLvPath(facts.name)
+  if (facts.device === null) {
+    const unchanged = facts.moment === 'under-lock' ? 'so the line was not moved' : 'so nothing was changed'
+    return `${facts.fstabPath} has a line for ${facts.mountpoint} with the spec ${facts.spec}, not the volume of pool '${facts.name}' (${lvSpec}) — it cannot be told whether that line is this pool's or another filesystem's, ${unchanged}. Point the pool's line at ${lvSpec} (or remove the other line) and retry`
+  }
+  const deviceClause = facts.device === facts.spec ? '' : `, which is ${facts.device}`
+  const unchanged = facts.moment === 'under-lock' ? 'the line was not moved' : 'nothing was changed'
+  return `${facts.fstabPath} has a line for ${facts.mountpoint} with the spec ${facts.spec}${deviceClause}, not the volume of pool '${facts.name}' (${lvSpec}) — ${unchanged}. Remove that line or give it another mountpoint, then retry`
+}
+
+/**
+ * The pool's OWN fstab line as stored, four-valued (cr.52s-a, operator ruling
+ * 2026-11-28): `line` — {@link ahrPoolLineAt}'s THE line; `none` — the file was
+ * read, carries no line of the pool's and nothing it could not judge (or a line
+ * at the mountpoint that is another device's, which a re-mount never takes);
+ * `unresolved` — the file carries no line of the pool's, but carries a
+ * block-device line that could be the pool's and could not be resolved (its
+ * line MAY be the pool's, so the caller must refuse, never take a default);
+ * `unreadable` — the file could not be read, which is never reported as "no
+ * line" (a read that could not see never answers "nothing there"). A missing
+ * file is answered `unreadable` here too (detail `the file does not exist`): a
+ * pool whose fstab is gone is never remounted on ANAS's defaults as if it
+ * simply had no line.
+ *
+ * A pool with an ACTIVE line in ANAS's spelling answers with ZERO commands,
+ * whatever else the file holds. `mountpoint` scopes the `unresolved` answer to
+ * lines at that path: a block-device line elsewhere cannot be the pool's line
+ * by path, and a node's own btrfs root (or another pool's absent disk) must not
+ * refuse a remount. A caller that does not know the pool's configured path (the
+ * boot rung, for a pool whose mountpoint is unreadable) asks unscoped: then any
+ * unresolved line may be the pool's, and the boot declines to mount.
  */
 export type AhrPoolLine
   = | { kind: 'line', entry: MountEntry }
     | { kind: 'none' }
+    | { kind: 'unresolved', entry: MountEntry, reason: string }
     | { kind: 'unreadable', detail: string }
 
-export async function readAhrPoolLine(fstabPath: string, name: string): Promise<AhrPoolLine> {
+export async function readAhrPoolLine(executor: CommandExecutor, fstabPath: string, name: string, mountpoint?: string): Promise<AhrPoolLine> {
   const read = await fstabFile.read(fstabPath)
   if (read.code === 'unreadable')
     return { kind: 'unreadable', detail: read.reason }
   if (read.code === 'absent')
     return { kind: 'unreadable', detail: 'the file does not exist' }
-  const entry = ahrPoolActiveLine(read.text, name)
-  return entry ? { kind: 'line', entry } : { kind: 'none' }
+  const at = await ahrPoolLineFor(executor, read.text, name, mountpoint === undefined ? {} : { mountpoint })
+  if (at.code === 'line')
+    return { kind: 'line', entry: at.entry }
+  if (at.code === 'foreign' && at.owner.code === 'unresolved')
+    return { kind: 'unresolved', entry: at.entry, reason: at.owner.reason }
+  return { kind: 'none' }
 }
 
 /**
@@ -231,7 +574,13 @@ export async function mountAhrPool(
   if (line === null && pool.subvolLayout === null)
     throw new Error(`pool '${pool.name}' has no fstab line, and its subvolume layout could not be read (the pool is not mounted, or the kernel mount table did not answer) — not mounting it with guessed options. Mount it from the Hybrid RAID view if it is not mounted, or retry once the kernel mount table can be read`)
   const entry = line ?? ahrFstabEntry(pool.name, pool.mountpoint, pool.subvolLayout === true)
-  const args = ['-c', '-t', entry.fstype, ...directMountOptionArgs(entry), '--', entry.spec]
+  // The SOURCE is always the pool's volume by its own path, whatever the line
+  // spells (ground truth 2026-11-28, util-linux 2.41: `mount -c` — which the
+  // fd-based mount requires — does not evaluate tags: `mount -c ... -- UUID=<x>`
+  // fails "can't find UUID=<x>", and so does LABEL=). A line only reaches this
+  // function as the pool's because its device IS this volume, so the volume's
+  // path is the same device; the line still gives the type and the options.
+  const args = ['-c', '-t', entry.fstype, ...directMountOptionArgs(entry), '--', ahrLvPath(pool.name)]
   const r = await mountThroughOpenedDir(executor, pool.mountpoint, args)
   if (r.exitCode !== 0)
     throw new Error(r.stderr.trim() || `mount exited ${r.exitCode}`)
@@ -240,17 +589,22 @@ export async function mountAhrPool(
 /**
  * Read the pool's line for a verb that UNMOUNTS and then re-mounts it (the
  * remount, the snapshot rollback): call BEFORE the unmount, so an unreadable
- * fstab refuses while nothing has been done. Returns the stored line, or null
- * (no line: ANAS's defaults) after saying so through `say`.
+ * fstab — or a line that could be the pool's and could not be resolved —
+ * refuses while nothing has been done. Returns the stored line, or null (no
+ * line: ANAS's defaults) after saying so through `say`.
  */
 export async function ahrPoolLineForRemount(
+  executor: CommandExecutor,
   fstabPath: string,
   name: string,
   say: (message: string) => void,
+  mountpoint?: string,
 ): Promise<MountEntry | null> {
-  const line = await readAhrPoolLine(fstabPath, name)
+  const line = await readAhrPoolLine(executor, fstabPath, name, mountpoint)
   if (line.kind === 'unreadable')
     throw new Error(`could not read ${fstabPath} for the mount line of pool '${name}' (${line.detail}) — nothing was unmounted`)
+  if (line.kind === 'unresolved')
+    throw new Error(foreignPoolLineSentence({ fstabPath, mountpoint: line.entry.mountpoint, spec: line.entry.spec, name, device: null }))
   if (line.kind === 'none') {
     say(`Pool '${name}' has no line in ${fstabPath} — re-mounting with ANAS's default options`)
     return null

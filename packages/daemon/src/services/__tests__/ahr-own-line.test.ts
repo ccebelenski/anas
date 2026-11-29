@@ -78,11 +78,16 @@ describe('AHR re-mounts use the pool\'s own fstab line as stored (cr.52s-a, revi
     assert.equal(poolMountOptions(executor, mp), OPERATOR_OPTIONS)
     const call = executor.calls.find(c => c.command === MOUNT)!
     assert.deepEqual(call.args, ['-c', '-t', 'btrfs', '-o', OPERATOR_OPTIONS, '--', '/dev/tank/tank-vol', '/proc/self/fd/3/.'])
+    assert.deepEqual(executor.calls.filter(c => c.command === '/usr/bin/realpath'), [], 'a line in ANAS\'s spelling costs no resolve')
   })
 
   it('the remount of a pool with NO line uses ANAS\'s defaults and the progress says so', async () => {
     await writeFile(fstabPath, '/dev/other/other-vol /srv/other btrfs defaults 0 0\n')
     const executor = okExecutor()
+    // The other pool's line is a block-device spec, so it is resolved: another
+    // device's line, never this pool's (operator ruling 2026-11-28).
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/tank/tank-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/other/other-vol'], result: { stdout: '/dev/dm-1\n', stderr: '', exitCode: 0 } })
     const progress: string[] = []
     await remountAhrPool(executor, { name: 'tank', mountpoint: mp, subvolLayout: true }, m => progress.push(m), { fstabPath })
     // cr.52s-e: ANAS's default entry carries `nofail` and the iSCSI ordering
@@ -91,6 +96,43 @@ describe('AHR re-mounts use the pool\'s own fstab line as stored (cr.52s-a, revi
     // kernel/helper tokens that survive the strip.
     assert.equal(poolMountOptions(executor, mp), 'subvol=@data')
     assert.ok(progress.some(m => /has no line in .* re-mounting with ANAS's default options/.test(m)), progress.join(' | '))
+  })
+
+  it('a pool whose only line is UUID=... resolving to the pool: the remount carries THAT line\'s options (ruling 2026-11-28)', async () => {
+    await writeFile(fstabPath, `UUID=1234-abcd ${mp} btrfs noatime,compress=zstd,subvol=@data 0 0\n`)
+    const executor = okExecutor()
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/tank/tank-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/disk/by-uuid/1234-abcd'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    const progress: string[] = []
+    await remountAhrPool(executor, { name: 'tank', mountpoint: mp, subvolLayout: true }, m => progress.push(m), { fstabPath })
+    const call = executor.calls.find(c => c.command === MOUNT)!
+    // The source is the pool's volume by its own path: `mount -c` does not evaluate a UUID= tag (ground truth 2026-11-28).
+    assert.deepEqual(call.args, ['-c', '-t', 'btrfs', '-o', 'noatime,compress=zstd,subvol=@data', '--', '/dev/tank/tank-vol', '/proc/self/fd/3/.'])
+    assert.ok(!progress.some(m => m.includes('has no line')), progress.join(' | '))
+  })
+
+  it('a UUID= line that cannot be resolved refuses the remount with the "cannot be told" sentence — zero umount (ruling 2026-11-28)', async () => {
+    await writeFile(fstabPath, `UUID=1234-abcd ${mp} btrfs noatime,subvol=@data 0 0\n`)
+    const executor = okExecutor()
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/tank/tank-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/disk/by-uuid/1234-abcd'], result: { stdout: '', stderr: 'realpath: no such file', exitCode: 1 } })
+    await assert.rejects(
+      remountAhrPool(executor, { name: 'tank', mountpoint: mp, subvolLayout: true }, () => {}, { fstabPath }),
+      (err: Error) => err.message === `${fstabPath} has a line for ${mp} with the spec UUID=1234-abcd, not the volume of pool 'tank' (/dev/tank/tank-vol) — it cannot be told whether that line is this pool's or another filesystem's, so nothing was changed. Point the pool's line at /dev/tank/tank-vol (or remove the other line) and retry`,
+    )
+    assert.deepEqual(executor.calls.filter(c => c.command === UMOUNT || c.command === MOUNT), [], 'no umount, no mount')
+  })
+
+  it('the snapshot rollback refuses a UUID= line that cannot be resolved before the pool is unmounted (ruling 2026-11-28)', async () => {
+    await writeFile(fstabPath, `UUID=1234-abcd ${mp} btrfs noatime,subvol=@data 0 0\n`)
+    const executor = okExecutor()
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/tank/tank-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/disk/by-uuid/1234-abcd'], result: { stdout: '', stderr: 'realpath: no such file', exitCode: 1 } })
+    await assert.rejects(
+      rollbackAhrSnapshot(executor, mkPool(mp), 'good', () => {}, { runtimeDir: dir, fstabPath }),
+      (err: Error) => err.message === `${fstabPath} has a line for ${mp} with the spec UUID=1234-abcd, not the volume of pool 'tank' (/dev/tank/tank-vol) — it cannot be told whether that line is this pool's or another filesystem's, so nothing was changed. Point the pool's line at /dev/tank/tank-vol (or remove the other line) and retry`,
+    )
+    assert.deepEqual(executor.calls.filter(c => c.command === UMOUNT || c.command === MOUNT), [], 'no umount, no mount')
   })
 
   it('an UNREADABLE fstab refuses the remount before anything is unmounted', async () => {
@@ -109,6 +151,7 @@ describe('AHR re-mounts use the pool\'s own fstab line as stored (cr.52s-a, revi
     const executor = okExecutor()
     await rollbackAhrSnapshot(executor, mkPool(mp), 'good', () => {}, { runtimeDir: dir, fstabPath })
     assert.equal(poolMountOptions(executor, mp), OPERATOR_OPTIONS)
+    assert.deepEqual(executor.calls.filter(c => c.command === '/usr/bin/realpath'), [], 'a line in ANAS\'s spelling costs no resolve')
   })
 
   it('the snapshot rollback refuses on an unreadable fstab before unmounting the pool', async () => {
@@ -126,28 +169,37 @@ describe('AHR re-mounts use the pool\'s own fstab line as stored (cr.52s-a, revi
     const executor = okExecutor()
     const target = join(dir, 'moved')
     await changeAhrMountpoint(executor, { name: 'tank', mountpoint: mp, mounted: true, subvolLayout: true }, target, () => {}, { fstabPath })
-    const line = await readAhrPoolLine(fstabPath, 'tank')
+    const line = await readAhrPoolLine(executor, fstabPath, 'tank')
     assert.equal(line.kind, 'line')
     assert.equal(line.kind === 'line' ? line.entry.mountpoint : '', target)
     assert.match(await readFile(fstabPath, 'utf8'), new RegExp(`/dev/tank/tank-vol ${target} btrfs ${OPERATOR_OPTIONS} 0 0`))
     assert.equal(poolMountOptions(executor, target), OPERATOR_OPTIONS)
   })
 
-  it('readAhrPoolLine is three-valued: line / none / unreadable', async () => {
+  it('readAhrPoolLine is four-valued: line / none / unresolved / unreadable', async () => {
     await writeFile(fstabPath, `/dev/tank/tank-vol ${mp} btrfs ${OPERATOR_OPTIONS} 0 0\n`)
-    assert.equal((await readAhrPoolLine(fstabPath, 'tank')).kind, 'line')
-    assert.equal((await readAhrPoolLine(fstabPath, 'other')).kind, 'none')
-    assert.equal((await readAhrPoolLine(join(dir, 'missing-fstab'), 'tank')).kind, 'unreadable')
+    assert.equal((await readAhrPoolLine(new MockExecutor(), fstabPath, 'tank')).kind, 'line')
+    await writeFile(fstabPath, '/dev/other/other-vol /srv/other btrfs defaults 0 0\n')
+    const other = new MockExecutor()
+    other.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/tank/tank-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    other.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/other/other-vol'], result: { stdout: '/dev/dm-1\n', stderr: '', exitCode: 0 } })
+    assert.equal((await readAhrPoolLine(other, fstabPath, 'tank')).kind, 'none')
+    assert.equal((await readAhrPoolLine(new MockExecutor(), join(dir, 'missing-fstab'), 'tank')).kind, 'unreadable')
+    await writeFile(fstabPath, `UUID=1234-abcd ${mp} btrfs ${OPERATOR_OPTIONS} 0 0\n`)
+    const executor = new MockExecutor()
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/tank/tank-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/disk/by-uuid/1234-abcd'], result: { stdout: '', stderr: 'realpath: no such file', exitCode: 1 } })
+    assert.equal((await readAhrPoolLine(executor, fstabPath, 'tank')).kind, 'unresolved')
   })
 
   it('a missing fstab answers readAhrPoolLine unreadable with the detail the file does not exist', async () => {
-    const line = await readAhrPoolLine(join(dir, 'missing-fstab'), 'tank')
+    const line = await readAhrPoolLine(new MockExecutor(), join(dir, 'missing-fstab'), 'tank')
     assert.deepEqual(line, { kind: 'unreadable', detail: 'the file does not exist' })
   })
 
   it('a directory at the fstab path answers readAhrPoolLine unreadable with the detail EISDIR', async () => {
     await mkdir(join(dir, 'fstab-dir'))
-    const line = await readAhrPoolLine(join(dir, 'fstab-dir'), 'tank')
+    const line = await readAhrPoolLine(new MockExecutor(), join(dir, 'fstab-dir'), 'tank')
     assert.deepEqual(line, { kind: 'unreadable', detail: 'EISDIR' })
   })
 })
@@ -178,13 +230,13 @@ describe('cr3 M3: the @snapshots line is never the pool\'s own line', () => {
   })
 
   it('readAhrPoolLine picks the pool\'s line, not the @snapshots line before it', async () => {
-    const line = await readAhrPoolLine(fstabPath, 'tank')
+    const line = await readAhrPoolLine(new MockExecutor(), fstabPath, 'tank')
     assert.equal(line.kind === 'line' ? line.entry.mountpoint : line.kind, mp)
   })
 
   it('a @snapshots line ALONE is no pool line (none, not the snapshot mount)', async () => {
     await writeFile(fstabPath, `${SNAP_LINE}\n`)
-    assert.equal((await readAhrPoolLine(fstabPath, 'tank')).kind, 'none')
+    assert.equal((await readAhrPoolLine(new MockExecutor(), fstabPath, 'tank')).kind, 'none')
   })
 
   it('the Remount verb mounts the pool with its own options, never ro,subvol=@snapshots', async () => {
@@ -197,6 +249,7 @@ describe('cr3 M3: the @snapshots line is never the pool\'s own line', () => {
     const executor = okExecutor()
     await rollbackAhrSnapshot(executor, mkPool(mp), 'good', () => {}, { runtimeDir: dir, fstabPath })
     assert.equal(poolMountOptions(executor, mp), OPERATOR_OPTIONS)
+    assert.deepEqual(executor.calls.filter(c => c.command === '/usr/bin/realpath'), [], 'a line in ANAS\'s spelling costs no resolve')
   })
 
   it('a second Change mountpoint moves the pool\'s line and leaves the @snapshots line where it is', async () => {

@@ -200,14 +200,23 @@ describe('3.29 — AHR snapshot rollback surfaces the holding processes', () => 
   it('the brief unmount, when busy, names the holder', async () => {
     const mp = '/mnt/anas-ahr/tank'
     const exec = busyUmountExecutor(mp)
-    await assert.rejects(
-      rollbackAhrSnapshot(exec, mkPool({ mountpoint: mp }), 'snap1', () => {}),
-      (err: Error) => {
-        assert.ok(err.message.includes('target is busy'), err.message)
-        assert.ok(err.message.includes('held open by:'), err.message)
-        assert.ok(err.message.includes(`(${process.pid})`), err.message)
-        return true
-      },
-    )
+    // A temp fstab: the rollback reads the pool's mount line first, and a test
+    // must never read the HOST's /etc/fstab.
+    const dir = await mkdtemp(join(tmpdir(), 'anas-busy-snap-'))
+    await writeFile(join(dir, 'fstab'), '# empty\n')
+    try {
+      await assert.rejects(
+        rollbackAhrSnapshot(exec, mkPool({ mountpoint: mp }), 'snap1', () => {}, { fstabPath: join(dir, 'fstab') }),
+        (err: Error) => {
+          assert.ok(err.message.includes('target is busy'), err.message)
+          assert.ok(err.message.includes('held open by:'), err.message)
+          assert.ok(err.message.includes(`(${process.pid})`), err.message)
+          return true
+        },
+      )
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
   })
 })

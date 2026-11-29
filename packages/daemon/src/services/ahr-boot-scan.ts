@@ -582,7 +582,7 @@ export async function ahrBootScan(executor: CommandExecutor, opts: BootScanOptio
           // never "could not drop the cache". And an fstab that could not be
           // READ is said so (P1), never reported as "no line".
           const fstabPath = opts.fstabPath ?? fstabFile.configuredPath()
-          const line = await readAhrPoolLine(fstabPath, target.name)
+          const line = await readAhrPoolLine(executor, fstabPath, target.name)
           const leftUnmounted = async (why: string): Promise<void> => {
             await pveNotify(
               executor,
@@ -599,6 +599,13 @@ export async function ahrBootScan(executor: CommandExecutor, opts: BootScanOptio
           else if (line.kind === 'none') {
             log(`ahr.boot pool=${target.name} rung=mount result=no-fstab-entry`)
             await leftUnmounted(`${fstabPath} has no active line for the pool, and ANAS never invents a mount.`)
+          }
+          else if (line.kind === 'unresolved') {
+            // A line that could be the pool's and could not be resolved is
+            // never mounted — the boot never guesses — and the read says what
+            // it saw: a line it could not resolve, never "no line".
+            log(`ahr.boot pool=${target.name} rung=mount result=fstab-line-unresolved`)
+            await leftUnmounted(`${fstabPath} has no active line that resolves to the pool, and the device of one line could not be resolved (${line.entry.spec}), so ANAS does not mount on a guess.`)
           }
           else {
             const entry = line.entry

@@ -18,7 +18,7 @@ import { ahrnameClaim, diskClaim, guardCheck, guardConfirm, guarded, mountClaim,
 import { changeAhrMountpoint, createAhrPool, remountAhrPool } from '../services/ahr-create.js'
 import { destroyAhrPool } from '../services/ahr-destroy.js'
 import { inventoryUnreadableRefusal, isDiskStatusUnknown } from '../services/ahr-disk-recheck.js'
-import { ahrPoolLine, readAhrPoolLine } from '../services/ahr-fstab.js'
+import { ahrConfiguredLine, foreignPoolLineSentence, readAhrPoolLine } from '../services/ahr-fstab.js'
 import { ahrGuard, ahrPoolHeldByLun } from '../services/ahr-guard.js'
 import { ahrNameOccupancy, isIntentStaleForPool } from '../services/ahr-identity.js'
 import { defaultAhrIntentDir, readIntent } from '../services/ahr-intent.js'
@@ -433,8 +433,12 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
     if (!fstabPath)
       return undefined
     // cr3 AHR-CORE-M3: the pool's OWN line — never the @snapshots line,
-    // which carries the same LV spec.
-    return ahrPoolLine(await fstabFile.readAbsentAsEmpty(fstabPath), poolName)?.mountpoint
+    // which carries the same LV spec. THE first question finds it by device
+    // identity (operator ruling 2026-11-28), so a hand-written `UUID=` line of
+    // the pool's volume names the configured path too; a line in ANAS's
+    // spelling answers with no command at all.
+    const line = await ahrConfiguredLine(executor, await fstabFile.readAbsentAsEmpty(fstabPath), poolName)
+    return line?.mountpoint
   }
 
   /**
@@ -989,12 +993,23 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
           // and never unmount such a pool. An unreadable fstab passes HERE —
           // the service still refuses before the unmount when it needs the
           // line (and re-mounts its own defaults for a pool with no line).
-          const line = await readAhrPoolLine(fstabPath, pool.name)
+          const line = await readAhrPoolLine(executor, fstabPath, pool.name, pool.mountpoint)
           if (line.kind === 'line' && line.entry.options.common.readOnly) {
             return {
               status: 409,
               code: 'CONFLICT',
               message: `AHR pool '${pool.name}' is mounted read-only by its own line in '${fstabPath}' — the line's options carry 'ro', so this read-only is the configuration, not a btrfs fault. Remount would unmount every open handle and re-run that same line, landing read-only again; nothing was unmounted. Remove 'ro' from that line if the pool should be writable`,
+            }
+          }
+          // A line that could be the pool's and could not be resolved is
+          // judged the same way the service judges it, and at the same status
+          // as the read-only refusal above: the remount cannot know which line
+          // to re-run, so it must not unmount anything.
+          if (line.kind === 'unresolved') {
+            return {
+              status: 409,
+              code: 'CONFLICT',
+              message: foreignPoolLineSentence({ fstabPath, mountpoint: line.entry.mountpoint, spec: line.entry.spec, name: pool.name, device: null }),
             }
           }
           return null

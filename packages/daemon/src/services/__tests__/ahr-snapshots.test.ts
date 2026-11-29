@@ -220,6 +220,9 @@ describe('rollbackAhrSnapshot', () => {
   let runtimeDir: string
   beforeEach(async () => {
     runtimeDir = await mkdtemp(join(tmpdir(), 'anas-snap-'))
+    // Every rollback reads the pool's mount line BEFORE the unmount; the file
+    // is a temp one, never the HOST's /etc/fstab.
+    await writeFile(join(runtimeDir, 'fstab'), '# empty\n')
   })
   afterEach(async () => {
     await rm(runtimeDir, { recursive: true, force: true })
@@ -238,6 +241,26 @@ describe('rollbackAhrSnapshot', () => {
     return pool
   }
 
+  it('P-8: the rollback of a pool whose line is in ANAS\'s spelling costs ZERO realpath — another pool and a UUID btrfs root in the file', async () => {
+    const executor = new MockExecutor()
+    executor.addFixture({ command: MOUNT, result: { stdout: '', stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: UMOUNT, result: { stdout: '', stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: MV, result: { stdout: '', stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: BTRFS, result: { stdout: '', stderr: '', exitCode: 0 } })
+    // Fixtures that would answer a resolve — the rollback must spend none.
+    executor.addFixture({ command: '/usr/bin/realpath', result: { stdout: '/dev/dm-9\n', stderr: '', exitCode: 0 } })
+    const pool = await mkRealPool()
+    const fstabPath = join(runtimeDir, 'fstab')
+    await writeFile(fstabPath, [
+      'UUID=rootuuid / btrfs subvol=root 0 0',
+      `/dev/tank/tank-vol ${pool.mountpoint} btrfs nofail,subvol=@data 0 0`,
+      '/dev/other/other-vol /mnt/anas-ahr/other btrfs nofail,subvol=@data 0 0',
+      '',
+    ].join('\n'))
+    await rollbackAhrSnapshot(executor, pool, 'good', () => {}, { runtimeDir, fstabPath, now: NOW })
+    assert.deepEqual(executor.calls.filter(c => c.command === '/usr/bin/realpath'), [], 'the spelling alone stands for the pool')
+  })
+
   it('preserves @data BEFORE the swap and remounts the pool in a finally', async () => {
     const executor = new MockExecutor()
     executor.addFixture({ command: MOUNT, result: { stdout: '', stderr: '', exitCode: 0 } })
@@ -246,7 +269,7 @@ describe('rollbackAhrSnapshot', () => {
     executor.addFixture({ command: BTRFS, result: { stdout: '', stderr: '', exitCode: 0 } })
 
     const pool = await mkRealPool()
-    const res = await rollbackAhrSnapshot(executor, pool, 'good', () => {}, { runtimeDir, now: NOW })
+    const res = await rollbackAhrSnapshot(executor, pool, 'good', () => {}, { runtimeDir, fstabPath: join(runtimeDir, 'fstab'), now: NOW })
     assert.deepEqual(res, { pool: 'tank', rolledBackTo: 'good', preserved: 'pre-rollback-2026-07-24T090000Z' })
 
     const top = join(runtimeDir, 'tank.toplevel')
@@ -285,7 +308,7 @@ describe('rollbackAhrSnapshot', () => {
     executor.addFixture({ command: BTRFS, result: { stdout: '', stderr: 'swap failed', exitCode: 1 } })
 
     const pool = await mkRealPool()
-    await assert.rejects(rollbackAhrSnapshot(executor, pool, 'good', () => {}, { runtimeDir, now: NOW }))
+    await assert.rejects(rollbackAhrSnapshot(executor, pool, 'good', () => {}, { runtimeDir, fstabPath: join(runtimeDir, 'fstab'), now: NOW }))
     // The preserve-rename ran (nothing destroyed) AND the pool got remounted.
     assert.ok(executor.calls.some(c => c.command === MV), 'preserve-rename ran before the failure')
     assert.ok(
@@ -302,6 +325,9 @@ describe('rollbackAhrSnapshot — cr3 M6: a failed swap puts @data back, and the
   let runtimeDir: string
   beforeEach(async () => {
     runtimeDir = await mkdtemp(join(tmpdir(), 'anas-snap-m6-'))
+    // Every rollback reads the pool's mount line BEFORE the unmount; the file
+    // is a temp one, never the HOST's /etc/fstab.
+    await writeFile(join(runtimeDir, 'fstab'), '# empty\n')
   })
   afterEach(async () => {
     await rm(runtimeDir, { recursive: true, force: true })
@@ -327,7 +353,7 @@ describe('rollbackAhrSnapshot — cr3 M6: a failed swap puts @data back, and the
     const executor = world([OK, OK])
     const pool = await realPool()
     await assert.rejects(
-      rollbackAhrSnapshot(executor, pool, 'good', () => {}, { runtimeDir, now: NOW }),
+      rollbackAhrSnapshot(executor, pool, 'good', () => {}, { runtimeDir, fstabPath: join(runtimeDir, 'fstab'), now: NOW }),
       /^Error: .*No space left on device — @data was renamed back; the pool is as it was before the rollback$/,
     )
     const mvs = executor.calls.filter(c => c.command === MV).map(c => c.args)
@@ -349,7 +375,7 @@ describe('rollbackAhrSnapshot — cr3 M6: a failed swap puts @data back, and the
     // snapshot step left a directory where @data belongs.
     await mkdir(join(top(), '@data'), { recursive: true })
     await assert.rejects(
-      rollbackAhrSnapshot(executor, pool, 'good', () => {}, { runtimeDir, now: NOW }),
+      rollbackAhrSnapshot(executor, pool, 'good', () => {}, { runtimeDir, fstabPath: join(runtimeDir, 'fstab'), now: NOW }),
       /the failed step left a NEW @data behind, so the original was NOT renamed back: it is intact as @snapshots\/pre-rollback-2026-07-24T090000Z/,
     )
     assert.equal(executor.calls.filter(c => c.command === MV).length, 1, 'only the preserve-rename ran')
@@ -369,7 +395,7 @@ describe('rollbackAhrSnapshot — cr3 M6: a failed swap puts @data back, and the
     const pool = await realPool()
     try {
       await assert.rejects(
-        rollbackAhrSnapshot(executor, pool, 'good', () => {}, { runtimeDir, now: NOW }),
+        rollbackAhrSnapshot(executor, pool, 'good', () => {}, { runtimeDir, fstabPath: join(runtimeDir, 'fstab'), now: NOW }),
         /whether the failed step left a @data behind could not be read \(EACCES[^)]*\), so the original was NOT renamed back/,
       )
       assert.equal(executor.calls.filter(c => c.command === MV).length, 1, 'no rename-back')
@@ -383,7 +409,7 @@ describe('rollbackAhrSnapshot — cr3 M6: a failed swap puts @data back, and the
     // The top-level mount succeeds; the pool's remount then fails (no @data).
     const executor = world([OK, { stdout: '', stderr: 'mv: cannot move', exitCode: 1 }], [OK, { stdout: '', stderr: 'mount: special device subvol=@data does not exist', exitCode: 32 }])
     const pool = await realPool()
-    await assert.rejects(rollbackAhrSnapshot(executor, pool, 'good', () => {}, { runtimeDir, now: NOW }), (err: Error) => {
+    await assert.rejects(rollbackAhrSnapshot(executor, pool, 'good', () => {}, { runtimeDir, fstabPath: join(runtimeDir, 'fstab'), now: NOW }), (err: Error) => {
       assert.match(err.message, /^.*No space left on device — and @data could not be renamed back from @snapshots\/pre-rollback-2026-07-24T090000Z \(mv: mv: cannot move\)/)
       assert.match(err.message, /The pool's data is intact as @snapshots\/pre-rollback-2026-07-24T090000Z/)
       assert.match(err.message, /remounting .* ALSO failed: mount: special device subvol=@data does not exist$/)

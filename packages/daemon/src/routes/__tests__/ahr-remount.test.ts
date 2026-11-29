@@ -412,6 +412,35 @@ describe('POST /v1/ahr/:name/remount (ahrcache.1 slice 2)', () => {
     assert.ok(res.headers['x-anas-confirm-code'], 'the door opens as before')
   })
 
+  it('ruling 2026-11-28 — a UUID= line resolving to the pool with ro: 409 with the read-only sentence, never unmounted', async () => {
+    await build('ro')
+    await writeFile(join(dir, 'fstab'), `UUID=1234-abcd ${MOUNTPOINT} btrfs ro,subvol=@data,nofail 0 0\n`)
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/tank/tank-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/disk/by-uuid/1234-abcd'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    const res = await post()
+    assert.equal(res.statusCode, 409, res.body)
+    const err = res.json().error
+    assert.equal(err.code, 'CONFLICT', JSON.stringify(err))
+    assert.match(err.message, /own line/)
+    assert.ok(err.message.includes('ro'), `names the option: ${err.message}`)
+    assert.equal(res.headers['x-anas-confirm-code'], undefined, res.body)
+    assert.equal(executor.calls.filter(c => c.command === '/usr/bin/umount').length, 0, 'never unmounts')
+  })
+
+  it('ruling 2026-11-28 — a UUID= line at the pool mountpoint that cannot be resolved: 409 "cannot be told", no confirm, zero umount', async () => {
+    await build('ro')
+    await writeFile(join(dir, 'fstab'), `UUID=1234-abcd ${MOUNTPOINT} btrfs noatime,subvol=@data,nofail 0 0\n`)
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/tank/tank-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/disk/by-uuid/1234-abcd'], result: { stdout: '', stderr: 'realpath: no such file', exitCode: 1 } })
+    const res = await post()
+    assert.equal(res.statusCode, 409, res.body)
+    const err = res.json().error
+    assert.equal(err.code, 'CONFLICT', JSON.stringify(err))
+    assert.match(err.message, /cannot be told whether that line is this pool's or another filesystem's/)
+    assert.equal(res.headers['x-anas-confirm-code'], undefined, res.body)
+    assert.equal(executor.calls.filter(c => c.command === '/usr/bin/umount').length, 0, 'never unmounts')
+  })
+
   it('unmounts and mounts — never `remount,rw`, which btrfs refuses', async () => {
     await build('ro')
     const code = (await post()).headers['x-anas-confirm-code'] as string
@@ -446,6 +475,23 @@ describe('POST /v1/ahr/:name/remount (ahrcache.1 slice 2)', () => {
     // GT-20's negative: `mount -o remount,rw` is refused after an error, so it
     // must never be what this verb reaches for.
     assert.ok(!executor.calls.some(c => c.args.includes('remount,rw')))
+    assert.deepEqual(executor.calls.filter(c => c.command === '/usr/bin/realpath'), [], 'a line in ANAS\'s spelling costs no resolve')
+  })
+
+  it('P-8 — the pool\'s line in ANAS\'s spelling costs ZERO realpath at the route gate AND the job, whatever else the file holds', async () => {
+    await build('ro')
+    await writeFile(join(dir, 'fstab'), [
+      'UUID=rootuuid / btrfs subvol=root 0 0',
+      `/dev/tank/tank-vol ${MOUNTPOINT} btrfs noatime,subvol=@data,nofail 0 0`,
+      '/dev/other/other-vol /mnt/anas-ahr/other btrfs nofail,subvol=@data 0 0',
+      '',
+    ].join('\n'))
+    const code = (await post()).headers['x-anas-confirm-code'] as string
+    const res = await post({ ...IDENTITY_HEADERS, 'x-anas-confirm': code })
+    assert.equal(res.statusCode, 202)
+    const job = await waitForJob(jobQueue, res.json().job.id)
+    assert.equal(job.status, 'completed', JSON.stringify(job.error))
+    assert.deepEqual(executor.calls.filter(c => c.command === '/usr/bin/realpath'), [], 'the gate and the job both answer from the spelling alone')
   })
 
   it('cr.52s-e: the remount argv drops the userspace tokens the pool\'s LINE keeps (argv `-o` vs line, side by side)', async () => {

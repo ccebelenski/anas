@@ -1870,11 +1870,48 @@ describe('DELETE /v1/ahr/:name — identity doors (ident.3)', () => {
 `, 'utf-8')
     process.env.SMB_CONF_PATH = smbConfPath
     try {
-      const { server } = await build(ahr0World(undefined, undefined, { unmounted: true }))
+      const executor = ahr0World(undefined, undefined, { unmounted: true })
+      const { server } = await build(executor)
       const res = await server.inject({ method: 'DELETE', url: '/v1/ahr/ahr0', headers: IDENTITY_HEADERS })
       assert.equal(res.statusCode, 409, res.body)
       const warnings = res.json().error.warnings as string[]
       assert.ok(warnings.some(w => /SMB share 'media'/.test(w)), `an unmounted pool's CONFIGURED path is a reference the confirm lists: ${warnings.join(' | ')}`)
+      assert.deepEqual(executor.calls.filter(c => c.command === '/usr/bin/realpath'), [], 'a line in ANAS\'s spelling costs no resolve')
+      await server.close()
+    }
+    finally {
+      delete process.env.SMB_CONF_PATH
+    }
+  })
+
+  it('ruling 2026-11-28: an UNMOUNTED pool whose only line is UUID=... resolving to its volume still names its configured path', async () => {
+    // The configured path is the pool's line by DEVICE IDENTITY, so a line the
+    // operator rewrote as `UUID=` is as much the pool's configuration as
+    // ANAS's spelling: a share served from there is still a reference.
+    await writeFile(join(dir, 'fstab'), [
+      'UUID=abc / ext4 errors=remount-ro 0 1',
+      'UUID=1234-abcd /mnt/anas-ahr/ahr0 btrfs nofail,subvol=@data 0 0',
+      '',
+    ].join('\n'))
+    const smbConfPath = join(dir, 'smb.conf')
+    await writeFile(smbConfPath, `
+[global]
+  workgroup = WORKGROUP
+
+[media]
+  path = /mnt/anas-ahr/ahr0/media
+  read only = no
+`, 'utf-8')
+    process.env.SMB_CONF_PATH = smbConfPath
+    try {
+      const executor = ahr0World(undefined, undefined, { unmounted: true })
+      executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/ahr0/ahr0-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/disk/by-uuid/1234-abcd'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+      const { server } = await build(executor)
+      const res = await server.inject({ method: 'DELETE', url: '/v1/ahr/ahr0', headers: IDENTITY_HEADERS })
+      assert.equal(res.statusCode, 409, res.body)
+      const warnings = res.json().error.warnings as string[]
+      assert.ok(warnings.some(w => /SMB share 'media'/.test(w)), `the UUID= line's path is the configured path: ${warnings.join(' | ')}`)
       await server.close()
     }
     finally {

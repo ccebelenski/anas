@@ -1,6 +1,7 @@
 import type { AhrType, MountEntry } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import type { MdadmArrayPin } from '../parsers/mdadm-conf.js'
+import type { SpecOwner } from './ahr-fstab.js'
 import type { AhrBandSlice } from './ahr-geometry.js'
 import type { AhrLayoutDisk } from './ahr-layout.js'
 import type { DiskIdentityCache } from './disk-identity-cache.js'
@@ -15,7 +16,7 @@ import { ROLLED_BACK_MARKER } from './ahr-create-status.js'
 import { destroyAhrPool } from './ahr-destroy.js'
 import { requireComposableNow } from './ahr-disk-recheck.js'
 import { LVM_MIXED_BLOCK_ARGS, run } from './ahr-exec.js'
-import { AHR_ISCSI_DEVICE_TIMEOUT_OPTION, AHR_ISCSI_ORDERING_OPTION, ahrFstabEntry, ahrPoolLineAt, ahrPoolLineForRemount, mountAhrPool } from './ahr-fstab.js'
+import { AHR_ISCSI_DEVICE_TIMEOUT_OPTION, AHR_ISCSI_ORDERING_OPTION, ahrFstabEntry, ahrPoolLineAt, ahrPoolLineForRemount, foreignPoolLineSentence, mountAhrPool, resolveSpecOwners } from './ahr-fstab.js'
 import { ahrDataOffsetArg, planDiskPartitions } from './ahr-geometry.js'
 import { ahrNameOccupancy } from './ahr-identity.js'
 import { clearIntent } from './ahr-intent.js'
@@ -208,9 +209,26 @@ export async function ensureAhrTargetOrdering(
   const read = await fstabFile.read(fstabPath)
   if (read.code === 'unreadable')
     return { code: 'failed', reason: `${read.path} could not be read (${read.reason})` }
-  const existing = read.code === 'ok' ? ahrPoolLineAt(read.text, pool.name, pool.mountpoint) : undefined
-  if (existing === undefined)
+  const text = read.code === 'ok' ? read.text : ''
+  // THE line that stands for the pool — the line in ANAS's spelling, else one
+  // that RESOLVES to the pool's volume. A line that is another device's (or
+  // could not be resolved) never gets the pool's boot-ordering options; the
+  // answer names it and the caller says so.
+  const owners = await resolveSpecOwners(executor, text, pool.name)
+  const at = ahrPoolLineAt(text, pool.name, { mountpoint: pool.mountpoint }, owners)
+  if (at.code === 'none')
     return { code: 'no-line' }
+  if (at.code === 'foreign') {
+    // An UNRESOLVED line is never said to be "not the volume": the read could
+    // not see what it names (operator ruling 2026-11-28).
+    return {
+      code: 'failed',
+      reason: at.owner.code === 'unresolved'
+        ? `the line for ${pool.mountpoint} in ${fstabPath} names ${at.entry.spec}, which could not be resolved to a device`
+        : `the line for ${pool.mountpoint} in ${fstabPath} names ${at.entry.spec}, not the volume of pool '${pool.name}'`,
+    }
+  }
+  const existing = at.entry
   // Two tokens, each added idempotently (the owner's `addOptions`): the
   // ordering edge (iscsi.8) and the bound on how long an absent device holds the
   // boot (O3), in create-time order — `before=` then `device-timeout=`. The
@@ -771,7 +789,7 @@ export async function remountAhrPool(
   // the pool is not mounted — the one cause this sentence may name.
   if (pool.subvolLayout === null)
     throw new Error(`pool '${pool.name}' is not mounted, so its layout cannot be read and its mount cannot be verified — nothing was unmounted. Mount it from the Hybrid RAID view, then try again`)
-  const line = await ahrPoolLineForRemount(opts.fstabPath ?? fstabFile.configuredPath(), pool.name, updateProgress)
+  const line = await ahrPoolLineForRemount(executor, opts.fstabPath ?? fstabFile.configuredPath(), pool.name, updateProgress, pool.mountpoint)
 
   updateProgress(`Unmounting ${pool.mountpoint}`)
   await run(executor, UMOUNT, ['--', pool.mountpoint], { busyPath: pool.mountpoint })
@@ -823,6 +841,8 @@ interface PoolMoveFacts {
 type PoolMoveRefusal
   = | { kind: 'duplicated', mountpoint: string, lines: number[] }
     | { kind: 'exists', mountpoint: string }
+    | { kind: 'other-device', mountpoint: string, spec: string, device: string }
+    | { kind: 'unresolved-line', mountpoint: string, spec: string }
     | { kind: 'layout-unknown' }
 
 /** What the move decides on one text: the entry to mount and the file it produces, or the refusal. */
@@ -840,23 +860,35 @@ type PoolMoveDecision
  * behaviour — never from a stale read.
  *
  * Rules, in order:
- *  a. the line that STANDS FOR the pool (`ahrPoolLineAt`: the own line wins);
+ *  a. THE line that stands for the pool (`ahrPoolLineAt`: the line in ANAS's
+ *     spelling wins, zero commands; else the one that resolves to its volume);
  *  b. that line's mountpoint, or the pool's, on more than one line → `duplicated`;
  *  c. the NEW mountpoint carrying a line other than the one being moved → `exists`;
- *  d. the pool's own ACTIVE line moves with only its mountpoint changed (the
- *     operator's options stay);
+ *  d. THE pool's ACTIVE line moves with only its mountpoint changed, however
+ *     it is spelled — its spec and the operator's options stay;
  *  e. otherwise ANAS's default line is written, which needs the layout — a
  *     layout that could not be read → `layout-unknown`;
  *  f. main's transform, byte for byte: the found line is removed and the moved
  *     one appended, in ONE write.
  */
-function poolMoveDecision(current: string, pool: PoolMoveFacts, newMountpoint: string): PoolMoveDecision {
-  const lvPath = ahrLvPath(pool.name)
-  const existing = ahrPoolLineAt(current, pool.name, pool.mountpoint)
+function poolMoveDecision(current: string, pool: PoolMoveFacts, newMountpoint: string, owners: ReadonlyMap<string, SpecOwner>): PoolMoveDecision {
   // b. a mountpoint on more than one line would leave it on two after the move.
   const poolLines = mountItemFor(current, pool.mountpoint)?.lines ?? []
   if (poolLines.length > 1)
     return { refuse: { kind: 'duplicated', mountpoint: pool.mountpoint, lines: poolLines } }
+  // a. the line that STANDS FOR the pool — or a line at its mountpoint that is
+  // another device's (or could not be resolved): that line is not the pool's,
+  // and moving the pool onto it would replace another filesystem's line.
+  const at = ahrPoolLineAt(current, pool.name, { mountpoint: pool.mountpoint }, owners)
+  if (at.code === 'foreign') {
+    return { refuse: at.owner.code === 'other'
+      ? { kind: 'other-device', mountpoint: pool.mountpoint, spec: at.entry.spec, device: at.owner.device }
+      : { kind: 'unresolved-line', mountpoint: pool.mountpoint, spec: at.entry.spec } }
+  }
+  // The line this move REPLACES: THE line (carried as stored) or the pool's
+  // DISABLED line in ANAS's spelling (removed; main wrote a default in its
+  // place, one line for the volume, never two).
+  const existing = at.code === 'line' || at.code === 'disabled' ? at.entry : undefined
   if (existing !== undefined) {
     const existingLines = mountItemFor(current, existing.mountpoint)?.lines ?? []
     if (existingLines.length > 1)
@@ -868,10 +900,12 @@ function poolMoveDecision(current: string, pool: PoolMoveFacts, newMountpoint: s
   const movingTheTarget = existing !== undefined && sameConfigPath(existing.mountpoint, newMountpoint)
   if (target !== null && !movingTheTarget)
     return { refuse: { kind: 'exists', mountpoint: newMountpoint } }
-  // d/e. the own ACTIVE line is carried as it is; anything else is replaced by
-  // ANAS's default line, which needs the layout.
-  const moved = existing !== undefined && existing.spec === lvPath && !existing.disabled
-    ? { ...existing, mountpoint: newMountpoint }
+  // d/e. THE pool's ACTIVE line is carried AS STORED however it is spelled
+  // (`UUID=`, `LABEL=` and the others: its spec and every operator option stay); a disabled
+  // line and no line alike are replaced by ANAS's default line, which needs the
+  // layout.
+  const moved = at.code === 'line'
+    ? { ...at.entry, mountpoint: newMountpoint }
     : pool.subvolLayout === null
       ? null
       : ahrFstabEntry(pool.name, newMountpoint, pool.subvolLayout)
@@ -896,11 +930,16 @@ interface PoolMoveSubject {
  * the pool was unmounted), not the pre-unmount one (nothing was unmounted).
  */
 function poolMoveRefusalError(refusal: PoolMoveRefusal, subject: PoolMoveSubject, duringMove: boolean): Error {
+  const moment = duringMove ? 'under-lock' : 'before'
   switch (refusal.kind) {
     case 'exists':
       return new Error(mountAlreadyInFstab(refusal.mountpoint))
     case 'duplicated':
       return new GuardRefusalError(duplicateKeyRefusal(refusal.mountpoint, refusal.lines, '/etc/fstab'))
+    case 'other-device':
+      return new Error(foreignPoolLineSentence({ fstabPath: subject.fstabPath, mountpoint: refusal.mountpoint, spec: refusal.spec, name: subject.name, device: refusal.device, moment }))
+    case 'unresolved-line':
+      return new Error(foreignPoolLineSentence({ fstabPath: subject.fstabPath, mountpoint: refusal.mountpoint, spec: refusal.spec, name: subject.name, device: null, moment }))
     case 'layout-unknown':
       return duringMove
         ? unknownLayoutDuringMove(subject.name, subject.fstabPath, subject.oldMountpoint)
@@ -974,11 +1013,16 @@ export async function changeAhrMountpoint(
     throw new Error(`could not read ${opts.fstabPath} for a line of pool '${name}' (${read.reason}) — nothing was unmounted`)
   }
   const current = read.code === 'ok' ? read.text : ''
+  // The lines at the pool's mountpoint that are not its own by spelling are
+  // resolved BEFORE the first decision, so a line that is not the pool's is
+  // refused before anything is unmounted. The map is keyed by spec and reused
+  // under the lock: a spec the lock's text gained since is not in it, and the
+  // decision refuses rather than take a line it never resolved.
+  const owners = await resolveSpecOwners(executor, current, name)
   // The SAME decision that runs under the writer's lock runs here first, on the
-  // first read, only to refuse BEFORE the unmount what can already be refused
-  // (zero executor calls). What it answers here is never written — the lock's
-  // answer is.
-  const early = poolMoveDecision(current, facts, newMountpoint)
+  // first read, only to refuse BEFORE the unmount what can already be refused.
+  // What it answers here is never written — the lock's answer is.
+  const early = poolMoveDecision(current, facts, newMountpoint, owners)
   if ('refuse' in early)
     throw poolMoveRefusalError(early.refuse, subject, false)
 
@@ -995,7 +1039,7 @@ export async function changeAhrMountpoint(
   // The entry the UNDER-LOCK decision produced — the line the mount below uses.
   let moved: MountEntry | null = null
   const change = await fstabMounts.edit<PoolMoveRefusal>(executor, opts.fstabPath, (locked) => {
-    const decision = poolMoveDecision(locked, facts, newMountpoint)
+    const decision = poolMoveDecision(locked, facts, newMountpoint, owners)
     if ('refuse' in decision)
       return { refuse: decision.refuse }
     moved = decision.moved

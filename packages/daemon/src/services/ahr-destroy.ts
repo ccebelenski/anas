@@ -2,6 +2,7 @@ import type { MountEntry } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import type { FindmntNode } from '../parsers/findmnt.js'
 import type { ByIdMap } from '../parsers/lsblk.js'
+import type { PoolLines } from './ahr-fstab.js'
 import type { LsblkIndex, PartInfo } from './ahr-topology.js'
 import type { RemoveTarget } from './fstab-owner.js'
 import type { MdadmChange } from './mdadm-conf-owner.js'
@@ -12,10 +13,10 @@ import { lvIsCacheTarget, LVS_ARGS, parseLvsReport, parsePvsReport, parseVgsRepo
 import { isMdPvName, matchCachePartitionLabel, UNKNOWN_PV_NAME } from './ahr-cache-state.js'
 import { uncacheAhrLv } from './ahr-cache.js'
 import { LVM_MIXED_BLOCK_ARGS, run } from './ahr-exec.js'
+import { ahrPoolLines, foreignPoolLineSentence, isAhrSnapshotsLine, resolveDeviceNode } from './ahr-fstab.js'
 import { ahrSliceLabelOwner, classifyPartition, classifyRetiredPartition, mayZapRetiredDisk, readAhrPoolIdentity, requireOwnedVgPvs, retiredDiskKeptSentence } from './ahr-identity.js'
 import { clearIntent } from './ahr-intent.js'
 import { mdadmChangeNeedsReport, mdadmProgress } from './ahr-mdadm-conf.js'
-import { ahrLvPath } from './ahr-paths.js'
 import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS, dmName, indexLsblk, isLsblkTree, stripSubvolSuffix } from './ahr-topology.js'
 import { fstabFile } from './fstab-file.js'
 import { fstabMounts } from './fstab-owner.js'
@@ -71,7 +72,6 @@ const MDADM = '/usr/sbin/mdadm'
 const SGDISK = '/usr/sbin/sgdisk'
 const LSBLK = '/usr/bin/lsblk'
 const LS = '/usr/bin/ls'
-const REALPATH = '/usr/bin/realpath'
 
 /** First line of a command's stderr, or its exit code — the read named in a refusal. */
 function firstLine(res: { stderr: string, exitCode: number }): string {
@@ -433,27 +433,18 @@ export async function destroyAhrPool(
   // findmnt's MAJ:MIN: a btrfs mount reports its anonymous device, 0:N.)
   const ownNodes = new Set<string>()
   const resolvedSource = new Map<string, string | null>()
-  const resolve = async (path: string): Promise<string | null> => {
-    try {
-      const r = await executor.exec(REALPATH, ['-e', '--', path])
-      return r.exitCode === 0 && r.stdout.trim() !== '' ? r.stdout.trim() : null
-    }
-    catch {
-      return null
-    }
-  }
   const spelledOwn = (m: FindmntNode): boolean => ownSources.has(stripSubvolSuffix(m.source))
   const candidates = mounts.filter(m => (m.target === mountpoint || m.target === ahrSnapshotsMountpoint(name)) && !spelledOwn(m) && stripSubvolSuffix(m.source).startsWith('/dev/'))
   if (candidates.length > 0) {
     for (const lvName of new Set([`${name}-vol`, ...lvs.map(l => l.name)])) {
-      const node = await resolve(`/dev/${name}/${lvName}`)
+      const node = await resolveDeviceNode(executor, `/dev/${name}/${lvName}`)
       if (node !== null)
         ownNodes.add(node)
     }
     for (const m of candidates) {
       const source = stripSubvolSuffix(m.source)
       if (!resolvedSource.has(source))
-        resolvedSource.set(source, await resolve(source))
+        resolvedSource.set(source, await resolveDeviceNode(executor, source))
     }
     // A device-backed mount at the pool's path whose identity could not be
     // read is neither the pool's nor someone else's: leaving it "alone" sent
@@ -506,25 +497,45 @@ export async function destroyAhrPool(
   // The failed create's rollback (cr3 AHR-CORE-H1) removes ONLY the lines it
   // wrote — never "every line at the path", which took another pool's line.
   const fstabText = await fstabFile.readAbsentAsEmpty(opts.fstabPath)
-  // cr3 review2 7: the pool's lines are found by IDENTITY — the spec ANAS
-  // writes for this pool's LV (its own line and the @snapshots line) — never
-  // by path: removing "the first line at the mountpoint" took an operator's
-  // own line above ANAS's and left ANAS's dangling. A line at the pool's
-  // mountpoint with another spec is told apart and left; when the pool has
-  // NO line of its own and another claims its mountpoint, the two cannot be
-  // told apart (a hand-edited UUID= line of the pool, or the operator's) —
-  // refused here, before any change.
-  const lvSpec = ahrLvPath(name)
+  // cr3 review2 7 / operator ruling 2026-11-28: destroy asks ALL the pool's
+  // lines, found by DEVICE IDENTITY — a line is the pool's when its device IS
+  // the pool's volume (ANAS's spelling, or a `UUID=` / `LABEL=` / `ID=` line or
+  // the kernel's node that resolves to the same node), whatever filesystem word
+  // it carries. The @snapshots lines are the pool's too, however spelled, and
+  // go with it. Never by path: removing "the first line at the mountpoint"
+  // took an operator's own line above ANAS's and left ANAS's dangling; matching
+  // the spelling alone left a `UUID=` copy behind. A line at the pool's
+  // mountpoint that is another device's is left, as a foreign line always was;
+  // one that cannot be resolved could be either, and is refused here — at the
+  // pool's mountpoint or at its @snapshots mountpoint — all before the first
+  // unmount. This is the one question that resolves every block-device line.
   const entries = parseFstab(fstabText)
-  const ownMountpoints = pool.fstabEntriesWritten !== undefined
+  const replaced = pool.fstabEntriesWritten !== undefined
+  const lines: PoolLines = replaced ? { own: [], snapshots: [], unresolved: [], volume: 'not-asked' } : await ahrPoolLines(executor, fstabText, name)
+  const ownSpecs = new Set(lines.own.map(e => e.spec))
+  const unresolvedSpecs = new Set(lines.unresolved.map(u => u.entry.spec))
+  // A rollback (`fstabEntriesWritten`) removes only the lines the job wrote:
+  // there are no "others at the path" to tell apart, and nothing to resolve.
+  const atMountpoint = replaced || mountpoint === null
     ? []
-    : [...new Set(entries.filter(e => e.spec === lvSpec).map(e => e.mountpoint))]
-  const othersAtPath = pool.fstabEntriesWritten === undefined && mountpoint !== null
-    ? entries.filter(e => e.mountpoint === mountpoint && e.spec !== lvSpec)
+    : entries.filter(e => e.mountpoint === mountpoint && !isAhrSnapshotsLine(e) && !ownSpecs.has(e.spec))
+  // A line that could not be judged is refused only when the pool's OWN volume
+  // resolved and that line did not — then it MAY be the pool's. When the pool's
+  // volume itself did not resolve (a half torn-down pool), no line can be
+  // compared with it: destroy proceeds exactly as before the identity question
+  // existed, and such a line at the pool's mountpoint or its @snapshots
+  // mountpoint is LEFT, said once each (the pool's own lines are found by their
+  // spelling and still go).
+  const unresolvedLine = lines.volume === 'unresolved'
+    ? undefined
+    : atMountpoint.find(e => unresolvedSpecs.has(e.spec))
+      ?? entries.find(e => e.mountpoint === ahrSnapshotsMountpoint(name) && unresolvedSpecs.has(e.spec))
+  if (unresolvedLine !== undefined)
+    throw new Error(foreignPoolLineSentence({ fstabPath: opts.fstabPath, mountpoint: unresolvedLine.mountpoint, spec: unresolvedLine.spec, name, device: null }))
+  const foreignOthers = atMountpoint.filter(e => !unresolvedSpecs.has(e.spec))
+  const unjudgedLines = lines.volume === 'unresolved'
+    ? entries.filter(e => unresolvedSpecs.has(e.spec) && (e.mountpoint === mountpoint || e.mountpoint === ahrSnapshotsMountpoint(name)))
     : []
-  if (othersAtPath.length > 0 && !ownMountpoints.includes(mountpoint!)) {
-    throw new Error(`${opts.fstabPath} has a line for ${mountpoint} with the spec ${othersAtPath[0].spec}, not the volume of pool '${name}' (${lvSpec}) — it cannot be told whether that line is this pool's or another filesystem's, so nothing was changed. Point the pool's line at ${lvSpec} (or remove the other line) and retry`)
-  }
   const writtenLines = (pool.fstabEntriesWritten ?? [])
     .filter(e => hasExactMountLine(fstabText, e))
 
@@ -541,11 +552,21 @@ export async function destroyAhrPool(
   }
 
   // --- fstab: drop the pool's lines (by spec, never by path) -----------------
-  for (const other of othersAtPath)
+  for (const other of foreignOthers)
     updateProgress(`Leaving the /etc/fstab line for ${other.spec} at ${other.mountpoint} alone: it is not the volume of pool '${name}'`)
-  for (const mp of ownMountpoints) {
-    updateProgress(`Removing /etc/fstab entry for ${mp}`)
-    await removeLine({ by: 'spec', spec: lvSpec, mountpoint: mp }, mp)
+  for (const entry of unjudgedLines)
+    updateProgress(`Leaving the /etc/fstab line for ${entry.spec} at ${entry.mountpoint} alone: the volume of pool '${name}' could not be resolved, so it cannot be told whether that line is this pool's — remove it by hand if it was`)
+  for (const entry of lines.own) {
+    updateProgress(`Removing /etc/fstab entry for ${entry.mountpoint}`)
+    // By SPEC: a hand-written `UUID=` line is not in ANAS's canonical spelling,
+    // so an exact-line match would miss it.
+    await removeLine({ by: 'spec', spec: entry.spec, mountpoint: entry.mountpoint }, entry.mountpoint)
+  }
+  for (const entry of lines.snapshots) {
+    updateProgress(`Removing /etc/fstab entry for ${entry.mountpoint}`)
+    // By the line's OWN spec: a `UUID=` @snapshots line is not in ANAS's
+    // canonical spelling either.
+    await removeLine({ by: 'spec', spec: entry.spec, mountpoint: entry.mountpoint }, entry.mountpoint)
   }
   for (const entry of writtenLines) {
     updateProgress(`Removing the /etc/fstab entry this job wrote for ${entry.mountpoint}`)

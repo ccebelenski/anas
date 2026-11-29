@@ -304,6 +304,7 @@ describe('ahr-boot-scan branch (d) — a cached pool whose cache PV is missing',
     // its own fstab line — never the LV device path the topology read.
     const mountCall = executor.calls.find(c => c.command === '/usr/bin/mount')!
     assert.equal(mountCall.fdPaths?.[0], realMp)
+    assert.deepEqual(executor.calls.filter(c => c.command === '/usr/bin/realpath'), [], 'a line in ANAS\'s spelling costs no resolve')
   })
 
   it('cr.52s-a (review defect 6) — the re-attach mounts with the line\'s OWN options, not ANAS\'s defaults', async () => {
@@ -315,6 +316,18 @@ describe('ahr-boot-scan branch (d) — a cached pool whose cache PV is missing',
     await ahrBootScan(executor, { intentDir: dir, log: () => {} })
     const mountCall = executor.calls.find(c => c.command === '/usr/bin/mount')!
     assert.deepEqual(mountCall.args, ['-c', '-t', 'btrfs', '-o', 'noatime,compress=zstd:3,subvol=@data', '--', AHR_LV_PATH, '/proc/self/fd/3/.'])
+    assert.equal(mountCall.fdPaths?.[0], realMp)
+  })
+
+  it('ruling 2026-11-28 — a pool whose only line is UUID=... resolving to the pool: the re-attach mounts THAT line', async () => {
+    await writeFile(process.env.ANAS_FSTAB_PATH!, `UUID=1234-abcd ${realMp} btrfs noatime,compress=zstd:3,subvol=@data 0 0\n`)
+    const executor = buildExecutor('missing')
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', AHR_LV_PATH], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/disk/by-uuid/1234-abcd'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    await ahrBootScan(executor, { intentDir: dir, log: () => {} })
+    const mountCall = executor.calls.find(c => c.command === '/usr/bin/mount')!
+    // The source is the pool's volume by its own path: `mount -c` does not evaluate a UUID= tag (ground truth 2026-11-28).
+    assert.deepEqual(mountCall.args, ['-c', '-t', 'btrfs', '-o', 'noatime,compress=zstd:3,subvol=@data', '--', '/dev/tank/tank-vol', '/proc/self/fd/3/.'])
     assert.equal(mountCall.fdPaths?.[0], realMp)
   })
 
@@ -389,12 +402,73 @@ describe('ahr-boot-scan branch (d) — a cached pool whose cache PV is missing',
   })
 
   it('cr.52s-a — a readable fstab with NO line for the pool logs no-fstab-entry and invents no mount', async () => {
-    await writeFile(process.env.ANAS_FSTAB_PATH!, `/dev/other/other-vol ${join(dir, 'other')} btrfs nofail 0 0\n`)
+    // No block-device line at all: a line that could not be resolved is not
+    // "no line" (see the next test) — it is a line the read could not judge.
+    await writeFile(process.env.ANAS_FSTAB_PATH!, '# nothing for any AHR pool\n')
     const lines: string[] = []
     const executor = buildExecutor('missing')
     await ahrBootScan(executor, { intentDir: dir, log: l => lines.push(l) })
     assert.ok(lines.includes('ahr.boot pool=tank rung=mount result=no-fstab-entry'), lines.join('\n'))
     assert.ok(!executor.calls.some(c => c.command === '/usr/bin/mount'), 'no mount')
+  })
+
+  it('another pool\'s line that RESOLVES to another node and nothing for this pool: no-fstab-entry, the existing notice, no mount', async () => {
+    await writeFile(process.env.ANAS_FSTAB_PATH!, `/dev/other/other-vol ${join(dir, 'other')} btrfs nofail 0 0\n`)
+    const lines: string[] = []
+    const executor = buildExecutor('missing')
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', AHR_LV_PATH], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/other/other-vol'], result: { stdout: '/dev/dm-5\n', stderr: '', exitCode: 0 } })
+    await ahrBootScan(executor, { intentDir: dir, log: l => lines.push(l) })
+    assert.ok(lines.includes('ahr.boot pool=tank rung=mount result=no-fstab-entry'), lines.join('\n'))
+    assert.ok(!lines.some(l => l.includes('fstab-line-unresolved')), lines.join('\n'))
+    assert.ok(!executor.calls.some(c => c.command === '/usr/bin/mount'), 'no mount')
+    const fstabPath = process.env.ANAS_FSTAB_PATH!
+    const notice = notices(executor).find(n => n[1] === 'AHR pool not re-mounted: tank')
+    assert.ok(notice, 'the operator is told')
+    assert.ok(notice![2]!.includes(`${fstabPath} has no active line for the pool, and ANAS never invents a mount.`), notice![2])
+  })
+
+  it('another pool\'s line whose device does NOT resolve: a line that could be this pool\'s is not "no line" — fstab-line-unresolved, no mount', async () => {
+    await writeFile(process.env.ANAS_FSTAB_PATH!, `/dev/other/other-vol ${join(dir, 'other')} btrfs nofail 0 0\n`)
+    const lines: string[] = []
+    const executor = buildExecutor('missing')
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', AHR_LV_PATH], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/other/other-vol'], result: { stdout: '', stderr: 'No such file or directory', exitCode: 1 } })
+    await ahrBootScan(executor, { intentDir: dir, log: l => lines.push(l) })
+    assert.ok(lines.includes('ahr.boot pool=tank rung=mount result=fstab-line-unresolved'), lines.join('\n'))
+    assert.ok(!lines.some(l => l.includes('no-fstab-entry')), lines.join('\n'))
+    assert.ok(!executor.calls.some(c => c.command === '/usr/bin/mount'), 'no mount')
+    const fstabPath = process.env.ANAS_FSTAB_PATH!
+    const notice = notices(executor).find(n => n[1] === 'AHR pool not re-mounted: tank')
+    assert.ok(notice, 'the operator is told')
+    assert.equal(notice![2], `ANAS dropped the failed read cache of pool 'tank' at start-up (the pool now runs uncached), but did not mount the pool: ${fstabPath} has no active line that resolves to the pool, and the device of one line could not be resolved (/dev/other/other-vol), so ANAS does not mount on a guess. The pool's data is intact; it serves nothing until it is mounted — check its line in ${fstabPath} and mount it from the Hybrid RAID view.`)
+  })
+
+  it('P-3 (fold 2) — a readable fstab whose only line could NOT be resolved logs fstab-line-unresolved, names the spec, and mounts nothing', async () => {
+    await writeFile(process.env.ANAS_FSTAB_PATH!, `UUID=gone ${realMp} btrfs nofail,subvol=@data 0 0\n`)
+    const lines: string[] = []
+    const executor = buildExecutor('missing')
+    await ahrBootScan(executor, { intentDir: dir, log: l => lines.push(l) })
+    assert.ok(lines.includes('ahr.boot pool=tank rung=mount result=fstab-line-unresolved'), lines.join('\n'))
+    assert.ok(!lines.some(l => l.includes('no-fstab-entry')), lines.join('\n'))
+    assert.ok(!executor.calls.some(c => c.command === '/usr/bin/mount'), 'no mount')
+    const notice = notices(executor).find(n => n[1] === 'AHR pool not re-mounted: tank')
+    assert.ok(notice, 'the operator is told')
+    assert.match(notice![2]!, /has no active line that resolves to the pool, and the device of one line could not be resolved \(UUID=gone\), so ANAS does not mount on a guess\./)
+  })
+
+  it('D-C (fold 3) — an unplugged disk of ANOTHER owner is not called "the pool\'s line": the notice says the pool has no line that resolves', async () => {
+    await writeFile(process.env.ANAS_FSTAB_PATH!, 'UUID=gone /mnt/usb ext4 nofail 0 0\n')
+    const lines: string[] = []
+    const executor = buildExecutor('missing')
+    await ahrBootScan(executor, { intentDir: dir, log: l => lines.push(l) })
+    assert.ok(lines.includes('ahr.boot pool=tank rung=mount result=fstab-line-unresolved'), lines.join('\n'))
+    assert.ok(!lines.some(l => l.includes('no-fstab-entry')), lines.join('\n'))
+    assert.ok(!executor.calls.some(c => c.command === '/usr/bin/mount'), 'no mount')
+    const notice = notices(executor).find(n => n[1] === 'AHR pool not re-mounted: tank')
+    assert.ok(notice, 'the operator is told')
+    const fstabPath = process.env.ANAS_FSTAB_PATH!
+    assert.equal(notice![2], `ANAS dropped the failed read cache of pool 'tank' at start-up (the pool now runs uncached), but did not mount the pool: ${fstabPath} has no active line that resolves to the pool, and the device of one line could not be resolved (UUID=gone), so ANAS does not mount on a guess. The pool's data is intact; it serves nothing until it is mounted — check its line in ${fstabPath} and mount it from the Hybrid RAID view.`)
   })
 
   it('notifies that the pool came up uncached', async () => {

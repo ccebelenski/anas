@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import { AhrPool } from '@anas/shared'
 import { MockExecutor } from '../../executor/mock.js'
+import { parseFstab } from '../../parsers/fstab.js'
 import { destroyAhrPool } from '../ahr-destroy.js'
 import { classifyRetiredPartition, readAhrPoolIdentity } from '../ahr-identity.js'
 import { mdadmDestroyWarnings } from '../ahr-mdadm-conf.js'
@@ -1647,9 +1648,15 @@ describe('destroyAhrPool — cr3: failed reads stop it, and a path is not an ide
     const operatorLine = `/dev/sdz1 ${MOUNTPOINT} ext4 noauto 0 0`
     await writeFile(fstabPath, ['# static', operatorLine, `/dev/t2/t2-vol ${MOUNTPOINT} btrfs nofail 0 0`, ''].join('\n'))
     const executor = world({}, [{ target: MOUNTPOINT, source: '/dev/mapper/t2-t2--vol[/@data]', fstype: 'btrfs', options: 'rw' }])
+    // Destroy asks EVERY block-device line (the filesystem word is not part of
+    // the question): the operator's ext4 line is resolved and judged another
+    // device's, hard links at the pool's path and left.
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/sdz1'], result: { stdout: '/dev/sdz1\n', stderr: '', exitCode: 0 } })
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/t2/t2-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
     await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
     assert.equal(await readFile(fstabPath, 'utf8'), ['# static', operatorLine, ''].join('\n'))
     assert.ok(progress.some(m => m.includes('Leaving the /etc/fstab line for /dev/sdz1')), progress.join(' | '))
+    assert.deepEqual(executor.calls.filter(c => c.command === '/usr/bin/realpath').map(c => c.args[2]), ['/dev/t2/t2-vol', '/dev/sdz1'], 'every block-device line is resolved')
   })
 
   it('cr3 review2 7 (D7): a foreign mount at the path and the operator\'s line first — ANAS\'s line goes, the operator\'s stays', async () => {
@@ -1667,12 +1674,125 @@ describe('destroyAhrPool — cr3: failed reads stop it, and a path is not an ide
     const text = ['# static', `UUID=1234-abcd ${MOUNTPOINT} btrfs subvol=@data,nofail 0 0`, ''].join('\n')
     await writeFile(fstabPath, text)
     const executor = world()
+    // The pool's volume resolves and the line's does not: the line MAY be the
+    // pool's, so it is refused (D-D's unchanged case).
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/t2/t2-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/disk/by-uuid/1234-abcd'], result: { stdout: '', stderr: 'No such file or directory', exitCode: 1 } })
     await assert.rejects(
       destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath }),
       /has a line for .* with the spec UUID=1234-abcd, not the volume of pool 't2' \(\/dev\/t2\/t2-vol\) — it cannot be told whether that line is this pool's or another filesystem's, so nothing was changed/,
     )
     assert.deepEqual(acts(executor), [])
     assert.equal(await readFile(fstabPath, 'utf8'), text)
+  })
+
+  it('the pool\'s own device spelled UUID= with fstype ext4 is the pool\'s line — it is REMOVED and the destroy completes (the filesystem word is not part of the question)', async () => {
+    const text = ['# static', `UUID=1234-abcd ${MOUNTPOINT} ext4 defaults 0 2`, ''].join('\n')
+    await writeFile(fstabPath, text)
+    const executor = world()
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/t2/t2-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/disk/by-uuid/1234-abcd'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
+    assert.deepEqual(result, { destroyed: 't2', reload: { ok: true } })
+    assert.equal(await readFile(fstabPath, 'utf8'), ['# static', ''].join('\n'), 'the pool\'s own line is gone')
+    assert.ok(executor.calls.some(c => c.command === '/usr/sbin/lvremove'), 'the teardown ran')
+  })
+
+  it('destroy asks ALL the pool\'s lines: a UUID= @snapshots line goes with the pool, never left dangling', async () => {
+    const own = `/dev/t2/t2-vol ${MOUNTPOINT} btrfs nofail,subvol=@data 0 0`
+    const snap = `UUID=1234-abcd ${SNAP_MOUNT} btrfs ro,nofail,subvol=@snapshots 0 0`
+    await writeFile(fstabPath, ['# static', own, snap, ''].join('\n'))
+    const executor = world()
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/t2/t2-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/disk/by-uuid/1234-abcd'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
+    assert.deepEqual(result, { destroyed: 't2', reload: { ok: true } })
+    const after = await readFile(fstabPath, 'utf8')
+    assert.ok(!after.includes('/dev/t2/t2-vol'), after)
+    assert.ok(!after.includes('UUID=1234-abcd'), `the @snapshots line is gone too: ${after}`)
+    assert.ok(progress.includes(`Removing /etc/fstab entry for ${SNAP_MOUNT}`), progress.join(' | '))
+  })
+
+  it('an UNRESOLVED line at the pool\'s @snapshots mountpoint refuses before any act', async () => {
+    const text = ['# static', `/dev/t2/t2-vol ${MOUNTPOINT} btrfs nofail,subvol=@data 0 0`, `UUID=1234-abcd ${SNAP_MOUNT} btrfs ro,nofail,subvol=@snapshots 0 0`, ''].join('\n')
+    await writeFile(fstabPath, text)
+    const executor = world()
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/t2/t2-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/disk/by-uuid/1234-abcd'], result: { stdout: '', stderr: 'No such file or directory', exitCode: 1 } })
+    await assert.rejects(
+      destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath }),
+      new RegExp(`has a line for ${SNAP_MOUNT} with the spec UUID=1234-abcd, not the volume of pool 't2' \\(/dev/t2/t2-vol\\) — it cannot be told whether that line is this pool's or another filesystem's, so nothing was changed`),
+    )
+    assert.deepEqual(acts(executor), [])
+    assert.equal(await readFile(fstabPath, 'utf8'), text)
+  })
+
+  it('a resolved OTHER device\'s btrfs line and no line of the pool\'s: it is LEFT and the destroy completes', async () => {
+    const text = ['# static', `UUID=1234-abcd ${MOUNTPOINT} btrfs defaults 0 0`, ''].join('\n')
+    await writeFile(fstabPath, text)
+    const executor = world()
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/t2/t2-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/disk/by-uuid/1234-abcd'], result: { stdout: '/dev/sdz1\n', stderr: '', exitCode: 0 } })
+    const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
+    assert.deepEqual(result, { destroyed: 't2', reload: { ok: true } })
+    assert.equal(await readFile(fstabPath, 'utf8'), text, 'the other device\'s line is byte for byte')
+    assert.ok(progress.includes(`Leaving the /etc/fstab line for UUID=1234-abcd at ${MOUNTPOINT} alone: it is not the volume of pool 't2'`), progress.join(' | '))
+    assert.deepEqual(executor.calls.filter(c => c.command === '/usr/bin/realpath').map(c => c.args[2]), ['/dev/t2/t2-vol', '/dev/disk/by-uuid/1234-abcd'])
+  })
+
+  it('a UUID line at the pool mountpoint that resolves to the pool\'s volume is REMOVED and the destroy completes (ruling 2026-11-28)', async () => {
+    const text = ['# static', `UUID=1234-abcd ${MOUNTPOINT} btrfs subvol=@data,nofail 0 0`, ''].join('\n')
+    await writeFile(fstabPath, text)
+    const executor = world()
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/t2/t2-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/disk/by-uuid/1234-abcd'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
+    assert.deepEqual(result, { destroyed: 't2', reload: { ok: true } })
+    assert.equal(await readFile(fstabPath, 'utf8'), ['# static', ''].join('\n'), 'the pool\'s UUID= line is gone')
+    assert.ok(executor.calls.some(c => c.command === '/usr/sbin/lvremove'), 'the teardown ran')
+  })
+
+  it('a UUID line at the pool mountpoint that resolves to ANOTHER device is LEFT and the destroy completes (ruling 2026-11-28)', async () => {
+    const text = ['# static', `UUID=1234-abcd ${MOUNTPOINT} ext4 defaults 0 0`, ''].join('\n')
+    await writeFile(fstabPath, text)
+    const executor = world()
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/t2/t2-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/disk/by-uuid/1234-abcd'], result: { stdout: '/dev/sdz1\n', stderr: '', exitCode: 0 } })
+    const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
+    assert.deepEqual(result, { destroyed: 't2', reload: { ok: true } })
+    assert.equal(await readFile(fstabPath, 'utf8'), text, 'the other device\'s line is byte for byte')
+    assert.ok(progress.includes(`Leaving the /etc/fstab line for UUID=1234-abcd at ${MOUNTPOINT} alone: it is not the volume of pool 't2'`), progress.join(' | '))
+    // The ext4 word does not excuse the line from the resolve (operator ruling
+    // 2026-11-28: the filesystem word is not part of the question).
+    assert.deepEqual(executor.calls.filter(c => c.command === '/usr/bin/realpath').map(c => c.args[2]), ['/dev/t2/t2-vol', '/dev/disk/by-uuid/1234-abcd'])
+  })
+
+  it('ruling 2026-11-28 — the pool\'s own line AND a UUID= copy of the same volume at the mountpoint: destroy removes BOTH', async () => {
+    const own = `/dev/t2/t2-vol ${MOUNTPOINT} btrfs subvol=@data,nofail 0 0`
+    const copy = `UUID=1234-abcd ${MOUNTPOINT} btrfs noatime,subvol=@data 0 0`
+    const text = ['# static', own, copy, ''].join('\n')
+    await writeFile(fstabPath, text)
+    const executor = world()
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/t2/t2-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/disk/by-uuid/1234-abcd'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
+    assert.deepEqual(result, { destroyed: 't2', reload: { ok: true } })
+    assert.equal(await readFile(fstabPath, 'utf8'), ['# static', ''].join('\n'), 'NEITHER line is left behind')
+    assert.ok(executor.calls.some(c => c.command === '/usr/sbin/lvremove'), 'the teardown ran')
+  })
+
+  it('ruling 2026-11-28 — the pool\'s own line and ANOTHER device\'s btrfs line at the mountpoint: only the pool\'s goes', async () => {
+    const other = `UUID=1234-abcd ${MOUNTPOINT} btrfs defaults 0 0`
+    const own = `/dev/t2/t2-vol ${MOUNTPOINT} btrfs nofail 0 0`
+    const text = ['# static', own, other, ''].join('\n')
+    await writeFile(fstabPath, text)
+    const executor = world()
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/t2/t2-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/disk/by-uuid/1234-abcd'], result: { stdout: '/dev/sdz1\n', stderr: '', exitCode: 0 } })
+    const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
+    assert.deepEqual(result, { destroyed: 't2', reload: { ok: true } })
+    assert.equal(await readFile(fstabPath, 'utf8'), ['# static', other, ''].join('\n'), 'the other device\'s line is byte for byte')
+    assert.ok(progress.includes(`Leaving the /etc/fstab line for UUID=1234-abcd at ${MOUNTPOINT} alone: it is not the volume of pool 't2'`), progress.join(' | '))
   })
 
   it('cr3 review 6: a device mount at the pool\'s path that cannot be resolved refuses before any change', async () => {
@@ -1699,5 +1819,76 @@ describe('destroyAhrPool — cr3: failed reads stop it, and a path is not an ide
     const fstab = await readFile(fstabPath, 'utf8')
     assert.ok(fstab.includes(foreignSnapLine), 'the foreign line at the @snapshots path stays')
     assert.ok(!fstab.includes('/dev/t2/t2-vol'), 'the pool\'s own line goes')
+  })
+
+  // D-D (fold 3): destroy is the way OUT of a broken pool. When the pool's OWN
+  // volume does not resolve (a half torn-down pool), no line can be compared
+  // with it: destroy proceeds as before the identity question existed, the
+  // pool's spelled lines go, and a line it could not judge at the pool's
+  // mountpoint or @snapshots mountpoint is LEFT with one progress line.
+  const MAIN_UNJUDGED_ACTS = [
+    '/usr/sbin/lvremove -y t2/t2-vol',
+    '/usr/sbin/vgremove -y t2',
+    '/usr/sbin/pvremove -y /dev/md127',
+    '/usr/sbin/mdadm --stop /dev/md127',
+    `/usr/sbin/mdadm --zero-superblock /dev/disk/by-id/${SMALL}-part1`,
+    `/usr/sbin/mdadm --zero-superblock /dev/disk/by-id/${BIG}-part1`,
+    `/usr/sbin/sgdisk --zap-all /dev/disk/by-id/${SMALL}`,
+    `/usr/sbin/sgdisk --zap-all /dev/disk/by-id/${BIG}`,
+    '/usr/sbin/update-initramfs -u',
+    '/usr/bin/systemctl try-restart mdmonitor.service',
+  ]
+  const actLines = (executor: MockExecutor): string[] => acts(executor).map(c => `${c.command} ${c.args.join(' ')}`)
+
+  it('D-D: the volume does not resolve — a UUID= @snapshots line is LEFT with the new sentence, and the destroy completes as main does', async () => {
+    const own = `/dev/t2/t2-vol ${MOUNTPOINT} btrfs nofail,subvol=@data 0 0`
+    const snap = `UUID=1234-abcd ${SNAP_MOUNT} btrfs ro,nofail,subvol=@snapshots 0 0`
+    await writeFile(fstabPath, ['# static', own, snap, ''].join('\n'))
+    const executor = world({}, [])
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/t2/t2-vol'], result: { stdout: '', stderr: 'No such file or directory', exitCode: 1 } })
+    const result = await destroyAhrPool(executor, pool('/dev/t2/t2-vol'), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
+    assert.deepEqual(result, { destroyed: 't2', reload: { ok: true } })
+    assert.deepEqual(actLines(executor), ['/usr/bin/systemctl daemon-reload', ...MAIN_UNJUDGED_ACTS], 'the act list after the gate is main\'s')
+    const after = await readFile(fstabPath, 'utf8')
+    assert.ok(!after.includes('/dev/t2/t2-vol'), 'the pool\'s spelled line is gone')
+    assert.ok(after.includes(`UUID=1234-abcd ${SNAP_MOUNT}`), 'the line it could not judge is left')
+    const newLine = `Leaving the /etc/fstab line for UUID=1234-abcd at ${SNAP_MOUNT} alone: the volume of pool 't2' could not be resolved, so it cannot be told whether that line is this pool's — remove it by hand if it was`
+    assert.equal(progress.filter(m => m === newLine).length, 1, progress.join(' | '))
+  })
+
+  it('D-D: the volume does not resolve — another device\'s line at the mountpoint is LEFT with the new sentence, and the destroy completes as main does', async () => {
+    const own = `/dev/t2/t2-vol ${MOUNTPOINT} btrfs nofail,subvol=@data 0 0`
+    const other = `UUID=5678 ${MOUNTPOINT} ext4 defaults 0 0`
+    await writeFile(fstabPath, ['# static', own, other, ''].join('\n'))
+    const executor = world()
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/t2/t2-vol'], result: { stdout: '', stderr: 'No such file or directory', exitCode: 1 } })
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/disk/by-uuid/5678'], result: { stdout: '/dev/sdy1\n', stderr: '', exitCode: 0 } })
+    const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
+    assert.deepEqual(result, { destroyed: 't2', reload: { ok: true } })
+    assert.deepEqual(actLines(executor), [`/usr/bin/umount -- ${MOUNTPOINT}`, '/usr/bin/systemctl daemon-reload', ...MAIN_UNJUDGED_ACTS], 'the act list after the gate is main\'s')
+    const after = await readFile(fstabPath, 'utf8')
+    assert.ok(!after.includes('/dev/t2/t2-vol'), 'the pool\'s spelled line is gone')
+    assert.ok(after.includes(`UUID=5678 ${MOUNTPOINT}`), 'the line it could not judge is left')
+    const newLine = `Leaving the /etc/fstab line for UUID=5678 at ${MOUNTPOINT} alone: the volume of pool 't2' could not be resolved, so it cannot be told whether that line is this pool's — remove it by hand if it was`
+    assert.equal(progress.filter(m => m === newLine).length, 1, progress.join(' | '))
+  })
+
+  // D-A (fold 3): the failed-create rollback removes the lines the JOB wrote.
+  // Fold 2 lost main's `fstabEntriesWritten === undefined` guard, so every
+  // rollback first said the line the job itself wrote "is not the volume of
+  // pool" (another line at the path) and then removed it.
+  it('D-A: the failed-create rollback says nothing about "others at the path" — its progress is main\'s', async () => {
+    const own = `/dev/t2/t2-vol ${MOUNTPOINT} btrfs nofail,subvol=@data 0 0`
+    const text = ['# static', own, ''].join('\n')
+    await writeFile(fstabPath, text)
+    const executor = world()
+    const written = parseFstab(text)
+    await destroyAhrPool(executor, { ...pool(), fstabEntriesWritten: [written[0]] }, m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
+    assert.deepEqual(
+      progress.filter(m => m.includes('fstab')),
+      [`Removing the /etc/fstab entry this job wrote for ${MOUNTPOINT}`],
+      progress.join(' | '),
+    )
+    assert.equal(await readFile(fstabPath, 'utf8'), '# static\n')
   })
 })

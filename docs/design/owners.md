@@ -33,7 +33,8 @@ Not yet covered, known: `/etc/mdadm/mdadm.conf` has its owner but no row yet in 
 | What does the text say, which line belongs to a mountpoint, and how is the text changed? | `parsers/fstab.ts` |
 | How is a config file written safely? | `editConfig` in `services/config-writer.ts` |
 | Where is the writer's backup of the file? | `fstabFile.backupPath` |
-| Which line is an AHR pool's? | `ahrPoolActiveLine`, `ahrPoolLine` and `ahrPoolLineAt` in `services/ahr-fstab.ts`: three questions, three functions |
+| Which line is an AHR pool's? | `services/ahr-fstab.ts`, two questions. Which ONE line stands for the pool: `ahrPoolLineAt` (asked through `ahrPoolLineFor`, `readAhrPoolLine`, `ahrPoolLineForRemount`, `ahrConfiguredLine`). ALL the pool's lines, for destroy: `ahrPoolLines`. A line is the pool's when it is written in ANAS's spelling or when its device resolves to the pool's volume (`UUID=`, `LABEL=`, a `by-uuid` or `mapper` path); a pool with an active line in ANAS's spelling is answered without running a command |
+| How is a pool mounted from its line? | `mountAhrPool` in `services/ahr-fstab.ts`: by the volume's own device path, with the line's type and options (`mount -c`, which the directory-handle mount needs, does not look up `UUID=` or `LABEL=`) |
 | Which mounts does the file hold, which lines is a mountpoint on, and what revision is a change bound to? | `fstabMounts.list` and `fstabMounts.get` in `services/fstab-owner.ts` |
 | Who adds, replaces, enables, disables or removes a line, adds options to one, reloads systemd afterwards and clears a password out of the writer's backup? | `fstabMounts.create`, `replace`, `enable`, `disable`, `remove`, `addOptions`, `scrubBackup` in `services/fstab-owner.ts` |
 | Who writes a change that is the caller's own decision about several lines (which line stands for an AHR pool when its mountpoint moves)? | `fstabMounts.edit`, which runs the caller's decision on the text the writer holds under its lock |

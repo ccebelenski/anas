@@ -406,7 +406,7 @@ export async function rollbackAhrSnapshot(
   // read now, before anything is unmounted, so an unreadable fstab refuses
   // with nothing done (a pool with no line re-mounts with ANAS's defaults, and
   // the progress says so).
-  const line = await ahrPoolLineForRemount(opts?.fstabPath ?? fstabFile.configuredPath(), pool.name, updateProgress)
+  const line = await ahrPoolLineForRemount(executor, opts?.fstabPath ?? fstabFile.configuredPath(), pool.name, updateProgress, pool.mountpoint)
 
   if (pool.mounted) {
     updateProgress(`Unmounting ${pool.mountpoint}`)
