@@ -1,9 +1,10 @@
-import type { SharePathState } from '@anas/shared'
+import type { SharePathState, UnmountedMount } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import type { Refusal } from '../safety/guard.js'
 import type { SharePathClaim } from './pve-footprint.js'
 import { CommandTimeoutError } from '../executor/deadline.js'
 import { ownershipRefusal, pveManagedRefusal } from './pve-footprint.js'
+import { mountWhere, notThereClause, readSourceGuardFacts, unmountedMountFor, unreadableFactsWhat, zfsFactsUnreadableWhat } from './source-guard.js'
 
 /**
  * The read-time check of a share's backing path (cr.35, WAVE3-DESIGN §6.1
@@ -38,8 +39,12 @@ const MISSING_RE = /No such file or directory|Not a directory/
 
 export interface SharePathProbe {
   state: SharePathState
-  /** For `not-answering` and `unreadable`: what the probe saw, in one line. */
+  /** For `not-answering` and `unreadable`: what the probe saw, in one line. For `not-mounted` (and `unreadable` through the mount facts): the sentence. */
   detail?: string
+  /** The mount behind the verdict: `not-mounted`, and `unreadable` when the ZFS facts could not prove it. */
+  mount?: UnmountedMount
+  /** `unreadable`: the mount facts could not decide the path (cr5.sp). */
+  cause?: 'mount-facts'
 }
 
 /**
@@ -78,14 +83,19 @@ export async function probeSharePath(executor: CommandExecutor, path: string): P
 }
 
 /**
- * The wire fields for a share's path check: `pathState` always, and the
- * older `pathExists` only where it is a fact (exists / missing).
+ * The wire fields for a share's path check: `pathState` always, the older
+ * `pathExists` only where it is a fact (exists / missing), and `pathDetail`
+ * only where the daemon has a sentence for it (`not-mounted`, and `unreadable`
+ * decided by the mount facts). A `not-mounted` path is NOT a "missing": the
+ * directory is there, so `pathExists` stays absent (cr5.sp).
  */
-export function sharePathFields(probe: SharePathProbe): { pathState: SharePathState, pathExists?: boolean } {
+export function sharePathFields(probe: SharePathProbe): { pathState: SharePathState, pathExists?: boolean, pathDetail?: string } {
   if (probe.state === 'exists')
     return { pathState: 'exists', pathExists: true }
   if (probe.state === 'missing')
     return { pathState: 'missing', pathExists: false }
+  if ((probe.state === 'not-mounted' || probe.cause === 'mount-facts') && probe.detail !== undefined)
+    return { pathState: probe.state, pathDetail: probe.detail }
   return { pathState: probe.state }
 }
 
@@ -98,6 +108,85 @@ export async function probeSharePaths(executor: CommandExecutor, paths: readonly
   const unique = [...new Set(paths)]
   const results = await Promise.all(unique.map(p => probeSharePath(executor, p)))
   return new Map(unique.map((p, i) => [p, results[i]]))
+}
+
+/**
+ * cr5.sp: the sentence for a path that answered but sits on storage that is
+ * not mounted — the directory below the mountpoint is what clients are served.
+ * `<where>` and `<clause>` are source-guard's own (mountWhere / notThereClause),
+ * so the dashboard card, the share rows and the guard's refusal name the mount
+ * the one way.
+ */
+export function notMountedSentence(path: string, mount: UnmountedMount): string {
+  return `${mountWhere(path, mount)} ${notThereClause(mount)}. `
+    + 'Clients are served what is at the path now, not this storage, and anything written through the share lands there instead. '
+    + 'The share is right again once its storage is mounted there.'
+}
+
+/** The mount facts could not be read: whether the path is on its storage is unknown. */
+function mountFactsUnknownSentence(what: string): string {
+  return `${what}, so whether this path is on its storage is not known.`
+}
+
+/** The ZFS facts failed and the path is below a live ZFS mount: not provably mounted. */
+function unprovedMountSentence(path: string, mount: UnmountedMount): string {
+  return `${mountWhere(path, mount)} ${notThereClause(mount)}.`
+}
+
+/**
+ * cr5.sp: the share readers' path check. The stat decides first (missing /
+ * not-answering / unreadable are the stat's own answers and the mount facts are
+ * NOT consulted for them — no realpath runs on a path that did not answer).
+ * For the paths that answered, the source-guard facts are read ONCE for the
+ * whole list, and a path on a configured mount that is not there is
+ * `not-mounted` rather than `exists`. When the facts themselves could not be
+ * read the path is `unreadable` with `cause: 'mount-facts'` — a path whose
+ * storage cannot be checked never reads as fine.
+ *
+ * `mountFactsUnreadable` is the ONE reason a share path could not be proved on
+ * its storage (null when every path was judged): the guard's `<what>` when a
+ * whole fact read failed, or the ZFS-facts reason when a path below a live ZFS
+ * mount could not be proved after `zfs list` failed. The dashboard states it
+ * once for the section instead of once per share.
+ */
+export async function checkSharePaths(
+  executor: CommandExecutor,
+  fstabPath: string,
+  paths: readonly string[],
+): Promise<{ probes: Map<string, SharePathProbe>, mountFactsUnreadable: string | null }> {
+  const probes = await probeSharePaths(executor, paths)
+  const answered = [...probes].filter(([, p]) => p.state === 'exists').map(([path]) => path)
+  if (answered.length === 0)
+    return { probes, mountFactsUnreadable: null }
+  const facts = await readSourceGuardFacts(executor, fstabPath, answered)
+  // A failed `zfs list` is NOT a whole-facts failure (a path on no ZFS is still
+  // judgeable), so it does not enter `factsUnreadable`; but once a path below a
+  // live ZFS mount could not be proved mounted, its reason is named once for
+  // the section rather than carded per share.
+  const factsUnreadable = unreadableFactsWhat(facts)
+  let mountFactsUnreadable = factsUnreadable
+  for (const path of answered) {
+    if (factsUnreadable !== null) {
+      probes.set(path, { state: 'unreadable', cause: 'mount-facts', detail: mountFactsUnknownSentence(factsUnreadable) })
+      continue
+    }
+    // A share on a dataset with `canmount=off` is a deliberate layout: a
+    // container dataset whose children are the storage. It is never mounted
+    // and holds no data, so the path is judged against the next configured
+    // mount up (the owner's own option, one derivation). Backup, cloud and
+    // restore keep the default and still refuse a container (it is the wrong
+    // thing to archive).
+    const mount = unmountedMountFor(path, facts, { skipNeverMounted: true })
+    if (mount === null)
+      continue
+    if (mount.zfsFactsUnavailable) {
+      probes.set(path, { state: 'unreadable', cause: 'mount-facts', mount, detail: unprovedMountSentence(path, mount) })
+      mountFactsUnreadable = zfsFactsUnreadableWhat()
+      continue
+    }
+    probes.set(path, { state: 'not-mounted', mount, detail: notMountedSentence(path, mount) })
+  }
+  return { probes, mountFactsUnreadable }
 }
 
 /**

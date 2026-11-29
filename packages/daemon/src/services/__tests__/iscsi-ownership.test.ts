@@ -658,7 +658,7 @@ describe('classifyBacking over the pvepool.1 fixture set', () => {
       assert.equal(c.pveOwnership?.kind, 'system', `facts=${String(facts)}`)
       assert.match(c.pveOwnership?.reason ?? '', /boot facts unavailable/, `facts=${String(facts)}`)
     }
-    // …while a READABLE answer — even "no system pool" — leaves the pool's
+    // while a READABLE answer — even "no system pool" — leaves the pool's
     // siblings alone (an empty array is readable, not unreadable).
     assert.equal(classifyBacking('/dev/zvol/rpool/media', fx({ systemFacts: [] })).pveOwned, false)
   })

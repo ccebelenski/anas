@@ -15,7 +15,7 @@ import { createAccessService, SET_ACCESS_PRESENTATION_ONLY, signedAccessRequest 
 import { ConfigFileUnreadableError } from '../services/config-file-owner.js'
 import { ConfigBackupError } from '../services/config-writer.js'
 import { loadPveFootprint } from '../services/pve-footprint.js'
-import { isSambaTemplatedPath, probeSharePath, probeSharePaths, sharePathFields, sharePathVerdictRefusal } from '../services/share-path.js'
+import { checkSharePaths, isSambaTemplatedPath, sharePathFields, sharePathVerdictRefusal } from '../services/share-path.js'
 import { enablingSelfService, ensureAhrSnapshotsMount, resolveSelfService, shareAvailableBytes, touchesSelfService } from '../services/share-selfservice.js'
 import { smbConfFile } from '../services/smb-conf-file.js'
 import { smbShares } from '../services/smb-conf-owner.js'
@@ -632,15 +632,15 @@ export async function smbShareRoutes(
     const parsed = parseSmbConf(text).shares
     // cr3.shares L6: a path with a Samba `%` macro names no one directory —
     // never probed, no path state (unknown), never "missing".
-    const [probes, byShare] = await Promise.all([
-      probeSharePaths(executor, parsed.map(s => s.path).filter(p => !isSambaTemplatedPath(p))),
+    const [checked, byShare] = await Promise.all([
+      checkSharePaths(executor, fstabPath, parsed.map(s => s.path).filter(p => !isSambaTemplatedPath(p))),
       // INVENTED-STATE-M6: ONE smbstatus read for the whole list; a failed
       // read is null for every row (unknown), never 0.
       connectionsByShare(),
     ])
     const shares = parsed.map(share => ({
       ...share,
-      ...(isSambaTemplatedPath(share.path) ? {} : sharePathFields(probes.get(share.path)!)),
+      ...(isSambaTemplatedPath(share.path) ? {} : sharePathFields(checked.probes.get(share.path)!)),
       activeConnections: byShare === null ? null : (byShare.get(smbSectionKey(share.name)) ?? []).length,
       // cr3.shares (review): a name ANAS cannot address is listed, not managed.
       ...(ShareName.safeParse(share.name).success ? {} : { unmanagedName: true }),
@@ -766,7 +766,7 @@ export async function smbShareRoutes(
     const connections = await connectionsFor(share.name)
     const detail: SmbShareDetail = {
       ...share,
-      ...(isSambaTemplatedPath(share.path) ? {} : sharePathFields(await probeSharePath(executor, share.path))),
+      ...(isSambaTemplatedPath(share.path) ? {} : sharePathFields((await checkSharePaths(executor, fstabPath, [share.path])).probes.get(share.path)!)),
       connections: connections ?? [],
       ...(connections === null ? { connectionsUnknown: true } : {}),
       activeConnections: connections === null ? null : connections.length,

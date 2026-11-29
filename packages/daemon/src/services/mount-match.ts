@@ -15,8 +15,12 @@ import { sameConfigPath } from '@anas/shared'
  * (`findmnt` source + fstype). Pure; nothing here touches a mountpoint.
  *
  * What can be compared, and what cannot (stated, not papered over):
- *   - the FSTYPE family always (`nfs`≡`nfs4`, `cifs`≡`smb3`); `auto`/`none`
- *     (and so every bind line) compare nothing;
+ *   - the FSTYPE family always (`nfs`≡`nfs4`, `cifs`≡`smb3`,
+ *     `ntfs`≡`ntfs-3g`≡`ntfs3`); `auto`/`none` (and so every bind line)
+ *     compare nothing. A live `fuseblk` matches ONLY the `ntfs` family (the
+ *     one captured FUSE case, below); every other live FUSE type (`fuse`,
+ *     `fuse.<name>`) names the driver rather than the filesystem, so it
+ *     matches only a configured type written the same way;
  *   - the SOURCE where the spec and the kernel use the same words: network
  *     shares (server case-insensitive, export/share path with a trailing slash
  *     dropped; a CIFS share name is case-insensitive) and ZFS datasets (exact).
@@ -48,13 +52,15 @@ export function liveAtTarget(nodes: FindmntNode[], target: string): LiveAtTarget
   return real ? { real, armed } : { armed }
 }
 
-/** The fstype family: the kernel reports `nfs4` for an fstab `nfs` line, `smb3` is cifs. */
+/** The fstype family: the kernel reports `nfs4` for an fstab `nfs` line, `smb3` is cifs, and NTFS is one filesystem whichever of its names is written. */
 function fstypeFamily(fstype: string): string {
   const t = fstype.trim().toLowerCase()
   if (t === 'nfs' || t === 'nfs4')
     return 'nfs'
   if (t === 'cifs' || t === 'smb3' || t === 'smbfs')
     return 'cifs'
+  if (t === 'ntfs' || t === 'ntfs-3g' || t === 'ntfs3')
+    return 'ntfs'
   return t
 }
 
@@ -105,7 +111,23 @@ export function specMatchesLive(configured: ConfiguredSpec, live: FindmntNode): 
   const family = fstypeFamily(configured.fstype)
   if (family === '' || family === 'auto' || family === 'none')
     return true
-  if (family !== fstypeFamily(live.fstype))
+  const liveFamily = fstypeFamily(live.fstype)
+  // The ONE captured FUSE case: an fstab line in the `ntfs` family (`ntfs`,
+  // `ntfs-3g` or `ntfs3`) is served by ntfs-3g, and the kernel reports it as
+  // `fuseblk`, never as the type written in fstab
+  // (fixtures/mounts/findmnt-fuseblk-ntfs3g.json is the capture). It matches
+  // on the family alone: the source is not compared because the capture has a
+  // loop device on both sides and a real line may be written as `UUID=`, which
+  // this module does not resolve. NOTHING else on a FUSE type is accepted: a
+  // `fuseblk` row against any other family is a mismatch, and so is a
+  // `fuse.<name>` row against a type written differently. A `fuse` line whose
+  // spec is an `X#` device, exfat and glusterfs stay mismatches until someone
+  // captures what they are actually served by.
+  // A line whose type is itself written `fuseblk` matched before this rule
+  // (equal families) and still does.
+  if (liveFamily === 'fuseblk')
+    return family === 'ntfs' || family === 'fuseblk'
+  if (family !== liveFamily)
     return false
   if (family === 'nfs') {
     const a = nfsParts(configured.spec)

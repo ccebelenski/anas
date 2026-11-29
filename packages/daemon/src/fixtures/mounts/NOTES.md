@@ -30,6 +30,7 @@ content). They exist to drive the stage-2 parser/schema work for Epic 18
 | `findmnt-nfs.json` | `findmnt --json /mnt/anas-nfs` — one nfs4 client mount, effective options |
 | `findmnt-cifs.json` | `findmnt --json /mnt/anas-cifs` — one cifs client mount, effective options |
 | `findmnt-zfs.json` | `findmnt --json /mnttest` — one zfs mount |
+| `findmnt-fuseblk-ntfs3g.json` | `findmnt --json /mnt/gtfuse` after `mount -t ntfs-3g /dev/loop0 /mnt/gtfuse` — the kernel reports `fstype: fuseblk`, NOT the fstab type `ntfs-3g` (captured 2026-11-29 on the PVE 9.3 test node, kernel 7.0.14-30-pve; a 64M loop-mounted NTFS image) |
 | `findmnt-pve-nfs.json` | `findmnt --json /mnt/pve/anastest-nfs` — the PVE-owned NFS mount |
 | `findmnt-automount-armed.json` | `findmnt --json /mnt/anas-auto` BEFORE first access — the `autofs` placeholder |
 | `findmnt-automount-mounted.json` | same AFTER `ls` — autofs placeholder **stacked with** the real nfs4 mount |

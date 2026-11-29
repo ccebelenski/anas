@@ -375,7 +375,7 @@ describe('cr.28 internal submitters keep working', () => {
     for (let i = 0; i < 200 && queue.get(ref.id)!.status !== 'completed'; i++)
       await new Promise(r => setTimeout(r, 5))
     assert.equal(nested, 'pool.scrub')
-    // …while the same submit made for the request itself is refused.
+    // while the same submit made for the request itself is refused.
     assert.throws(() => runAsRequest(reader, () => queue.submit('pool.scrub', { user: 'anas-audit@pve', uid: -1 }, noop)), /Permission check failed \(\/, Sys\.Modify\)/)
     // runAsDaemon is that clear.
     assert.equal(runAsRequest(reader, () => runAsDaemon(() => queue.submit('pool.scrub', { user: 'system:x', uid: 0 }, noop))).operation, 'pool.scrub')

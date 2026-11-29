@@ -223,6 +223,7 @@ describe('GET /v1/status — stale-share warnings', () => {
     await server?.close()
     server = undefined
     delete process.env.ANAS_EXPORTS_PATH
+    delete process.env.ANAS_FSTAB_PATH
     if (dir) {
       rmSync(dir, { recursive: true, force: true })
       dir = undefined
@@ -303,6 +304,85 @@ describe('GET /v1/status — stale-share warnings', () => {
     server = createServer({ mock: true, logger: false, smbConfPath })
     const summary = await status(server)
     assert.equal(summary.warnings.filter(w => w.category === 'share').length, 0)
+  })
+
+  it('cards a share and an export on a ZFS dataset that is not mounted as not-mounted (cr5.sp)', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'anas-stale-'))
+    const smbConfPath = join(dir, 'smb.conf')
+    writeFileSync(smbConfPath, ['[global]', '\tworkgroup = WORKGROUP', '', '[media]', '\tpath = /tank/media', ''].join('\n'), 'utf8')
+    const exportsPath = join(dir, 'exports')
+    writeFileSync(exportsPath, '/tank/media 10.0.0.0/24(rw,sync)\n', 'utf8')
+    process.env.ANAS_EXPORTS_PATH = exportsPath
+    server = createServer({ mock: true, logger: false, smbConfPath })
+    const mock = (server as unknown as { executor: MockExecutor }).executor
+    // The path answers the stat; the dataset itself is not mounted.
+    mock.prependFixture({ command: '/usr/bin/timeout', args: sharePathProbeArgs('/tank/media'), result: mockFixtures.statF('ext4 root (healthy local)') })
+    mock.addFixture({ command: '/usr/sbin/zfs', args: ['list', '-H', '-p', '-t', 'filesystem', '-o', 'name,mountpoint,canmount,mounted'], result: { stdout: 'tank/media\t/tank/media\ton\tno\n', stderr: '', exitCode: 0 } })
+    const summary = await status(server)
+    const cards = summary.warnings.filter(w => w.category === 'share')
+    const sentence = '/tank/media is the mountpoint of ZFS dataset tank/media but not mounted. Clients are served what is at the path now, not this storage, and anything written through the share lands there instead. The share is right again once its storage is mounted there.'
+    assert.deepEqual(cards.map(c => c.ref).sort(), ['/tank/media', 'media'])
+    assert.ok(cards.every(c => c.level === 'warning'))
+    assert.equal(cards.find(c => c.ref === 'media')!.message, `SMB share 'media': ${sentence}`)
+    assert.equal(cards.find(c => c.ref === '/tank/media')!.message, `NFS export /tank/media: ${sentence}`)
+  })
+
+  it('a templated SMB path is not probed and gets no path warning (review shares 12)', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'anas-stale-'))
+    const smbConfPath = join(dir, 'smb.conf')
+    writeFileSync(smbConfPath, ['[global]', '\tworkgroup = WORKGROUP', '', '[homes]', '\tpath = /home/%U', ''].join('\n'), 'utf8')
+    server = createServer({ mock: true, logger: false, smbConfPath })
+    const mock = (server as unknown as { executor: MockExecutor }).executor
+    // Would read as a stale share if it were probed at all.
+    mock.prependFixture({ command: '/usr/bin/timeout', args: sharePathProbeArgs('/home/%U'), result: mockFixtures.statF('nonexistent path') })
+    const summary = await status(server)
+    assert.equal(summary.warnings.filter(w => w.category === 'share').length, 0)
+    assert.equal(mock.calls.filter(c => c.args.includes('/home/%U')).length, 0)
+  })
+
+  it('when the mount facts cannot be read the section says it once and cards no share (cr5.sp)', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'anas-stale-'))
+    const livePath = join(dir, 'live')
+    mkdirSync(livePath)
+    const smbConfPath = join(dir, 'smb.conf')
+    writeFileSync(smbConfPath, ['[global]', '\tworkgroup = WORKGROUP', '', '[live]', `\tpath = ${livePath}`, ''].join('\n'), 'utf8')
+    const exportsPath = join(dir, 'exports')
+    writeFileSync(exportsPath, `${livePath} *(ro,sync)\n`, 'utf8')
+    process.env.ANAS_EXPORTS_PATH = exportsPath
+    // A directory where /etc/fstab should be: there, and unreadable (EISDIR).
+    process.env.ANAS_FSTAB_PATH = dir
+    server = createServer({ mock: true, logger: false, smbConfPath })
+    delete process.env.ANAS_FSTAB_PATH
+    const summary = await status(server)
+    assert.equal(summary.warnings.filter(w => w.category === 'share').length, 0)
+    assert.ok(summary.unavailable?.includes('shares'))
+    const card = summary.warnings.filter(w => w.category === 'unavailable' && w.message.startsWith('Share status is unavailable:'))
+    assert.equal(card.length, 1, 'one section reason, never one per share')
+    assert.equal(card[0].message, 'Share status is unavailable: whether share paths are on their storage could not be checked (/etc/fstab could not be read (EISDIR)). The rest of the dashboard is current.')
+  })
+
+  it('a failed `zfs list` with three shares below a live ZFS mount: ONE incomplete line, no per-share card (cr5.sp / C-a)', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'anas-stale-'))
+    const smbConfPath = join(dir, 'smb.conf')
+    writeFileSync(smbConfPath, ['[global]', '\tworkgroup = WORKGROUP', '', '[a]', '\tpath = /tank/a', '', '[b]', '\tpath = /tank/b', '', '[c]', '\tpath = /tank/c', ''].join('\n'), 'utf8')
+    process.env.ANAS_EXPORTS_PATH = join(dir, 'no-exports')
+    process.env.ANAS_FSTAB_PATH = join(dir, 'fstab')
+    writeFileSync(process.env.ANAS_FSTAB_PATH, 'PARTUUID=x  /  ext4  defaults  0  1\n', 'utf8')
+    server = createServer({ mock: true, logger: false, smbConfPath })
+    delete process.env.ANAS_FSTAB_PATH
+    const mock = (server as unknown as { executor: MockExecutor }).executor
+    for (const p of ['/tank/a', '/tank/b', '/tank/c'])
+      mock.prependFixture({ command: '/usr/bin/timeout', args: sharePathProbeArgs(p), result: mockFixtures.statF('ext4 root (healthy local)') })
+    // A live ZFS mount at /tank; `zfs list` fails, so no path below it can be
+    // proved mounted (the ZFS-root-node shape from the review probe).
+    mock.prependFixture({ command: '/usr/bin/findmnt', args: ['--json'], result: { stdout: JSON.stringify({ filesystems: [{ target: '/', source: '/dev/sda1', fstype: 'ext4', options: 'rw', children: [{ target: '/tank', source: 'tank', fstype: 'zfs', options: 'rw' }] }] }), stderr: '', exitCode: 0 } })
+    mock.prependFixture({ command: '/usr/sbin/zfs', args: ['list', '-H', '-p', '-t', 'filesystem', '-o', 'name,mountpoint,canmount,mounted'], result: { stdout: '', stderr: 'internal error', exitCode: 1 } })
+    const summary = await status(server)
+    assert.equal(summary.warnings.filter(w => w.category === 'share').length, 0, 'no per-share card')
+    assert.ok(summary.unavailable?.includes('shares'))
+    const card = summary.warnings.filter(w => w.category === 'unavailable' && w.message.startsWith('Share status is unavailable:'))
+    assert.equal(card.length, 1, 'one section reason for the whole list')
+    assert.equal(card[0].message, 'Share status is unavailable: whether share paths are on their storage could not be checked (the ZFS mount facts could not be read (zfs list failed)). The rest of the dashboard is current.')
   })
 })
 

@@ -279,9 +279,13 @@
             // shared path is missing on disk; undefined = unknown (old daemon
             // or a stat that failed — render as today, never flag stale).
             pathExists: share.pathExists,
-            // cr.35: which of the four outcomes the check had (exists /
-            // missing / not-answering / unreadable); absent from an old daemon.
+            // cr.35: which of the outcomes the check had (exists / missing /
+            // not-answering / unreadable; cr5.sp adds not-mounted); absent
+            // from an old daemon.
             pathState: share.pathState,
+            // cr5.sp: the daemon's sentence for not-mounted (and for an
+            // unreadable decided by the mount facts); absent otherwise.
+            pathDetail: share.pathDetail,
             activeConnections: (active === null || isNaN(Number(active))) ? null : Number(active),
             raw: share,
         };
@@ -302,6 +306,7 @@
             path: exp.path,
             pathExists: exp.pathExists,
             pathState: exp.pathState,
+            pathDetail: exp.pathDetail,
             activeConnections: null,
             raw: exp,
         };
@@ -399,6 +404,11 @@
     var UNREADABLE_TIP = 'The shared path could not be checked: the system '
         + 'reported an error other than "missing" (for example a stale file '
         + 'handle or an I/O error). See the dashboard warning for the message.';
+    // cr5.sp: the path is on storage the system is configured to have and
+    // does not have mounted right now — clients are served the directory
+    // below the mountpoint. The daemon sends the mount's name; this is only
+    // the fallback when it did not.
+    var NOT_MOUNTED_TIP = 'The storage this path belongs on is not mounted.';
 
     function pathTag(cls, text, tip, bg) {
         return ' <span class="' + cls + '" title="' + enc(t(tip)) + '"'
@@ -408,13 +418,25 @@
             + enc(t(text)) + '</span>';
     }
 
-    // Path column. The daemon's read-time path check (pathState, cr.35):
-    // missing → the backing storage is gone and the share is stale: a
+    // The daemon's sentence for a path check, when it sent one (cr5.sp): a
+    // string, or null. It passes through t() unchanged because no catalog
+    // carries it, as renderRowWarnings does.
+    function pathDetailOf(rec) {
+        var d = rec.get('pathDetail');
+        return (typeof d === 'string' && d !== '') ? d : null;
+    }
+
+    // Path column. The daemon's read-time path check (pathState, cr.35,
+    // cr5.sp): missing → the backing storage is gone and the share is stale: a
     // danger-styled "path missing" tag (hook class 'anas-share-stale');
     // not-answering → an amber "path not answering" tag (hung mount);
-    // unreadable → a muted "path unreadable" tag. exists, or no check at all
-    // (an old daemon), renders the bare path. An old daemon's
-    // pathExists === false still gets the missing tag.
+    // not-mounted → an amber "not mounted" tag: the storage this path belongs
+    // on is not mounted and clients are served the directory below it, with
+    // the daemon's own sentence (naming the mount) as the tooltip;
+    // unreadable → a muted "path unreadable" tag, whose tooltip is the
+    // daemon's sentence when it decided the path through the mount facts.
+    // exists, or no check at all (an old daemon), renders the bare path. An
+    // old daemon's pathExists === false still gets the missing tag.
     function renderPath(v, meta, rec) {
         var html = enc(v);
         var state = rec.get('pathState');
@@ -424,9 +446,15 @@
         } else if (state === 'not-answering') {
             html += pathTag('anas-share-hung', 'path not answering', HUNG_TIP,
                 'var(--anas-warn,#b06a12)');
+        } else if (state === 'not-mounted') {
+            html += pathTag('anas-share-not-mounted', 'not mounted',
+                pathDetailOf(rec) || NOT_MOUNTED_TIP, 'var(--anas-warn,#b06a12)');
         } else if (state === 'unreadable') {
+            // The daemon's sentence, when it sent one, IS the reason (the
+            // mount facts could not be read); the constant tip describes a
+            // stat error and would contradict it.
             html += pathTag('anas-share-unreadable', 'path unreadable',
-                UNREADABLE_TIP, 'var(--anas-muted,gray)');
+                pathDetailOf(rec) || UNREADABLE_TIP, 'var(--anas-muted,gray)');
         }
         return html + renderRowWarnings(rec);
     }
@@ -2142,6 +2170,7 @@
                 'protocol', 'name', 'path',
                 { name: 'pathExists', type: 'auto' },
                 { name: 'pathState', type: 'auto' },
+                { name: 'pathDetail', type: 'auto' },
                 { name: 'activeConnections', type: 'auto' },
                 { name: 'raw', type: 'auto' },
             ],

@@ -44,7 +44,7 @@ describe('JobQueue.findActive', () => {
 
     // The question the old gate asked answers with the FINISHED job…
     assert.equal(queue.findByOperation('ahr.repair', 'tank')?.status, 'completed')
-    // …while the repair is still running, and this is the one that says so.
+    // while the repair is still running, and this is the one that says so.
     assert.equal(queue.findActive('ahr.repair', 'tank')?.id, running.id)
   })
 

@@ -2,7 +2,7 @@ import type { UnmountedMount } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import type { FindmntNode } from '../parsers/findmnt.js'
 import type { LiveAtTarget } from './mount-match.js'
-import { configPathKey, isPathWithin } from '@anas/shared'
+import { configPathKey, isPathWithin, sameConfigPath } from '@anas/shared'
 import { parseFindmnt } from '../parsers/findmnt.js'
 import { parseFstab } from '../parsers/fstab.js'
 import { fstabFile } from './fstab-file.js'
@@ -277,12 +277,21 @@ export async function readSourceGuardFacts(
     fstabText = fstab.text
   else if (fstab.code === 'unreadable')
     fstabUnavailable = fstab.reason
-  const [findmntText, zfsText] = await Promise.all([readFindmnt(executor), readZfsMountText(executor)])
+  // Every path resolution is its own bounded child and they share no state,
+  // so they run together with the findmnt and zfs reads: before this a list
+  // of 50 shares cost 50 sequential children, each with its own 5 s bound.
+  // The fstab read stays first (the others do not depend on it, but a list of
+  // paths is known before any of them starts).
+  const unique = [...new Set(paths)]
+  const [findmntText, zfsText, resolved] = await Promise.all([
+    readFindmnt(executor),
+    readZfsMountText(executor),
+    Promise.all(unique.map(async p => ({ path: p, real: await resolvePath(executor, p) }))),
+  ])
   const realpaths = new Map<string, string>()
-  for (const p of new Set(paths)) {
-    const real = await resolvePath(executor, p)
-    if (real && real !== p)
-      realpaths.set(p, real)
+  for (const { path, real } of resolved) {
+    if (real && real !== path)
+      realpaths.set(path, real)
   }
   return buildSourceGuardFacts(fstabText, findmntText, zfsText, realpaths, fstabUnavailable)
 }
@@ -300,10 +309,12 @@ function configuredIsThere(entry: UnmountedMount, live: LiveAtTarget): boolean {
 }
 
 /** The deepest configured mountpoint containing `path`, with every entry configured there. */
-function deepestConfigured(path: string, facts: SourceGuardFacts): UnmountedMount[] {
+function deepestConfigured(path: string, facts: SourceGuardFacts, skipNeverMounted: boolean): UnmountedMount[] {
   let bestLen = -1
   let best: UnmountedMount[] = []
   for (const entry of facts.configured) {
+    if (skipNeverMounted && entry.origin === 'zfs' && entry.canmount === 'off')
+      continue
     if (!isPathWithin(entry.mountpoint, path))
       continue
     // Depth is the path's, not the spelling's: `/mnt/x` and `/mnt/x/` tie.
@@ -321,8 +332,8 @@ function deepestConfigured(path: string, facts: SourceGuardFacts): UnmountedMoun
 }
 
 /** The not-there mount for one written-or-resolved path, or null. */
-function unmountedFor(path: string, facts: SourceGuardFacts): UnmountedMount | null {
-  const entries = deepestConfigured(path, facts)
+function unmountedFor(path: string, facts: SourceGuardFacts, skipNeverMounted: boolean): UnmountedMount | null {
+  const entries = deepestConfigured(path, facts, skipNeverMounted)
   if (entries.length === 0)
     return null
   const live = liveAtTarget(facts.live, entries[0].mountpoint)
@@ -349,12 +360,24 @@ function unmountedFor(path: string, facts: SourceGuardFacts): UnmountedMount | n
  * (a symlink into an unmounted mount is refused too). Pure prefix arithmetic —
  * the path itself is never touched here (the hang trap applies here as
  * everywhere; the resolution ran bounded in `readSourceGuardFacts`).
+ *
+ * `opts.skipNeverMounted` leaves ZFS entries with `canmount=off` out of the
+ * configured set first: such a dataset is never mounted and holds no data of
+ * its own, so a directory at or under its mountpoint physically lives on the
+ * next configured mount up. The share readers pass it; the backup, cloud and
+ * restore guards keep the default, which still refuses a container (it is the
+ * wrong thing to archive).
  */
-export function unmountedMountFor(path: string, facts: SourceGuardFacts): UnmountedMount | null {
+export function unmountedMountFor(
+  path: string,
+  facts: SourceGuardFacts,
+  opts: { skipNeverMounted?: boolean } = {},
+): UnmountedMount | null {
   if (facts.mountTableUnavailable)
     return null
+  const skip = opts.skipNeverMounted === true
   const real = facts.realpaths.get(path)
-  const configured = unmountedFor(path, facts) ?? (real ? unmountedFor(real, facts) : null)
+  const configured = unmountedFor(path, facts, skip) ?? (real ? unmountedFor(real, facts, skip) : null)
   if (configured)
     return configured
   if (!facts.zfsFactsUnavailable)
@@ -376,9 +399,58 @@ function belowLiveZfs(path: string, facts: SourceGuardFacts): UnmountedMount | n
     if (!best || n.target.length >= best.target.length)
       best = n
   }
-  if (!best || best.fstype !== 'zfs' || best.target === path)
+  // AT the live mount, not below it: the same path comparison as everywhere
+  // else, so a trailing-slash spelling of the mountpoint is "at" it.
+  if (!best || best.fstype !== 'zfs' || sameConfigPath(best.target, path))
     return null
   return { mountpoint: best.target, source: best.source, fstype: 'zfs', origin: 'zfs', zfsFactsUnavailable: true }
+}
+
+/**
+ * How a judged path relates to the mountpoint: AT it, UNDER it, or — through
+ * the realpath — LEADING INTO it. The one decision the `<where>` renderings
+ * share, so a sentence that needs only the relation cannot word it differently.
+ * A path judged through its realpath can lead somewhere the written spelling
+ * does not sit: it "leads into" the mountpoint, not "under" it. Decided by the
+ * same path comparison everything else uses (trailing slashes are spelling,
+ * not path: `/mnt/x/` IS the mountpoint `/mnt/x`).
+ */
+function mountPosition(path: string, mountpoint: string): 'at' | 'under' | 'leads' {
+  if (!isPathWithin(mountpoint, path))
+    return 'leads'
+  return sameConfigPath(path, mountpoint) ? 'at' : 'under'
+}
+
+/**
+ * The `<where>` half of the guard's sentences — the only place that decides
+ * whether the path IS the mountpoint or sits under it. One derivation, so the
+ * refusal, the dashboard card and the share list cannot word it differently.
+ */
+export function mountWhere(path: string, mount: UnmountedMount): string {
+  switch (mountPosition(path, mount.mountpoint)) {
+    case 'leads':
+      return `${path} leads into ${mount.mountpoint}, which is`
+    case 'at':
+      return `${path} is`
+    default:
+      return `${path} is under ${mount.mountpoint}, which is`
+  }
+}
+
+/**
+ * {@link mountWhere}'s bare form, without the "which is" tail the sentence
+ * builds on: `<path> is at <mountpoint>`, `<path> is under <mountpoint>`,
+ * `<path> leads into <mountpoint>`. Same decision, rendered once.
+ */
+export function mountWhereBare(path: string, mount: UnmountedMount): string {
+  switch (mountPosition(path, mount.mountpoint)) {
+    case 'leads':
+      return `${path} leads into ${mount.mountpoint}`
+    case 'at':
+      return `${path} is at ${mount.mountpoint}`
+    default:
+      return `${path} is under ${mount.mountpoint}`
+  }
 }
 
 /**
@@ -388,9 +460,9 @@ function belowLiveZfs(path: string, facts: SourceGuardFacts): UnmountedMount | n
  * place.
  */
 export function unmountedSourceRefusal(path: string, mount: UnmountedMount): string {
-  const where = path === mount.mountpoint ? `${path} is` : `${path} is under ${mount.mountpoint}, which is`
+  const where = mountWhere(path, mount)
   if (mount.zfsFactsUnavailable) {
-    return `${path} is under ${mount.mountpoint} (ZFS dataset ${mount.source}), and the ZFS mount facts could not be read (zfs list failed) - `
+    return `${mountWhereBare(path, mount)} (ZFS dataset ${mount.source}), and the ZFS mount facts could not be read (zfs list failed) - `
       + `whether ${path} is the mountpoint of a dataset that is not mounted right now cannot be proved, so the run is refused instead of reading through it. `
       + `Run it again once zfs list answers.`
   }
@@ -460,13 +532,34 @@ export function guardSourcePath(path: string, facts: SourceGuardFacts): string |
  * runner, the file-restore destination.
  */
 export function unreadableFactsRefusal(path: string, facts: SourceGuardFacts): string | null {
-  const what = facts.fstabUnavailable !== undefined
-    ? `/etc/fstab could not be read (${facts.fstabUnavailable})`
-    : facts.mountTableUnavailable ? 'the mount table could not be read (findmnt)' : null
+  const what = unreadableFactsWhat(facts)
   if (what === null)
     return null
   return `${path}: ${what}, so whether it is on a mount the system is configured to have and does not have `
     + 'right now is unknown - refusing rather than reading an empty mountpoint'
+}
+
+/**
+ * The `<what>` both the refusal above and the dashboard's one-line incomplete
+ * reason use: which of the guard's two facts could not be read, spelled the
+ * one way. null = both were read.
+ */
+export function unreadableFactsWhat(facts: SourceGuardFacts): string | null {
+  return facts.fstabUnavailable !== undefined
+    ? `/etc/fstab could not be read (${facts.fstabUnavailable})`
+    : facts.mountTableUnavailable ? 'the mount table could not be read (findmnt)' : null
+}
+
+/**
+ * The ZFS mount facts could not be read — the `<what>` the share section
+ * states ONCE for a list when a path below a live ZFS mount could not be
+ * proved mounted. Kept OUT of {@link unreadableFactsWhat} on purpose: that
+ * function feeds {@link unreadableFactsRefusal}, and treating a failed `zfs
+ * list` as a whole-facts failure there would refuse every path on a ZFS-root
+ * node, including paths on no ZFS at all, which is not what the guard does.
+ */
+export function zfsFactsUnreadableWhat(): string {
+  return 'the ZFS mount facts could not be read (zfs list failed)'
 }
 
 /** {@link guardSourcePath} with its own fact read — the one-shot form. */

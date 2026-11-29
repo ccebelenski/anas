@@ -266,6 +266,21 @@ function rec(fields) {
   check('shares: a row warning renders as a tag with the sentence in its tooltip', /anas-share-warning/.test(warned) && warned.includes(encode('<merge> & "hand".')), warned)
   check('shares: a row without warnings carries no warning tag', !/anas-share-warning/.test(pathCol.renderer('/srv/nfs/media', {}, rec({ pathState: 'exists', raw: {} }))))
 
+  // cr5.sp: a share whose storage is not mounted is tagged "not mounted",
+  // and the daemon's sentence (which names the mount) rides the tooltip,
+  // encoded — a sentence is data, never markup.
+  const notMountedDetail = '/tank/media is the mountpoint of ZFS dataset tank/media but not mounted. Clients are served <b>&" here.'
+  const notMounted = pathCol.renderer('/tank/media', {}, rec({ pathState: 'not-mounted', pathDetail: notMountedDetail }))
+  check('shares: a not-mounted path is tagged "not mounted"', /anas-share-not-mounted/.test(notMounted) && /not mounted<\/span>/.test(notMounted), notMounted)
+  check('shares: the not-mounted tooltip encodes the daemon sentence', notMounted.includes(encode(notMountedDetail)), notMounted)
+  check('shares: the not-mounted tooltip carries no raw markup from the sentence', !notMounted.includes('<b>'), notMounted)
+  const notMountedBare = pathCol.renderer('/tank/media', {}, rec({ pathState: 'not-mounted' }))
+  check('shares: not-mounted without a sentence falls back to the constant tip', notMountedBare.includes('anas-share-not-mounted') && notMountedBare.includes(encode('The storage this path belongs on is not mounted.')), notMountedBare)
+  const unreadableDetail = 'The mount table could not be read <x>&" (findmnt).'
+  const unreadable = pathCol.renderer('/tank/media', {}, rec({ pathState: 'unreadable', pathDetail: unreadableDetail }))
+  check('shares: an unreadable path with a sentence shows it as the tip, encoded', /anas-share-unreadable/.test(unreadable) && unreadable.includes(encode(unreadableDetail)), unreadable)
+  check('shares: the daemon sentence replaces the stat-error tip, which would contradict it', !unreadable.includes(encode('The shared path could not be checked')), unreadable)
+
   // cr3.shares (review): a name ANAS cannot address is marked, and offers nothing.
   const nameCol = nodes.find(n => n.dataIndex === 'name' && typeof n.renderer === 'function' && n.text === 'Name')
   const marked = nameCol.renderer(' public', {}, rec({ protocol: 'smb', raw: { unmanagedName: true } }))

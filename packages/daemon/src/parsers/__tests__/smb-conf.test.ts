@@ -1375,7 +1375,7 @@ describe('identity references (cr.30)', () => {
     assert.deepEqual(findIdentityReferences(fixture, 'vgroup', false), [])
     // A bare `vuser` names a user; a GROUP of that name is not its reference…
     assert.deepEqual(findIdentityReferences(fixture, 'vuser', true), [])
-    // …while `force group = fgroupbare` names the GROUP bare, and nobody.
+    // while `force group = fgroupbare` names the GROUP bare, and nobody.
     assert.deepEqual(findIdentityReferences(fixture, 'fgroupbare', true), [{ share: 'force-group-bare', parameter: 'force group' }])
     assert.deepEqual(findIdentityReferences(fixture, 'fgroupbare', false), [])
     // A user is never `force group`'s reference and a group is never `force user`'s.

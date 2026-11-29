@@ -1090,7 +1090,7 @@ describe('cr.52s-e — the direct mount carries only kernel/helper options; the 
     // `auto` and `comment=` are fstab/systemd bookkeeping too (passthrough).
     assert.equal(directMountOptionTokens(entryFor('ext4', 'auto,comment=anas')), '')
     assert.deepEqual(directMountOptionArgs(entryFor('ext4', 'auto,comment=anas')), [])
-    // …while the LINE keeps them all.
+    // while the LINE keeps them all.
     assert.equal(mountOptionTokens(entryFor('ext4', 'auto,comment=anas')), 'auto,comment=anas')
   })
 })

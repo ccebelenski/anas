@@ -63,3 +63,16 @@ Set aside 2026-11-26: a compound owner that edits a share in its own file, valid
 | `DELETE` | `/v1/shares/nfs/:path` | Remove an export | `202`/`409` |
 | `GET` | `/v1/shares/nfs/:path/access` | The Permissions editor on the export's path (access.1). An export has no principal list, so there is no automatic grant — this is the after-the-fact editor | `200` |
 | `PUT` | `/v1/shares/nfs/:path/access` | Set it — `SetAccessRequest`, the same `fs.setAccess` job | `202` with job / `400`/`409` |
+
+## The path check on a share (cr.35, cr5.sp 2026-11-29)
+
+Every share and export read (list, detail, dashboard) carries `pathState`, decided by one function, `checkSharePaths` in `services/share-path.ts`:
+
+1. A bounded `stat -f` decides first: `missing`, `not-answering` (a hung mount) and `unreadable` are the stat's own answers, and nothing more is read for those paths.
+2. For the paths that answered, the mount facts are read once per list through the owner backup and cloud already ask (`services/source-guard.ts`: `/etc/fstab`, `findmnt`, the ZFS mount facts, a bounded realpath per path, all in parallel). A path on a configured mount that is not there (an unmounted dataset, an fstab line that did not mount, a Hybrid RAID pool whose line did not mount, something else mounted in its place) is `not-mounted`, with `pathDetail` naming the mount. Before this, such a share read `exists`, because the empty mountpoint directory answers the stat while clients are served the filesystem underneath.
+3. A path whose storage could not be checked never reads `exists`: unreadable facts make it `unreadable` with the reason in `pathDetail`, and the dashboard says so once for the section.
+
+A `canmount=off` dataset is a container that is never mounted, so a share there is judged on the next configured mount up (`unmountedMountFor`'s `skipNeverMounted`); backup and cloud keep refusing a container as a source.
+
+Limits, stated: only configured mounts are visible. A pool that was never imported, storage PVE mounts itself with no fstab line, and a filesystem mounted by hand and later unmounted leave no record to check against. The fstab type and the kernel's type are compared by family; the one FUSE pairing accepted is an `ntfs`-family line reported as `fuseblk` (captured), so other FUSE line styles read as "something else mounted there" until captured. The check reports; it does not stop Samba or NFS serving the path.
+

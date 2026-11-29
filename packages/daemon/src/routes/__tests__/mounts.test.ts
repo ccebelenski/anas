@@ -1971,6 +1971,7 @@ describe('mount mutations act only on what is actually there (ident.4 (e))', () 
     `//10.0.0.9/media ${CIFS_MP()} cifs credentials=${join(credsDir, credsFileName(CIFS_MP()))},vers=3.1.1,nofail 0 0\n`
   const LOCAL_DISK = findmntJson([{ target: CIFS_MP(), source: '/dev/loop3', fstype: 'ext4', options: 'rw,relatime' }])
   const THE_SHARE = findmntJson([{ target: CIFS_MP(), source: '//10.0.0.9/media', fstype: 'cifs', options: 'rw,vers=3.1.1' }])
+  const FUSE_DISK = findmntJson([{ target: CIFS_MP(), source: '/dev/sdb1', fstype: 'fuseblk', options: 'rw,relatime' }])
 
   afterEach(async () => {
     await h?.app.close()
@@ -2010,6 +2011,32 @@ describe('mount mutations act only on what is actually there (ident.4 (e))', () 
       assertMismatch(res, verb)
     }
     assert.ok(!h.executor.calls.some(c => c.command === UMOUNT || c.command === MOUNT), 'neither umount nor mount ran')
+  })
+
+  it('a FUSE disk (ntfs-3g, `fuseblk`) at a CIFS target is a mismatch too: Unmount and Remove → 409', async () => {
+    // The wide fold-1 FUSE rule accepted any FUSE type here, so these verbs
+    // unmounted and removed the operator's hand-mounted disk. Only the
+    // captured `fuseblk`-for-an-ntfs-line case matches; a CIFS line does not.
+    h = await createEditServer(cifsFstab, [FUSE_DISK, FUSE_DISK])
+    const before = await readFile(h.fstabPath, 'utf8')
+    const res = await h.app.inject({ method: 'DELETE', url: `/v1/mounts/${enc(CIFS_MP())}`, headers: IDENTITY_HEADERS })
+    assert.equal(res.statusCode, 409)
+    const err = res.json().error
+    assert.equal(err.code, 'CONFLICT')
+    assert.equal(err.reason, 'mount-mismatch')
+    assert.match(err.message, /^Removing refused/)
+    assert.ok(err.message.includes('/dev/sdb1 (fuseblk)'), err.message)
+    assert.ok(err.message.includes('//10.0.0.9/media (cifs)'), err.message)
+    const unmount = await h.app.inject({
+      method: 'POST',
+      url: `/v1/mounts/${enc(CIFS_MP())}/state`,
+      headers: { ...IDENTITY_HEADERS, 'content-type': 'application/json' },
+      payload: JSON.stringify({ action: 'unmount' }),
+    })
+    assert.equal(unmount.statusCode, 409)
+    assert.equal(unmount.json().error.reason, 'mount-mismatch')
+    assert.ok(!h.executor.calls.some(c => c.command === UMOUNT), 'umount never ran')
+    assert.equal(await readFile(h.fstabPath, 'utf8'), before)
   })
 
   it('Edit → 409 before anything is written', async () => {

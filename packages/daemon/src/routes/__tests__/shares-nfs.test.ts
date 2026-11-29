@@ -29,6 +29,12 @@ const FIXTURE = [
   '',
 ].join('\n')
 
+/** The `zfs list` argv services/source-guard.ts reads its mount facts with. */
+const ZFS_MOUNT_FACT_ARGS = ['list', '-H', '-p', '-t', 'filesystem', '-o', 'name,mountpoint,canmount,mounted']
+
+/** cr5.sp: the sentence for a path on a configured ZFS dataset that is not mounted. */
+const NOT_MOUNTED_SENTENCE = '/tank/media is the mountpoint of ZFS dataset tank/media but not mounted. Clients are served what is at the path now, not this storage, and anything written through the share lands there instead. The share is right again once its storage is mounted there.'
+
 /** %2F-encode a path so it rides in a single URL segment. */
 function enc(path: string): string {
   return encodeURIComponent(path)
@@ -112,6 +118,19 @@ describe('nfs export routes', () => {
       assert.equal(data.pathExists, undefined)
     })
 
+    it('an export on a ZFS dataset that is not mounted is not-mounted, with the sentence (cr5.sp)', async () => {
+      await writeFile(exportsPath, '/tank/media 10.0.0.0/24(rw,sync)\n')
+      const mock = (server as unknown as { executor: MockExecutor }).executor
+      mock.prependFixture({ command: '/usr/bin/timeout', args: sharePathProbeArgs('/tank/media'), result: mockFixtures.statF('ext4 root (healthy local)') })
+      mock.addFixture({ command: '/usr/sbin/zfs', args: ZFS_MOUNT_FACT_ARGS, result: { stdout: 'tank\t/tank\ton\tyes\ntank/media\t/tank/media\ton\tno\n', stderr: '', exitCode: 0 } })
+      const res = await server!.inject({ method: 'GET', url: '/v1/shares/nfs' })
+      assert.equal(res.statusCode, 200)
+      const media = (res.json() as { data: NfsExport[] }).data.find(e => e.path === '/tank/media')!
+      assert.equal(media.pathState, 'not-mounted')
+      assert.equal(media.pathExists, undefined, 'the directory is there: not a missing path')
+      assert.equal(media.pathDetail, NOT_MOUNTED_SENTENCE)
+    })
+
     it('returns an empty list when the file is missing', async () => {
       await rm(exportsPath)
       const res = await server!.inject({ method: 'GET', url: '/v1/shares/nfs' })
@@ -128,6 +147,19 @@ describe('nfs export routes', () => {
       const { data } = res.json() as { data: NfsExport }
       assert.equal(data.path, '/srv/nfs/media')
       assert.deepEqual(data.clients[0], { spec: '192.168.1.0/24', options: ['rw', 'sync', 'no_subtree_check'] })
+    })
+
+    it('the detail carries the not-mounted state and its sentence (cr5.sp)', async () => {
+      await writeFile(exportsPath, '/tank/media 10.0.0.0/24(rw,sync)\n')
+      const mock = (server as unknown as { executor: MockExecutor }).executor
+      mock.prependFixture({ command: '/usr/bin/timeout', args: sharePathProbeArgs('/tank/media'), result: mockFixtures.statF('ext4 root (healthy local)') })
+      mock.addFixture({ command: '/usr/sbin/zfs', args: ZFS_MOUNT_FACT_ARGS, result: { stdout: 'tank\t/tank\ton\tyes\ntank/media\t/tank/media\ton\tno\n', stderr: '', exitCode: 0 } })
+      const res = await server!.inject({ method: 'GET', url: `/v1/shares/nfs/${enc('/tank/media')}` })
+      assert.equal(res.statusCode, 200)
+      const { data } = res.json() as { data: NfsExport }
+      assert.equal(data.pathState, 'not-mounted')
+      assert.equal(data.pathExists, undefined)
+      assert.equal(data.pathDetail, NOT_MOUNTED_SENTENCE)
     })
 
     it('returns 404 for a path that is not exported', async () => {

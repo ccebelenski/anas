@@ -1095,7 +1095,7 @@ describe('resolveZvolBacking — PVE territory is never a candidate', () => {
     assert.equal(r.refusal.reason, 'pve-owned-backing')
     assert.match(r.refusal.message, /local-zfs/)
     assert.match(r.refusal.message, /rpool\/data as a storage root/)
-    // …while a SIBLING dataset of the storage root is a legitimate LUN home —
+    // while a SIBLING dataset of the storage root is a legitimate LUN home —
     // the per-dataset relaxation, which holds only when the boot facts are
     // READABLE (an unreadable probe tightens the whole pool via the fallback).
     const sibling = resolveZvolBacking('rpool/media/lun0', ctx)

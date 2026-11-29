@@ -18,6 +18,12 @@ const IDENTITY_HEADERS = {
   'x-anas-request-id': randomUUID(),
 }
 
+/** The `zfs list` argv services/source-guard.ts reads its mount facts with. */
+const ZFS_MOUNT_FACT_ARGS = ['list', '-H', '-p', '-t', 'filesystem', '-o', 'name,mountpoint,canmount,mounted']
+
+/** cr5.sp: the sentence for a path on a configured ZFS dataset that is not mounted. */
+const NOT_MOUNTED_SENTENCE = '/tank/media is the mountpoint of ZFS dataset tank/media but not mounted. Clients are served what is at the path now, not this storage, and anything written through the share lands there instead. The share is right again once its storage is mounted there.'
+
 const SAMPLE_CONF = [
   '# test smb.conf',
   '',
@@ -139,9 +145,27 @@ describe('SMB share routes', () => {
       assert.deepEqual([stale.pathState, stale.pathExists], ['missing', false])
       // Not answering is neither "exists" nor "missing": pathExists stays unset.
       assert.deepEqual([hung.pathState, hung.pathExists], ['not-answering', undefined])
-      // Every check went through the executor, under C locale.
-      const probes = mock.calls.filter(c => c.command === '/usr/bin/timeout')
+      // Every check went through the executor, under C locale. (The live
+      // path's answer also sends the mount-facts read for a bounded realpath
+      // — cr5.sp — so this counts the stat probes alone.)
+      const probes = mock.calls.filter(c => c.command === '/usr/bin/timeout' && c.args.includes('/usr/bin/stat'))
       assert.deepEqual(probes.map(c => c.args.at(-1)).sort(), [hungPath, livePath, missingPath].sort())
+    })
+
+    it('a share on a ZFS dataset that is not mounted is not-mounted, with the sentence (cr5.sp)', async () => {
+      // The path answers the stat, but it sits on a configured dataset the
+      // system does not have mounted: the directory below it is what clients
+      // are served. The mount facts decide it (services/source-guard.ts).
+      const s = startServer(['[global]', '\tworkgroup = WORKGROUP', '', '[media]', '\tpath = /tank/media', ''].join('\n'))
+      const mock = (s as unknown as { executor: MockExecutor }).executor
+      mock.prependFixture({ command: '/usr/bin/timeout', args: sharePathProbeArgs('/tank/media'), result: mockFixtures.statF('ext4 root (healthy local)') })
+      mock.addFixture({ command: '/usr/sbin/zfs', args: ZFS_MOUNT_FACT_ARGS, result: { stdout: 'tank\t/tank\ton\tyes\ntank/media\t/tank/media\ton\tno\n', stderr: '', exitCode: 0 } })
+      const res = await s.inject({ method: 'GET', url: '/v1/shares/smb' })
+      assert.equal(res.statusCode, 200)
+      const media = (res.json() as { data: SmbShare[] }).data.find(d => d.name === 'media')!
+      assert.equal(media.pathState, 'not-mounted')
+      assert.equal(media.pathExists, undefined, 'the directory is there: not a missing path')
+      assert.equal(media.pathDetail, NOT_MOUNTED_SENTENCE)
     })
 
     it('reports an smb.conf that loads nothing else as one file, no entries (own.5)', async () => {
@@ -359,6 +383,19 @@ describe('SMB share routes', () => {
       // The dev mock answers every `timeout … stat -f` with a healthy stat.
       assert.equal(data.pathExists, true)
       assert.equal(data.pathState, 'exists')
+    })
+
+    it('the detail carries the not-mounted state and its sentence (cr5.sp)', async () => {
+      const s = startServer(['[global]', '\tworkgroup = WORKGROUP', '', '[media]', '\tpath = /tank/media', ''].join('\n'))
+      const mock = (s as unknown as { executor: MockExecutor }).executor
+      mock.prependFixture({ command: '/usr/bin/timeout', args: sharePathProbeArgs('/tank/media'), result: mockFixtures.statF('ext4 root (healthy local)') })
+      mock.addFixture({ command: '/usr/sbin/zfs', args: ZFS_MOUNT_FACT_ARGS, result: { stdout: 'tank\t/tank\ton\tyes\ntank/media\t/tank/media\ton\tno\n', stderr: '', exitCode: 0 } })
+      const res = await s.inject({ method: 'GET', url: '/v1/shares/smb/media' })
+      assert.equal(res.statusCode, 200)
+      const { data } = res.json() as { data: SmbShareDetail }
+      assert.equal(data.pathState, 'not-mounted')
+      assert.equal(data.pathExists, undefined)
+      assert.equal(data.pathDetail, NOT_MOUNTED_SENTENCE)
     })
 
     it('returns [] connections for a share with none', async () => {

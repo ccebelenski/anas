@@ -15,7 +15,7 @@ import { ConfigBackupError, ConfigConflictError } from '../services/config-write
 import { nfsExports } from '../services/exports-owner.js'
 import { normalizeMountpointPath } from '../services/mounts.js'
 import { loadPveFootprint } from '../services/pve-footprint.js'
-import { probeSharePath, probeSharePaths, sharePathFields, sharePathVerdictRefusal } from '../services/share-path.js'
+import { checkSharePaths, sharePathFields, sharePathVerdictRefusal } from '../services/share-path.js'
 import { requireIdentity } from './identity.js'
 import { shareAccessHandlers } from './share-access.js'
 
@@ -55,9 +55,9 @@ function notUndoneSentence(restore: Extract<RestoreReport, { code: 'not-restored
  */
 export async function nfsExportRoutes(
   server: FastifyInstance,
-  opts: { executor: CommandExecutor, jobQueue: JobQueue, confirmStore: ConfirmStore, exportsPath: string, accessService?: AccessService },
+  opts: { executor: CommandExecutor, jobQueue: JobQueue, confirmStore: ConfirmStore, exportsPath: string, fstabPath: string, accessService?: AccessService },
 ) {
-  const { executor, jobQueue, confirmStore, exportsPath } = opts
+  const { executor, jobQueue, confirmStore, exportsPath, fstabPath } = opts
   const shareAccess = shareAccessHandlers({ access: opts.accessService ?? createAccessService({ executor }), jobQueue, confirmStore: opts.confirmStore })
 
   // --- The export guard specs (story cr.43, WAVE3-DESIGN §2.5/§3.3, ruling (j))
@@ -263,7 +263,7 @@ export async function nfsExportRoutes(
       throw new ConfigFileUnreadableError(listed.path, listed.reason)
     // Check each export's path at read time: missing = a stale line, not
     // answering = a hung mount under it (cr.35, through the executor).
-    const probes = await probeSharePaths(executor, listed.items.map(item => item.export.path))
+    const { probes } = await checkSharePaths(executor, fstabPath, listed.items.map(item => item.export.path))
     const exports = listed.items.map(item => ({
       ...item.export,
       ...sharePathFields(probes.get(item.export.path)!),
@@ -291,7 +291,7 @@ export async function nfsExportRoutes(
     return {
       data: {
         ...found.item.export,
-        ...sharePathFields(await probeSharePath(executor, found.item.export.path)),
+        ...sharePathFields((await checkSharePaths(executor, fstabPath, [found.item.export.path])).probes.get(found.item.export.path)!),
         // cr4.conf D-2: the same line-number warning the list carries.
         ...duplicateKeyWarning(path, found.item.entries.map(entry => entry.line), '/etc/exports', EXPORT_DUPLICATE),
       },

@@ -1,9 +1,12 @@
+import type { CommandExecutor, ExecResult } from '../../executor/types.js'
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { MockExecutor } from '../../executor/mock.js'
 import {
   buildSourceGuardFacts,
   guardSourcePath,
+  mountWhere,
+  mountWhereBare,
   readSourceGuardFacts,
   unmountedMountFor,
   unmountedSourceRefusal,
@@ -118,7 +121,7 @@ describe('source guard — configured but unmounted (rclone.2)', () => {
       const fstab = `${FSTAB}//nas/live /mnt/pictures/live cifs nofail 0 0\n`
       const facts = buildSourceGuardFacts(fstab, findmnt(['/', '/mnt/archive', '/mnt/old', '/mnt/pictures/live']))
       assert.equal(unmountedMountFor('/mnt/pictures/live/today', facts), null)
-      // …while a sibling path under the still-absent mount is refused.
+      // while a sibling path under the still-absent mount is refused.
       assert.deepEqual(unmountedMountFor('/mnt/pictures/2026', facts), PICTURES_MOUNT)
     })
 
@@ -154,7 +157,7 @@ describe('source guard — configured but unmounted (rclone.2)', () => {
       assert.equal(unmountedMountFor('/mnt/archive', facts), null)
       assert.equal(unmountedMountFor('/mnt/archive/2026/raw', facts), null)
       assert.equal(guardSourcePath('/mnt/archive/2026/raw', facts), null)
-      // …while the plain unmounted entry in the SAME fstab still fails it.
+      // while the plain unmounted entry in the SAME fstab still fails it.
       assert.deepEqual(unmountedMountFor('/mnt/pictures', facts), PICTURES_MOUNT)
       assert.match(guardSourcePath('/mnt/pictures', facts) ?? '', /not mounted right now/)
     })
@@ -174,6 +177,25 @@ describe('source guard — configured but unmounted (rclone.2)', () => {
       assert.match(msg, /\/dev\/loop3 \(ext4\) is mounted there instead/)
       // eslint-disable-next-line no-control-regex
       assert.ok(!/[^\x00-\x7F]/.test(msg), 'ASCII only')
+    })
+
+    it('a FUSE filesystem at the configured target is a different filesystem: still refused (A-1)', () => {
+      // The fold-1 FUSE rule accepted any FUSE type at the target, so this
+      // ext4 line read as mounted while rclone sat on it. Only the captured
+      // fuseblk-for-an-ntfs-line case matches; rclone does not.
+      const facts = buildSourceGuardFacts(
+        'UUID=1111 /mnt/data ext4 defaults,nofail 0 2\n',
+        findmnt(['/', '/mnt/data'], { '/mnt/data': { source: 'remote:', fstype: 'fuse.rclone' } }),
+      )
+      assert.deepEqual(unmountedMountFor('/mnt/data/photos', facts), {
+        mountpoint: '/mnt/data',
+        source: 'UUID=1111',
+        fstype: 'ext4',
+        disabled: false,
+        mountedSource: 'remote:',
+        mountedFstype: 'fuse.rclone',
+      })
+      assert.match(guardSourcePath('/mnt/data/photos', facts) ?? '', /remote: \(fuse\.rclone\) is mounted there instead/)
     })
 
     it('the same share under another spelling still matches (server case, trailing slash, nfs4 for nfs)', () => {
@@ -288,6 +310,36 @@ describe('source guard — configured but unmounted (rclone.2)', () => {
     })
   })
 
+  describe('mountWhere: the path comparison is the config-path one (F3/F4)', () => {
+    const ZFS_MOUNT = { mountpoint: '/tank/data', source: 'tank/data', fstype: 'zfs', origin: 'zfs' as const, canmount: 'on' }
+
+    it('a trailing-slash path AT the mountpoint reads "is", not "is under"', () => {
+      assert.equal(mountWhere('/tank/data/', ZFS_MOUNT), '/tank/data/ is')
+      assert.equal(mountWhere('/tank/data', { ...ZFS_MOUNT, mountpoint: '/tank/data/' }), '/tank/data is')
+    })
+
+    it('a path below the mountpoint still reads "is under <mountpoint>, which is"', () => {
+      assert.equal(mountWhere('/tank/data/x', ZFS_MOUNT), '/tank/data/x is under /tank/data, which is')
+    })
+
+    it('a symlinked path judged through its realpath "leads into" the mountpoint', () => {
+      // /srv/link resolves to /tank/data/x, which is not within the mountpoint
+      // as WRITTEN: saying "is under" would be a false spelling of the fact.
+      assert.equal(mountWhere('/srv/link', ZFS_MOUNT), '/srv/link leads into /tank/data, which is')
+    })
+  })
+
+  describe('C-b: a trailing-slash path AT a live ZFS mount is not "below" it', () => {
+    const LIVE = findmnt(['/', '/tank'], { '/': { source: '/dev/sda1', fstype: 'ext4' }, '/tank': { source: 'tank', fstype: 'zfs' } })
+
+    it('the mountpoint spelled with a trailing slash is judged AT the mount, not below it', () => {
+      const facts = buildSourceGuardFacts('', LIVE, null) // zfs list failed
+      assert.equal(unmountedMountFor('/tank/', facts), null, 'the dataset IS mounted there')
+      // while a path genuinely below it is still unproved.
+      assert.equal(unmountedMountFor('/tank/media', facts)?.zfsFactsUnavailable, true)
+    })
+  })
+
   describe('the refusal sentence', () => {
     it('names the mount and the fix, in ASCII', () => {
       const msg = unmountedSourceRefusal('/mnt/pictures/2026', PICTURES_MOUNT)
@@ -312,6 +364,23 @@ describe('source guard — configured but unmounted (rclone.2)', () => {
       assert.match(guardSourcePath('/mnt/pictures', buildSourceGuardFacts(FSTAB, PICTURES_MISSING)) ?? '', /not mounted/)
       assert.equal(guardSourcePath('/mnt/pictures', buildSourceGuardFacts(FSTAB, ALL_MOUNTED)), null)
     })
+
+    it('the ZFS-facts-unavailable sentence places the path where it really is (D-1)', () => {
+      const mount = { mountpoint: '/tank', source: 'tank', fstype: 'zfs', origin: 'zfs' as const, zfsFactsUnavailable: true }
+      // The plain "is under" case stays byte-identical.
+      assert.equal(
+        unmountedSourceRefusal('/tank/data/x', mount),
+        '/tank/data/x is under /tank (ZFS dataset tank), and the ZFS mount facts could not be read (zfs list failed) - '
+        + 'whether /tank/data/x is the mountpoint of a dataset that is not mounted right now cannot be proved, so the run is refused instead of reading through it. '
+        + 'Run it again once zfs list answers.',
+      )
+      // A symlinked source is not under the mount: it leads into it.
+      assert.match(unmountedSourceRefusal('/srv/link', mount), /^\/srv\/link leads into \/tank \(ZFS dataset tank\)/)
+      // The bare form's three renderings, from the one decision.
+      assert.equal(mountWhereBare('/tank', mount), '/tank is at /tank')
+      assert.equal(mountWhereBare('/tank/data', mount), '/tank/data is under /tank')
+      assert.equal(mountWhereBare('/srv/link', mount), '/srv/link leads into /tank')
+    })
   })
 
   describe('readSourceGuardFacts', () => {
@@ -323,6 +392,33 @@ describe('source guard — configured but unmounted (rclone.2)', () => {
       const facts = await readSourceGuardFacts(mock, '/nonexistent/fstab', ['/srv/link'])
       assert.equal(facts.realpaths.get('/srv/link'), '/tank/media/x')
       assert.equal(unmountedMountFor('/srv/link', facts)?.source, 'tank/media')
+    })
+
+    it('resolves every path concurrently: 20 x 100 ms finishes well under 1 s, the map equal to the one-at-a-time answer', async () => {
+      const links = Array.from({ length: 10 }, (_, i) => `/srv/link${i}`)
+      const plain = Array.from({ length: 10 }, (_, i) => `/srv/plain${i}`)
+      const real: Record<string, string> = {}
+      for (const p of links)
+        real[p] = p.replace('/srv/link', '/tank/link') // a symlink that resolves elsewhere
+      const exec = {
+        exec: async (command: string, args: string[]): Promise<ExecResult> => {
+          if (command === '/usr/bin/findmnt')
+            return { stdout: findmnt(['/']), stderr: '', exitCode: 0 }
+          if (command === '/usr/sbin/zfs')
+            return { stdout: '', stderr: '', exitCode: 0 }
+          assert.ok(command === '/usr/bin/timeout' && args.includes('/usr/bin/realpath'), `unexpected read: ${command}`)
+          await new Promise(resolve => setTimeout(resolve, 100))
+          const p = args.at(-1)
+          assert.ok(p !== undefined)
+          return { stdout: `${real[p] ?? p}\n`, stderr: '', exitCode: 0 }
+        },
+      } as unknown as CommandExecutor
+      const started = Date.now()
+      const facts = await readSourceGuardFacts(exec, '/nonexistent/fstab', [...links, ...plain])
+      const elapsed = Date.now() - started
+      assert.ok(elapsed < 1_000, `20 realpaths at 100 ms each took ${elapsed} ms — they ran in sequence`)
+      // Only the paths whose real form differs are kept; the plain ones are absent.
+      assert.deepEqual(facts.realpaths, new Map(Object.entries(real)))
     })
 
     it('a failed `zfs list` sets zfsFactsUnavailable (never a silent "no ZFS facts")', async () => {

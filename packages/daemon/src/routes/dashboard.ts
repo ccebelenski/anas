@@ -54,7 +54,7 @@ import { mdadmConf } from '../services/mdadm-conf-owner.js'
 import { collectMountWarnings } from '../services/mounts.js'
 import { buildReplicationWarnings, deriveTaskStatus, driftUnreadTasks, readAllTasksChecked } from '../services/replication-units.js'
 import { restoreJobsOf } from '../services/restore-mark.js'
-import { probeSharePaths } from '../services/share-path.js'
+import { checkSharePaths, isSambaTemplatedPath, notMountedSentence } from '../services/share-path.js'
 import { smbConfFile } from '../services/smb-conf-file.js'
 import { collectScheduleWarnings } from '../services/snapshot-schedule-units.js'
 import { collectDiskInventory } from './disks.js'
@@ -396,12 +396,25 @@ export async function dashboardRoutes(
     // answers '' for absent and throws for everything else).
     const brief: ShareStatusBrief = { smbCount: null, nfsCount: null }
     const warnings: DashboardWarning[] = []
+    // cr5.sp: the mount facts are read once per section read; when they could
+    // not be read at all, the section says it ONCE instead of once per share.
+    let factsUnreadableSaid = false
+    const noteFactsUnreadable = (what: string | null): void => {
+      if (what === null || factsUnreadableSaid)
+        return
+      factsUnreadableSaid = true
+      incomplete(`whether share paths are on their storage could not be checked (${what})`)
+    }
     try {
       const smbShares = parseSmbConf(await smbConfFile.readAbsentAsEmpty(smbConfPath)).shares
       brief.smbCount = smbShares.length
-      const probes = await probeSharePaths(exec, smbShares.map(s => s.path))
-      for (const share of smbShares)
+      // cr3.shares L6 / review shares 12: a path with a Samba `%` macro names
+      // no one directory — never probed, and never a false "missing path" card.
+      const checked = smbShares.filter(s => !isSambaTemplatedPath(s.path))
+      const { probes, mountFactsUnreadable } = await checkSharePaths(exec, fstabPath, checked.map(s => s.path))
+      for (const share of checked)
         warnings.push(...sharePathWarnings('smb', share.name, share.path, probes.get(share.path)!))
+      noteFactsUnreadable(mountFactsUnreadable)
     }
     catch (err: unknown) {
       // The owner's reason alone: its whole sentence would repeat "could not be read" inside this one.
@@ -411,9 +424,10 @@ export async function dashboardRoutes(
     try {
       const exports = parseExports(await exportsFile.readAbsentAsEmpty(exportsPath))
       brief.nfsCount = exports.length
-      const probes = await probeSharePaths(exec, exports.map(e => e.path))
+      const { probes, mountFactsUnreadable } = await checkSharePaths(exec, fstabPath, exports.map(e => e.path))
       for (const exp of exports)
         warnings.push(...sharePathWarnings('nfs', exp.path, exp.path, probes.get(exp.path)!))
+      noteFactsUnreadable(mountFactsUnreadable)
     }
     catch (err: unknown) {
       // The owner's reason alone: its whole sentence would repeat "could not be read" inside this one.
@@ -888,11 +902,13 @@ export function buildAbandonedWarnings(children: AbandonedChild[]): DashboardWar
 }
 
 /**
- * The dashboard card for one share's path check (2.5, cr.35). A missing path
- * is a stale definition; a path that does not answer is a hung mount under a
- * live share — clients cannot use it either, and before cr.35 the check that
- * found it froze the whole daemon; an unreadable path is named with what stat
- * said. A path that exists adds nothing.
+ * The dashboard card for one share's path check (2.5, cr.35, cr5.sp). A
+ * missing path is a stale definition; a path that does not answer is a hung
+ * mount under a live share — clients cannot use it either, and before cr.35
+ * the check that found it froze the whole daemon; a path on storage that is
+ * not mounted is served the directory below the mountpoint (cr5.sp); an
+ * unreadable path is named with what stat said. A path that exists adds
+ * nothing.
  */
 export function sharePathWarnings(protocol: 'smb' | 'nfs', ref: string, path: string, probe: SharePathProbe): DashboardWarning[] {
   const what = protocol === 'smb' ? `SMB share '${ref}'` : `NFS export ${path}`
@@ -913,7 +929,20 @@ export function sharePathWarnings(protocol: 'smb' | 'nfs', ref: string, path: st
         message: `${what}: the path ${path} is not answering (${probe.detail ?? 'no answer'}) — the storage under it, usually an NFS or CIFS mount, is hung, and clients cannot use the share either`,
         ref,
       }]
+    case 'not-mounted':
+      return [{
+        level: 'warning',
+        category: 'share',
+        message: `${what}: ${notMountedSentence(path, probe.mount!)}`,
+        ref,
+      }]
     case 'unreadable':
+      // cr5.sp: the mount facts could not decide the path — either a whole
+      // fact read failed, or `zfs list` failed and the path below a live ZFS
+      // mount could not be proved. Either way the section says it ONCE
+      // (checkSharePaths hands back the reason), never one card per share.
+      if (probe.cause === 'mount-facts')
+        return []
       return [{
         level: 'warning',
         category: 'share',

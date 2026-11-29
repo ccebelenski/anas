@@ -29,9 +29,13 @@ export type SmbConnection = z.infer<typeof SmbConnection>
  *                   guess either way: the path may exist;
  * - `unreadable`    the stat answered with another error (EACCES, EIO,
  *                   ESTALE): the path is there in some form but unusable or
- *                   unverifiable.
+ *                   unverifiable;
+ * - `not-mounted`   the path answered, but it sits on a mount the system is
+ *                   configured to have (an /etc/fstab line or a ZFS dataset)
+ *                   and does not have right now — the directory below the
+ *                   mountpoint is what clients are served.
  */
-export const SharePathState = z.enum(['exists', 'missing', 'not-answering', 'unreadable'])
+export const SharePathState = z.enum(['exists', 'missing', 'not-answering', 'unreadable', 'not-mounted'])
 export type SharePathState = z.infer<typeof SharePathState>
 
 // ---------------------------------------------------------------------------
@@ -122,8 +126,10 @@ export const SmbShare = z.object({
    * compatibility and is set only for `exists` (true) and `missing` (false).
    */
   pathExists: z.boolean().optional(),
-  /** The read-time path check, all four outcomes (cr.35). Absent from an old daemon. */
+  /** The read-time path check, all outcomes (cr.35, cr5.sp). Absent from an old daemon. */
   pathState: SharePathState.optional(),
+  /** The sentence for `not-mounted`, and for `unreadable` when the mount facts failed; absent otherwise. */
+  pathDetail: z.string().optional(),
   /**
    * cr3.shares (INVENTED-STATE-M6): the share's live client connections, from
    * ONE `smbstatus` read for the whole list. `null` = smbstatus could not be
@@ -355,8 +361,10 @@ export const NfsExport = z.object({
    * compatibility and is set only for `exists` (true) and `missing` (false).
    */
   pathExists: z.boolean().optional(),
-  /** The read-time path check, all four outcomes (cr.35). Absent from an old daemon. */
+  /** The read-time path check, all outcomes (cr.35, cr5.sp). Absent from an old daemon. */
   pathState: SharePathState.optional(),
+  /** The sentence for `not-mounted`, and for `unreadable` when the mount facts failed; absent otherwise. */
+  pathDetail: z.string().optional(),
   /**
    * What a read of /etc/exports noticed beyond the export itself (cr4.conf
    * D-2): today only that the path is on more than one line, with the line

@@ -978,7 +978,7 @@ export function createServer(opts?: ServerOptions) {
   // (Epic 4.4) and warn on destroy — same paths the share routes edit.
   server.register(datasetRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, smbConfPath, exportsPath, transport, iscsiPaths, accessService, systemdDir, membersFile })
   server.register(smbShareRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, smbConfPath, fstabPath, systemdDir, accessService, mdadmConfPath })
-  server.register(nfsExportRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, exportsPath, accessService })
+  server.register(nfsExportRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, exportsPath, fstabPath, accessService })
   server.register(shareIdentityRoutes, {
     prefix: '/v1',
     executor,
