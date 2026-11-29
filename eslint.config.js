@@ -8,6 +8,7 @@ export default antfu({
     'docs/**',
     // Captured command output — verbatim fixtures, never reformat
     'packages/daemon/src/fixtures/**/*.json',
+    'packaging/test/fixtures/**/*.json',
     // Self-heal suite run artifacts pulled back from the node (gitignored, and
     // written by the suite — running it must not turn the lint red)
     'test/self-heal/suite/out/**',

@@ -37,6 +37,12 @@ ANAS_ENV_FILE="${ANAS_ENV_FILE:-/etc/default/anas}"
 DEFAULT_PORT=3000
 SS_BIN="${SS_BIN:-ss}"
 SYSTEMCTL_BIN="${SYSTEMCTL_BIN:-systemctl}"
+# The daemon's Unix socket and the binary the jobs check talks to it with
+# (inst.jobs). Indirected like ss/systemctl so the check is unit-testable; the
+# default socket is the one both units pin (systemd/anasd.service,
+# systemd/anas.service), and curl ships on every PVE node.
+CURL_BIN="${CURL_BIN:-curl}"
+ANASD_SOCKET="${ANASD_SOCKET:-/run/anas/anasd.sock}"
 # The two `attr` binaries the preflight probes and the install step checks
 # (cr3.lunrestore.filemark): the exact paths the daemon executes
 # (services/restore-mark.ts), never whatever PATH finds (review S2); indirected
@@ -54,6 +60,10 @@ HEALTH_PORT="${HEALTH_PORT:-}"
 INSTALL_DEPS=0
 ASSUME_YES=0
 FORCE=0
+# inst.jobs (operator ruling 2026-11-29): go ahead while the daemon has jobs
+# running or waiting — they are ended where they are. The check still runs and
+# its answer is printed as a warning. NOT implied by --yes or --force.
+INTERRUPT_JOBS=0
 
 MIN_NODE_MAJOR=20
 MIN_ZFS="2.2"
@@ -126,6 +136,7 @@ Options:
                    already holds ${DEFAULT_PORT}. An existing configured port is
                    preserved across upgrades unless --port is given.
   --force          Skip the ZFS >= ${MIN_ZFS} version gate (ANAS needs 'zpool -j').
+  --interrupt-jobs Restart the ANAS daemon even while jobs are running or waiting (they are ended where they are).
   -h, --help       Show this help.
 EOF
 }
@@ -136,6 +147,7 @@ while [ "$#" -gt 0 ]; do
     --install-deps) INSTALL_DEPS=1 ;;
     --yes|-y)       ASSUME_YES=1 ;;
     --force)        FORCE=1 ;;
+    --interrupt-jobs) INTERRUPT_JOBS=1 ;;
     --prefix)       shift; [ "$#" -gt 0 ] || { err "--prefix needs an argument"; exit 2; }; PREFIX="$1" ;;
     --prefix=*)     PREFIX="${1#*=}" ;;
     --port)         shift; [ "$#" -gt 0 ] || { err "--port needs an argument"; exit 2; }; PORT_FLAG="$1" ;;
@@ -412,6 +424,172 @@ prefix_kind() {
   echo foreign
 }
 
+# jobs_in_flight — does the ANAS daemon have jobs in flight? ONE reader of
+# this fact (inst.jobs, operator ruling 2026-11-29); install.sh and
+# uninstall.sh carry this function word for word, the precedent being
+# prefix_kind: the two scripts ship as separate files. "In flight" = any
+# status that is not completed, failed or cancelled; every operation counts,
+# read jobs included.
+#
+# Three answers, like port_listening: a check that could not run never says
+# "none".
+#   return 0  none — the daemon is not active (no daemon, no jobs), or it
+#             answered and no job is in flight.
+#   return 1  some — JOBS_IN_FLIGHT_COUNT is the number and
+#             JOBS_IN_FLIGHT_LIST one line per job, `<operation> (<status>)`,
+#             running ones first.
+#   return 2  could not check — JOBS_IN_FLIGHT_WHY says what failed in a few
+#             words: systemctl missing, systemctl's is-active exiting with a
+#             status that is neither active (0) nor systemd's own none (3 not
+#             active, 4 no such unit) — 1 is "cannot reach the manager" —,
+#             the socket file missing, curl and its exit status, the reply
+#             not the expected JSON, no node to read it with, or that node
+#             failing with an exit status of its own.
+#
+# JOBS_IN_FLIGHT_DAEMON says what the check learned about the daemon itself:
+# `running` once is-active answers 0, `unknown` when systemctl is missing or
+# answered with neither 0, 3 nor 4 (the refusal then speaks for that case),
+# and empty when the daemon was seen not active.
+jobs_in_flight() {
+  JOBS_IN_FLIGHT_COUNT=0
+  JOBS_IN_FLIGHT_LIST=""
+  JOBS_IN_FLIGHT_WHY=""
+  JOBS_IN_FLIGHT_DAEMON=""
+
+  # A missing systemctl means the check did not run: answer 2, never "none"
+  # (the missing-ss rule). The exit status of a systemctl that RUNS decides
+  # the rest: 0 is active, keep going to the socket; 3 and 4 are the honest
+  # none (3 is systemd's "not active", 4 "no such unit") — a stopped or
+  # never-installed daemon holds no jobs in memory; ANY OTHER status means
+  # the check did not run, above all 1, which is what systemctl answers when
+  # it cannot reach the manager at all ("Failed to connect to bus"), and that
+  # is answer 2, never "none".
+  command -v "${SYSTEMCTL_BIN}" >/dev/null 2>&1 \
+    || { JOBS_IN_FLIGHT_DAEMON=unknown; JOBS_IN_FLIGHT_WHY="${SYSTEMCTL_BIN} not found"; return 2; }
+  local arc=0
+  "${SYSTEMCTL_BIN}" is-active --quiet anasd 2>/dev/null || arc=$?
+  case "${arc}" in
+    0) JOBS_IN_FLIGHT_DAEMON=running ;;
+    3|4) return 0 ;;
+    *)
+      JOBS_IN_FLIGHT_DAEMON=unknown
+      JOBS_IN_FLIGHT_WHY="${SYSTEMCTL_BIN} is-active exited ${arc}"
+      return 2 ;;
+  esac
+
+  # Active daemon, no socket to ask: could not check. The socket is the
+  # daemon's own; its absence while the unit is active is a daemon that is
+  # dying or never came up — which is exactly what an operator must look at.
+  if [ ! -S "${ANASD_SOCKET}" ]; then
+    JOBS_IN_FLIGHT_WHY="the socket file ${ANASD_SOCKET} is missing"
+    return 2
+  fi
+
+  # The exit status is kept, not swallowed (the `|| rc=$?` shield, as in
+  # port_listening): curl failing is the third answer, not "no jobs".
+  local body rc=0
+  body="$("${CURL_BIN}" -s --max-time 5 --unix-socket "${ANASD_SOCKET}" \
+    'http://localhost/v1/jobs' 2>/dev/null)" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    JOBS_IN_FLIGHT_WHY="${CURL_BIN} exited ${rc}"
+    return 2
+  fi
+
+  if ! command -v "${NODE_BIN}" >/dev/null 2>&1; then
+    JOBS_IN_FLIGHT_WHY="no ${NODE_BIN} to read the reply with"
+    return 2
+  fi
+
+  # The parser is a pure function of stdin: the in-flight count on the first
+  # line, then one `<operation> (<status>)` line per job, running first and
+  # the others in reply order. In flight = every status that is NOT completed,
+  # failed or cancelled — a status the installer has never heard of counts as
+  # in flight (fail closed; only the three endings are trusted as finished).
+  # Anything that cannot be classified — an error envelope, an empty body,
+  # broken JSON, a data that is not an array, an entry that is not an object
+  # with a string status, an in-flight job without a string operation — exits
+  # 3: could not check, never none. A node big enough to run a daemon has
+  # /usr/bin/node; NODE_BIN is the test hook.
+  local parsed prc=0
+  parsed="$(printf '%s' "${body}" | "${NODE_BIN}" -e '
+let s = "";
+process.stdin.on("data", (d) => { s += d; });
+process.stdin.on("end", () => {
+  let j;
+  try { j = JSON.parse(s); } catch (e) { process.exit(3); }
+  if (!j || typeof j !== "object" || !Array.isArray(j.data)) process.exit(3);
+  if (j.data.some((x) => !x || typeof x !== "object" || typeof x.status !== "string")) process.exit(3);
+  const f = j.data.filter((x) => x.status !== "completed" && x.status !== "failed" && x.status !== "cancelled");
+  if (f.some((x) => typeof x.operation !== "string")) process.exit(3);
+  const l = (x) => x.operation + " (" + x.status + ")";
+  const o = f.filter((x) => x.status === "running").map(l)
+    .concat(f.filter((x) => x.status !== "running").map(l));
+  process.stdout.write(f.length + "\n" + (o.length ? o.join("\n") + "\n" : ""));
+});
+' 2>/dev/null)" || prc=$?
+  if [ "${prc}" -ne 0 ]; then
+    # 3 is the parser's own refusal (the body is not what was promised). Any
+    # OTHER status is the reader itself failing — crashed, signalled, or too
+    # old to parse the script — and must name itself, not blame the reply.
+    if [ "${prc}" -eq 3 ]; then
+      JOBS_IN_FLIGHT_WHY="the reply was not the expected JSON"
+    else
+      JOBS_IN_FLIGHT_WHY="${NODE_BIN} failed reading the reply (exit ${prc})"
+    fi
+    return 2
+  fi
+
+  local n="${parsed%%$'\n'*}"
+  case "${n}" in
+    ''|*[!0-9]*)
+      JOBS_IN_FLIGHT_WHY="the reply was not the expected JSON"
+      return 2 ;;
+  esac
+  if [ "${n}" -eq 0 ]; then
+    return 0
+  fi
+  JOBS_IN_FLIGHT_COUNT="${n}"
+  JOBS_IN_FLIGHT_LIST="${parsed#*$'\n'}"
+  JOBS_IN_FLIGHT_LIST="${JOBS_IN_FLIGHT_LIST%$'\n'}"
+  return 1
+}
+
+# The refusal's sentence (S-some / S-cannot) for the answer jobs_in_flight
+# just gave: arg 1 is that answer (1 "some", 2 "could not check"); the
+# optional arg 2 prefixes the tail sentence — the six-space indent the
+# multi-line preflight entries use, which the caller passes only from
+# preflight. Printed to stdout; the caller files it as a preflight FATAL
+# entry or prints it through err.
+# S-cannot splits on JOBS_IN_FLIGHT_DAEMON: a daemon known to run is named as
+# running; an unknown one says whether it runs could not be checked.
+# The list lines carry the six-space indent the multi-line preflight entries
+# use (see the comment above release_incomplete_message).
+jobs_refusal_message() {
+  if [ "${1}" -eq 1 ]; then
+    printf 'ANAS has %s job(s) running or waiting:\n' "${JOBS_IN_FLIGHT_COUNT}"
+    printf '%s\n' "${JOBS_IN_FLIGHT_LIST}" | sed 's/^/      /'
+    printf '%sUpgrading restarts the ANAS daemon, which ends a running job where it is and drops a waiting one. Wait for them to finish or cancel them, then run this again; or pass --interrupt-jobs to go ahead.\n' "${2:-}"
+  elif [ "${JOBS_IN_FLIGHT_DAEMON}" = unknown ]; then
+    # The check never learned whether the daemon runs (systemctl missing, or
+    # exited with a status that answers nothing), so the sentence cannot
+    # claim it does — and `systemctl status` is exactly what cannot answer.
+    printf 'Whether the ANAS daemon is running could not be checked (%s), so it is not known what a restart would interrupt. Run this again once systemctl answers; or pass --interrupt-jobs to go ahead.' "${JOBS_IN_FLIGHT_WHY}"
+  else
+    printf 'The ANAS daemon is running but its jobs could not be read (%s), so it is not known what a restart would interrupt. Check `systemctl status anasd`, then run this again; or pass --interrupt-jobs to go ahead.' "${JOBS_IN_FLIGHT_WHY}"
+  fi
+}
+
+# The warning --interrupt-jobs prints in place of the refusal (S-warn), for
+# the answer jobs_in_flight just gave. Printed to stdout; the caller sends it
+# through warn.
+jobs_interrupt_warning() {
+  if [ "${1}" -eq 1 ]; then
+    printf -- '--interrupt-jobs: %s job(s) will be ended by the daemon restart.' "${JOBS_IN_FLIGHT_COUNT}"
+  else
+    printf -- "--interrupt-jobs: the daemon's jobs could not be read (%s); going ahead." "${JOBS_IN_FLIGHT_WHY}"
+  fi
+}
+
 phase0_preflight() {
   log "Preflight checks (no changes will be made)..."
 
@@ -661,6 +839,19 @@ phase0_preflight() {
   # routine (Phase 1 stops it before the copy), not a warning.
   if port_listening "${HEALTH_PORT}" && ours_on_port "${HEALTH_PORT}"; then
     info "existing ANAS gateway is listening on :${HEALTH_PORT} — it will be stopped and upgraded"
+  fi
+
+  # Jobs in flight (inst.jobs): phase 1 stops the daemon, which ends a running
+  # job where it is and drops a waiting one. Refuse before the first change
+  # unless --interrupt-jobs is given; --yes and --force do NOT imply the flag.
+  # The check runs either way — with the flag, its answer is a warning instead
+  # of a FATAL entry. A check that could not run refuses too (answer 2).
+  local jobs_rc=0
+  jobs_in_flight || jobs_rc=$?
+  if [ "${jobs_rc}" -ne 0 ] && [ "${INTERRUPT_JOBS}" -eq 1 ]; then
+    warn "$(jobs_interrupt_warning "${jobs_rc}")"
+  elif [ "${jobs_rc}" -ne 0 ]; then
+    FATAL+=("$(jobs_refusal_message "${jobs_rc}" '      ')")
   fi
 
   # Every path phase 1 writes outside the prefix is a file, a link to one, or
@@ -1490,6 +1681,30 @@ sweep_stale_tpl_backup() {
 }
 
 phase1_install() {
+  # inst.jobs: ask AGAIN here. Dependency installs (phase0b) can run for
+  # minutes between preflight and this point, and a job can start in that
+  # window. Nothing of ANAS has been touched yet — save_prior_state and the
+  # rollback trap are below — so this is a clean exit before the first
+  # change, not a rollback, and it says nothing about one. With
+  # --interrupt-jobs the answer of THIS check is a warning HERE too: the
+  # preflight warned about what it saw then, and a job that started in this
+  # window was not part of that answer.
+  local jobs_rc=0
+  jobs_in_flight || jobs_rc=$?
+  if [ "${jobs_rc}" -ne 0 ]; then
+    if [ "${INTERRUPT_JOBS}" -eq 1 ]; then
+      warn "$(jobs_interrupt_warning "${jobs_rc}")"
+    else
+      if [ "${jobs_rc}" -eq 1 ]; then
+        err "stopped before changing ANAS — a job started since the first check:"
+      else
+        err "stopped before changing ANAS:"
+      fi
+      err "$(jobs_refusal_message "${jobs_rc}")"
+      exit 1
+    fi
+  fi
+
   # Read what a rollback must restore BEFORE the trap arms and before the
   # first act (CORE-M2).
   save_prior_state

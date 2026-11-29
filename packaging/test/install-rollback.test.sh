@@ -43,6 +43,18 @@ done
 export PATH="${WORK}/bin:${PATH}"
 [ "$(command -v systemctl)" = "${WORK}/bin/systemctl" ] || { echo "FATAL: systemctl stub not first on PATH" >&2; exit 1; }
 
+# inst.jobs: phase 1 now asks the daemon about its jobs before its first act,
+# and a check that could not run refuses (fail closed). These scenarios model
+# a node whose daemon is RUNNING, so they must answer: a real (bound,
+# listener-less) socket file plus a curl that answers the empty job list — the
+# idle daemon. Off PATH on purpose: the health check's own raw `curl` stays
+# exactly as the scenarios below expect it.
+printf '#!/bin/sh\nprintf '"'"'{"data":[]}\n'"'"'\nexit 0\n' > "${WORK}/curl-jobs"
+chmod +x "${WORK}/curl-jobs"
+python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "${WORK}/anasd.sock" \
+  || { echo "FATAL: could not create the fake jobs socket" >&2; exit 1; }
+export ANASD_SOCKET="${WORK}/anasd.sock" CURL_BIN="${WORK}/curl-jobs"
+
 # A tree standing in for the node, and a fake app/ whose integration scripts
 # only print.
 new_tree() {
@@ -75,7 +87,11 @@ run_phase1() {
     systemctl() {
       printf '%s\n' "$*" >> "${t}/systemctl.log"
       case "$1" in
-        is-enabled|is-active) [ "${state}" = "enabled" ] ;;
+        is-enabled) [ "${state}" = "enabled" ] ;;
+        # is-active answers 3 when the unit is not active: that is what real
+        # systemd answers, and jobs_in_flight (inst.jobs review D1) reads any
+        # OTHER non-zero as "could not reach the manager" and refuses.
+        is-active) [ "${state}" = "enabled" ] || return 3 ;;
         *) return 0 ;;
       esac
     }

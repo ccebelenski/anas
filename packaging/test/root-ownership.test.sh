@@ -104,6 +104,15 @@ printf '%s | entries=%s\n' "\$*" "\$n" >> "${WORK}/chown.log"
 exit 0
 EOF
 chmod +x "${FAKEBIN}/systemctl" "${FAKEBIN}/curl" "${FAKEBIN}/udevadm" "${FAKEBIN}/chown"
+# inst.jobs: phase 1 asks the running daemon about its jobs before its first
+# act (a check that could not run refuses). Model the idle daemon: a real
+# (bound, listener-less) socket plus a curl answering the empty job list, via
+# CURL_BIN only — the health check's raw `curl` above stays what it was.
+printf '#!/bin/sh\nprintf '"'"'{"data":[]}\n'"'"'\nexit 0\n' > "${WORK}/curl-jobs"
+chmod +x "${WORK}/curl-jobs"
+python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "${WORK}/anasd.sock" \
+  || { echo "FATAL: could not create the fake jobs socket" >&2; exit 1; }
+export ANASD_SOCKET="${WORK}/anasd.sock" CURL_BIN="${WORK}/curl-jobs"
 # Every other system tool the installer could reach is a recording stub too
 # (cr3 review: the health-failure path calls journalctl), and the run below
 # refuses to start unless systemctl resolves to the stub.
