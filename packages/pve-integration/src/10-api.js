@@ -251,6 +251,94 @@
         }
     }
 
+    // pollJob's own boxes, ONE at a time (cr5.jw review F1). Ext.Msg is one
+    // singleton: a second alert REPLACES the first and the first call's
+    // callback is never called, so two jobs ending close together lost the
+    // first door's onComplete for ever (no reload, no window close). A box
+    // raised here waits for the one before it; its callback runs once, on its
+    // dismiss. A box something ELSE replaced (a door's own alert) cannot be
+    // dismissed any more: where Ext.Msg can say whether it is showing, a
+    // check once a second runs the callback when the box is gone, so the
+    // door still gets its onComplete (the replaced text is lost; the door is
+    // not left stuck).
+    var boxQueue = [];
+    var boxUp = false;
+    function nextBox() {
+        if (boxUp || !boxQueue.length) { return; }
+        var box = boxQueue.shift();
+        var finished = false;
+        boxUp = true;
+        function finish() {
+            if (finished) { return; }
+            finished = true;
+            boxUp = false;
+            try {
+                if (box.fn) { box.fn(); }
+            } finally {
+                nextBox();
+            }
+        }
+        function watch() {
+            if (finished) { return; }
+            var showing = true;
+            try { showing = Ext.Msg.isVisible(); } catch (e) { showing = true; }
+            if (!showing) { finish(); return; }
+            setTimeout(watch, 1000);
+        }
+        try {
+            Ext.Msg.alert(box.title, box.html, finish);
+        } catch (e) {
+            ANAS.warn(box.plain);
+            finish();
+            return;
+        }
+        if (!finished && typeof Ext.Msg.isVisible === 'function') { setTimeout(watch, 1000); }
+    }
+    // title and html are final (translated, encoded); plain is the console
+    // fallback when no box can be raised; fn (optional) runs once.
+    function queueBox(title, html, plain, fn) {
+        boxQueue.push({ title: title, html: html, plain: plain, fn: fn });
+        nextBox();
+    }
+
+    // A job the daemon COMPLETED (cr5.jw): its result may carry operator
+    // warnings — the ONE place that shows them, so every door gets them and
+    // no door can forget. Order mirrors jobRejected's Ext.Msg-singleton rule:
+    // the success toast is already up (pollJob raised it), the warnings box
+    // follows, and onComplete rides the box's DISMISS callback — the reload a
+    // door does starts only after the operator has read the warnings, and a
+    // reload's own alert cannot bury them. With no warnings this is exactly
+    // today's branch: onComplete at once. If the box cannot be raised the
+    // joined warnings go to the console and onComplete still runs, once.
+    function jobCompleted(opts, job) {
+        function done() {
+            // The box can stay up for as long as the operator likes: a view
+            // that went away meanwhile gets no callback, as a view that goes
+            // away mid-poll gets none.
+            var view = opts.view;
+            if (view && (view.destroyed || view.destroying)) { return; }
+            if (opts.onComplete) { opts.onComplete(job); }
+        }
+        // Two opt-outs, both existing concepts: alerts === false (a dialog
+        // that shows the job's outcome INLINE — ANAS.readJob) shows no box;
+        // warnings === false means the door renders the warnings itself in a
+        // richer way (the backup run's prune/warnings/notices merge).
+        if (opts.alerts === false || opts.warnings === false) {
+            done();
+            return;
+        }
+        var warnings = ANAS.jobWarnings(job);
+        if (!warnings.length) {
+            done();
+            return;
+        }
+        // warningsHtml encodes each item (daemon text can carry
+        // remote-controlled stderr, review M5). Through the queue: one box at
+        // a time, done() once.
+        queueBox(opts.warningsTitle || ANAS.t('Completed with warnings'),
+            ANAS.warningsHtml(warnings), warnings.join(' '), done);
+    }
+
     // Poll one job to its end (cr.45, docs/WAVE3-DESIGN.md §7.2).
     //
     // Cadence: every 0.5 s for the first 5 s, then every 2 s. A job still
@@ -281,6 +369,16 @@
     // (the callbacks still fire, with the same arguments), and
     // `onRunning(job)` fires on every poll that finds the job not yet ended —
     // its progress line is on it.
+    //
+    // cr5.jw, the completion rule: when a `completed` job's result carries
+    // operator warnings (ANAS.jobWarnings), pollJob itself shows them —
+    // every door, whether or not its onComplete remembers to. Order: the
+    // success toast first (as ever), then the box; onComplete fires from the
+    // box's dismiss callback exactly once (the same Ext.Msg-singleton rule
+    // as jobRejected). `warningsTitle` replaces the default 'Completed with
+    // warnings' title with one the DOOR translated; `warnings: false` opts a
+    // door out because it renders them itself, richer (the backup run).
+    // `alerts: false` skips the box too — an inline-outcome dialog.
     ANAS.pollJob = function (node, jobId, opts) {
         var maxMs = opts.maxMs || 15000;
         var view = opts.view;
@@ -341,7 +439,7 @@
                 var status = job && job.status;
                 if (status === 'completed') {
                     if (opts.successMsg) { ANAS.toast(opts.successMsg); }
-                    if (opts.onComplete) { opts.onComplete(job); }
+                    jobCompleted(opts, job);
                     return;
                 }
                 // rclone.5: a job an operator cancelled. Not a failure (no
@@ -360,12 +458,10 @@
                 if (status === 'failed') {
                     var msg = (job && job.error && job.error.message) || ANAS.t('unknown error');
                     if (opts.alerts !== false) {
-                        try {
-                            // Encoded: the job's error is daemon text (review M5).
-                            Ext.Msg.alert(ANAS.t(opts.failTitle || 'Operation failed'), ANAS.enc(msg));
-                        } catch (e) {
-                            ANAS.warn(msg);
-                        }
+                        // Encoded: the job's error is daemon text (review M5).
+                        // Through the queue (cr5.jw): a failure must not
+                        // replace another job's warnings box, nor be replaced.
+                        queueBox(ANAS.t(opts.failTitle || 'Operation failed'), ANAS.enc(msg), msg);
                     }
                     if (opts.onFailed) { opts.onFailed(job); }
                     return;
@@ -570,6 +666,22 @@
             end('onError', ANAS.errText(err), err);
         });
         return handle;
+    };
+
+    // The completed job's operator warnings — the ONE reader of that result
+    // field (cr5.jw). `job.result.warnings` when it is an array, keeping only
+    // its non-empty string items; anything else (absent, null, a string, an
+    // object) means no warnings. Used by the completed branch above, and by
+    // any door that renders the list itself (warnings: false).
+    ANAS.jobWarnings = function (job) {
+        var result = (job && job.result) || {};
+        var warnings = result.warnings;
+        if (!Array.isArray(warnings)) { return []; }
+        var out = [];
+        for (var i = 0; i < warnings.length; i++) {
+            if (typeof warnings[i] === 'string' && warnings[i]) { out.push(warnings[i]); }
+        }
+        return out;
     };
 
     // Server-warnings → HTML bullet list. Single source for the
@@ -1000,7 +1112,8 @@
     // Distinct from runJob/confirmAndRun: the registry 409 is a stale-version
     // conflict, not an X-Anas-Confirm-Code challenge.
     //   o: node, method('post'|'put'|'del'), path, body, view, successMsg,
-    //      failTitle, onComplete, onFailed, onConflict(err), onError(err)
+    //      failTitle, warningsTitle, warnings, onComplete, onFailed,
+    //      onConflict(err), onError(err)
     ANAS.casWrite = function (o) {
         var call;
         if (o.method === 'put') {
@@ -1017,10 +1130,14 @@
                 if (o.onComplete) { o.onComplete(); }
                 return;
             }
+            // The warnings fields ride (cr5.jw): the box is raised by
+            // pollJob, this door needs nothing else forwarded.
             ANAS.pollJob(o.node, job.id, {
                 view: o.view,
                 successMsg: o.successMsg,
                 failTitle: o.failTitle,
+                warningsTitle: o.warningsTitle,
+                warnings: o.warnings,
                 onComplete: function () { if (o.onComplete) { o.onComplete(); } },
                 onFailed: o.onFailed,
             });

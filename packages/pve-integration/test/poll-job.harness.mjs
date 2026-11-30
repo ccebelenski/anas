@@ -44,6 +44,18 @@
  *      alert's dismiss callback — a reload whose own GET fails cannot replace
  *      the refusal in the singleton Ext.Msg before the operator reads it
  *      (cr.48g, D14)
+ *   w1–w9 cr5.jw: a completed job whose result carries operator warnings is
+ *      shown those warnings by pollJob itself — ONE box (the door's own title
+ *      when it gives one), body encoded, the success toast first, and
+ *      onComplete riding the box's dismiss exactly once. Both opt-outs
+ *      (alerts: false, warnings: false), the not-warnings shapes (absent /
+ *      null / [] / a string / an object / empty strings), a box that cannot
+ *      be raised, and the runJob / casWrite submit paths.
+ *   s  static (dialog-contracts style): the four doors that used to raise
+ *      their own warnings box now only pass warningsTitle — no
+ *      warningsHtml / result.warnings left anywhere in their file — and the
+ *      backup run door keeps its richer prune/warnings/notices merge with
+ *      warnings: false.
  */
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -890,6 +902,309 @@ async function main() {
     assert('r9: the orphaned read was cancelled', env.calls.filter(c => c.url.indexOf('/jobs/R/cancel') !== -1).length === 1)
     assert('r9: no callback reached the dead view', rec.names().length === 0)
     assert('r9: and it was never polled', env.jobPolls() === 0)
+  }
+
+  // ======================================================================
+  //  cr5.jw — a completed job's warnings are ALWAYS shown (the ONE place)
+  // ======================================================================
+
+  // A completed job carrying operator sentences on its result — what about
+  // forty daemon operations return, and what 27+ panel doors used to drop.
+  function warned() {
+    return {
+      status: 200,
+      body: {
+        job: {
+          id: 'J', status: 'completed', operation: 'test.op',
+          result: { warnings: ['a <b>', 'c'] },
+        },
+      },
+    }
+  }
+
+  // --- w1: completed with warnings → ONE box (default title, encoded body);
+  //        onComplete NOT before the dismiss, exactly once after, with the
+  //        job (the door's reload waits; Ext.Msg is one singleton) ---------
+  {
+    const env = makeEnv(warned)
+    const seen = []
+    env.ANAS.pollJob('pve1', 'J', {
+      onComplete: function (j) { seen.push(j) },
+    })
+    await env.advanceTo(60000)
+    const box = env.alerts[0] || {}
+    assert('w1: one box with the default title', count(env.alerts) === 1
+      && box.title === 'Completed with warnings')
+    assert('w1: the body is warningsHtml output with each item encoded',
+      box.msg === '<ul><li>a &lt;b&gt;</li><li>c</li></ul>'
+      && !contains(box.msg, '<b>'))
+    assert('w1: onComplete NOT called while the box is up', seen.length === 0)
+    assert('w1: the box carries a dismiss callback', env.dismissLast() === true)
+    assert('w1: onComplete once on dismiss, with the completed job',
+      seen.length === 1 && !!seen[0] && seen[0].status === 'completed')
+  }
+
+  // --- w1b: the view went away while the box was up → no callback on the
+  //         dismiss (the same silence as a view gone mid-poll, case g) -----
+  {
+    const env = makeEnv(warned)
+    const view = { destroyed: false, destroying: false }
+    let completes = 0
+    env.ANAS.pollJob('pve1', 'J', {
+      view: view,
+      onComplete: function () { completes++ },
+    })
+    await env.advanceTo(60000)
+    assert('w1b: the box is up', count(env.alerts) === 1)
+    view.destroyed = true
+    env.dismissLast()
+    assert('w1b: a view gone before the dismiss gets no onComplete', completes === 0)
+  }
+
+  // --- w1c (review F1): Ext.Msg is ONE box. Two jobs end with warnings while
+  //         the first box is up: the second box WAITS, and each door's
+  //         onComplete runs once, in order, on its own dismiss. The stub here
+  //         is the singleton: only the current box and its callback exist ----
+  {
+    const env = makeEnv(warned)
+    let box = null
+    const shown = []
+    env.sandbox.Ext.Msg.alert = function (title, msg, fn) { box = { title: title, fn: fn }; shown.push(title) }
+    const order = []
+    env.ANAS.pollJob('pve1', 'A', { warningsTitle: 'Job A', onComplete: function () { order.push('A') } })
+    env.ANAS.pollJob('pve1', 'B', { warningsTitle: 'Job B', onComplete: function () { order.push('B') } })
+    await env.advanceTo(60000)
+    assert('w1c: only the first box is up, the second waits', shown.join(',') === 'Job A' && order.length === 0)
+    box.fn('ok')
+    assert('w1c: the first dismiss runs A and raises B', order.join(',') === 'A' && shown.join(',') === 'Job A,Job B')
+    box.fn('ok')
+    assert('w1c: the second dismiss runs B; each exactly once', order.join(',') === 'A,B')
+  }
+
+  // --- w1d (review F1): a job that FAILS while a warnings box is up does not
+  //         replace it; its alert follows the dismiss, its onFailed is not
+  //         delayed -----------------------------------------------------------
+  {
+    const env = makeEnv(function (method, url) {
+      if (url.indexOf('/jobs/A') !== -1) return warned()
+      return { status: 200, body: { job: { id: 'B', status: 'failed', error: { message: 'boom <x>' } } } }
+    })
+    let box = null
+    const shown = []
+    env.sandbox.Ext.Msg.alert = function (title, msg, fn) { box = { title: title, msg: msg, fn: fn }; shown.push(title) }
+    let doneA = 0
+    let failedB = 0
+    env.ANAS.pollJob('pve1', 'A', { warningsTitle: 'Job A', onComplete: function () { doneA++ } })
+    await env.advanceTo(30000)
+    env.ANAS.pollJob('pve1', 'B', { onFailed: function () { failedB++ } })
+    await env.advanceTo(60000)
+    assert('w1d: the warnings box is still the one up', shown.join(',') === 'Job A' && doneA === 0)
+    assert('w1d: the failed door was told at once', failedB === 1)
+    box.fn('ok')
+    assert('w1d: A ran on its dismiss, then the failure is shown, encoded',
+      doneA === 1 && shown.join(',') === 'Job A,Operation failed' && box.msg === 'boom &lt;x&gt;')
+  }
+
+  // --- w1e (review F1): something ELSE replaced the box (a door's own alert).
+  //         Where Ext.Msg can say it is no longer showing, the door still
+  //         gets its onComplete, once -----------------------------------------
+  {
+    const env = makeEnv(warned)
+    let visible = false
+    let ours = null
+    env.sandbox.Ext.Msg.alert = function (title, msg, fn) { visible = true; ours = fn }
+    env.sandbox.Ext.Msg.isVisible = function () { return visible }
+    let completes = 0
+    env.ANAS.pollJob('pve1', 'J', { onComplete: function () { completes++ } })
+    await env.advanceTo(30000)
+    assert('w1e: the box is up, onComplete waits', visible === true && completes === 0)
+    ours = null // a foreign alert took the singleton: our callback is unreachable
+    await env.advanceTo(40000)
+    assert('w1e: while a box still shows, nothing runs', completes === 0)
+    visible = false // the operator dismissed the foreign box
+    await env.advanceTo(45000)
+    assert('w1e: once no box shows, onComplete runs', completes === 1)
+    await env.advanceTo(90000)
+    assert('w1e: and only once', completes === 1)
+  }
+
+  // --- w2: the door's own translated title rides the box --------------------
+  {
+    const env = makeEnv(warned)
+    let completes = 0
+    env.ANAS.pollJob('pve1', 'J', {
+      warningsTitle: 'Volume resized with a warning',
+      onComplete: function () { completes++ },
+    })
+    await env.advanceTo(60000)
+    const box = env.alerts[0] || {}
+    assert('w2: one box with the door title', count(env.alerts) === 1
+      && box.title === 'Volume resized with a warning')
+    env.dismissLast()
+    assert('w2: onComplete once after the dismiss', completes === 1)
+  }
+
+  // --- w3: not-warnings shapes (and none) → no box, onComplete at once -----
+  {
+    const variants = [
+      ['no result at all', { id: 'J', status: 'completed' }],
+      ['result null', { id: 'J', status: 'completed', result: null }],
+      ['warnings absent', { id: 'J', status: 'completed', result: {} }],
+      ['warnings []', { id: 'J', status: 'completed', result: { warnings: [] } }],
+      ['warnings a string', { id: 'J', status: 'completed', result: { warnings: 'text' } }],
+      ['warnings an object', { id: 'J', status: 'completed', result: { warnings: { note: 'x' } } }],
+      ['warnings only empty strings', { id: 'J', status: 'completed', result: { warnings: [''] } }],
+    ]
+    for (const [label, job] of variants) {
+      const env = makeEnv(function () { return { status: 200, body: { job } } })
+      let completes = 0
+      let completeArg = 'none'
+      env.ANAS.pollJob('pve1', 'J', {
+        onComplete: function (j) { completes++; completeArg = j },
+      })
+      await env.advanceTo(60000)
+      assert('w3 (' + label + '): no box', count(env.alerts) === 0)
+      assert('w3 (' + label + '): onComplete at once, as today',
+        completes === 1 && !!completeArg && completeArg.status === 'completed')
+    }
+  }
+
+  // --- w4: alerts: false (an INLINE-outcome dialog: ANAS.readJob, the
+  //        replication remote test) → no box even with warnings --------------
+  {
+    const env = makeEnv(warned)
+    let completes = 0
+    env.ANAS.pollJob('pve1', 'J', {
+      alerts: false,
+      onComplete: function () { completes++ },
+    })
+    await env.advanceTo(60000)
+    assert('w4: alerts:false — no box, onComplete at once',
+      count(env.alerts) === 0 && completes === 1)
+  }
+
+  // --- w5: warnings: false (the door renders them itself, richer — the
+  //        backup run merge) → no box ---------------------------------------
+  {
+    const env = makeEnv(warned)
+    let completes = 0
+    env.ANAS.pollJob('pve1', 'J', {
+      warnings: false,
+      onComplete: function () { completes++ },
+    })
+    await env.advanceTo(60000)
+    assert('w5: warnings:false — no box, onComplete at once',
+      count(env.alerts) === 0 && completes === 1)
+  }
+
+  // --- w6: the box cannot be raised → the warnings go to the console and
+  //        onComplete still runs, exactly once (jobRejected's rule) ---------
+  {
+    const env = makeEnv(warned)
+    env.sandbox.Ext.Msg.alert = function () { throw new Error('no box for you') }
+    let completes = 0
+    env.ANAS.pollJob('pve1', 'J', {
+      onComplete: function () { completes++ },
+    })
+    await env.advanceTo(60000)
+    assert('w6: a box that throws still runs onComplete exactly once', completes === 1)
+  }
+
+  // --- w7: through the REAL runJob (202 → completed poll) the box is raised;
+  //        the success toast is up before it and onComplete waits ------------
+  {
+    const env = makeEnv(function (method) {
+      if (method === 'POST') return { status: 202, body: { job: { id: 'J', status: 'running', operation: 'test.op' } } }
+      return warned()
+    })
+    let completes = 0
+    env.ANAS.runJob({
+      node: 'pve1', method: 'post', path: '/test/op', body: {},
+      successMsg: 'Done',
+      onComplete: function () { completes++ },
+    })
+    await env.advanceTo(60000)
+    assert('w7: runJob raises the box too', count(env.alerts) === 1
+      && env.alerts[0].title === 'Completed with warnings')
+    assert('w7: the success toast is shown alongside', env.toasts.some(function (t) { return contains(t, 'Done') }))
+    assert('w7: onComplete NOT before the dismiss', completes === 0)
+    env.dismissLast()
+    assert('w7: onComplete once after the dismiss', completes === 1)
+  }
+
+  // --- w8: through casWrite the box is raised AND warningsTitle is forwarded
+  //        (casWrite builds a fresh opts object for pollJob — it must carry
+  //        the warnings fields) ----------------------------------------------
+  {
+    const env = makeEnv(function (method) {
+      if (method === 'PUT') return { status: 202, body: { job: { id: 'J', status: 'running', operation: 'test.op' } } }
+      return warned()
+    })
+    let completes = 0
+    env.ANAS.casWrite({
+      node: 'pve1', method: 'put', path: '/test/op', body: {},
+      warningsTitle: 'Removed with a warning',
+      onComplete: function () { completes++ },
+    })
+    await env.advanceTo(60000)
+    assert('w8: casWrite forwards warningsTitle and the box is raised',
+      count(env.alerts) === 1 && env.alerts[0].title === 'Removed with a warning')
+    assert('w8: onComplete NOT before the dismiss', completes === 0)
+    env.dismissLast()
+    assert('w8: onComplete once after the dismiss', completes === 1)
+  }
+
+  // --- w9: the success toast is STILL shown when warnings follow -------------
+  {
+    const env = makeEnv(warned)
+    let completes = 0
+    env.ANAS.pollJob('pve1', 'J', {
+      successMsg: 'Volume resized',
+      onComplete: function () { completes++ },
+    })
+    await env.advanceTo(60000)
+    assert('w9: the success toast is shown when there are warnings',
+      env.toasts.some(function (t) { return contains(t, 'Volume resized') }))
+    assert('w9: and the box follows', count(env.alerts) === 1)
+    env.dismissLast()
+    assert('w9: onComplete once after the dismiss', completes === 1)
+  }
+
+  // --- s: static (dialog-contracts' style) — the doors that used to raise
+  //        their OWN warnings box now hand the title to pollJob and build no
+  //        box; the behaviour is w1–w9's, this proves no door re-derives it --
+  {
+    function fnBody(src, name) {
+      const at = src.indexOf('function ' + name + '(')
+      if (at < 0) { return null }
+      const next = src.indexOf('\n    function ', at)
+      return src.slice(at, next < 0 ? src.length : next)
+    }
+    const doors = [
+      ['60-datasets.js', 'submitVolumeResize', 'Volume resized with a warning'],
+      ['67-mounts.js', 'mountEnableDisable', 'Mount disabled'],
+      ['67-mounts.js', 'runRemoveMount', 'Mount removed'],
+      ['75-iscsi.js', 'submitResizeLun', 'LUN resized with a warning'],
+    ]
+    for (const [file, fn, title] of doors) {
+      const body = fnBody(readFileSync(join(SRC, file), 'utf8'), fn)
+      assert('s: ' + fn + ' exists', body !== null)
+      assert('s: ' + fn + ' passes warningsTitle "' + title + '"',
+        body !== null && contains(body, 'warningsTitle:') && contains(body, '\'' + title + '\''))
+      assert('s: ' + fn + ' builds no box of its own',
+        body !== null && !contains(body, 'warningsHtml') && !contains(body, 'result.warnings'))
+    }
+    for (const f of ['60-datasets.js', '67-mounts.js', '75-iscsi.js']) {
+      assert('s: ' + f + ' calls ANAS.warningsHtml nowhere',
+        !contains(readFileSync(join(SRC, f), 'utf8'), 'warningsHtml'))
+    }
+    const runTask = fnBody(readFileSync(join(SRC, '68-backup.js'), 'utf8'), 'runTaskByName')
+    assert('s: runTaskByName exists', runTask !== null)
+    assert('s: the backup run door opts out of the central box (warnings: false)',
+      runTask !== null && contains(runTask, 'warnings: false'))
+    assert('s: and keeps its richer prune/warnings/notices merge',
+      runTask !== null && contains(runTask, 'warningsHtml')
+      && contains(runTask, 'result.notices') && contains(runTask, 'result.prune'))
   }
 
   if (!failures) {

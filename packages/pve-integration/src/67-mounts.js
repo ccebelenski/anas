@@ -1152,28 +1152,12 @@
             view: grid,
             failTitle: disabling ? 'Disable failed' : 'Enable failed',
             successMsg: (disabling ? t('Disabled') : t('Enabled')) + ' ' + mp,
-            onComplete: function (job) {
-                // cr.69 (b): a disable whose `.automount` unit would not stop
-                // rides the COMPLETED job as a warning (the daemon pushes it
-                // there) — show it like Remove shows its warnings, so the
-                // failed stop reaches the operator and not only the job record.
-                var warnings = [];
-                try {
-                    var result = (job && job.result) || {};
-                    if (isArray(result.warnings)) {
-                        warnings = result.warnings;
-                    }
-                } catch (eRes) {
-                    warnings = [];
-                }
-                if (warnings.length) {
-                    try {
-                        Ext.Msg.alert(disabling ? t('Mount disabled') : t('Mount enabled'),
-                            ANAS.warningsHtml(warnings));
-                    } catch (eMsg) {
-                        ANAS.warn(warnings.join(' '));
-                    }
-                }
+            // cr.69 (b): a disable whose `.automount` unit would not stop
+            // rides the COMPLETED job as a warning (the daemon pushes it
+            // there), so the failed stop reaches the operator and not only
+            // the job record — pollJob shows it (cr5.jw), under this title.
+            warningsTitle: disabling ? t('Mount disabled') : t('Mount enabled'),
+            onComplete: function () {
                 loadMounts(view, node);
                 loadMountDetail(view, node, mp);
             },
@@ -1214,26 +1198,11 @@
             confirmHeadline: true,
             failTitle: 'Remove failed',
             successMsg: t('Removed') + ' ' + mp,
-            onComplete: function (job) {
-                // The mount is gone either way; a directory that could not be
-                // removed (not empty, still held) rides the COMPLETED job as a
-                // warning — same shape as a backup run's warnings.
-                var warnings = [];
-                try {
-                    var result = (job && job.result) || {};
-                    if (isArray(result.warnings)) {
-                        warnings = result.warnings;
-                    }
-                } catch (eRes) {
-                    warnings = [];
-                }
-                if (warnings.length) {
-                    try {
-                        Ext.Msg.alert(t('Mount removed'), ANAS.warningsHtml(warnings));
-                    } catch (eMsg) {
-                        ANAS.warn(warnings.join(' '));
-                    }
-                }
+            // The mount is gone either way; a directory that could not be
+            // removed (not empty, still held) rides the COMPLETED job as a
+            // warning — pollJob shows it (cr5.jw), under this title.
+            warningsTitle: t('Mount removed'),
+            onComplete: function () {
                 loadMounts(view, node);
                 loadMountDetail(view, node, null);
             },

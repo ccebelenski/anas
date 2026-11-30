@@ -256,7 +256,6 @@ function loadUi() {
     errText: e => String((e && e.message) || e),
     errorPanel: m => ({ html: m }),
     tbar: items => ({ xtype: 'toolbar', items }), // real 00-core.js helper
-    warningsHtml: w => String(w),
     // Recorded, not failed, HERE: the negative tests consume the alert they
     // expect. Anything still in captured.alerts at the report is unexpected.
     alertMsg(title, msg) { captured.alerts.push({ title, msg }) },
@@ -554,11 +553,14 @@ check(fullJob && fullJob.body.credentials && fullJob.body.credentials.username =
 check(fullJob && fullJob.body.credentials && fullJob.body.credentials.password === 's3cret', 'the password travels')
 check(fullJob && fullJob.body.credentials && fullJob.body.credentials.domain === 'WORKGROUP', 'the domain rides along')
 
-// ---- 7. DISABLE: the completed job's warnings reach the operator (cr.69 (b)) --
+// ---- 7. DISABLE: the door hands its warnings title to pollJob (cr5.jw) ------
 //
 // A disable whose `.automount` unit would not stop carries that failure in the
-// COMPLETED job's result.warnings (daemon routes/mounts.ts) — the panel must
-// surface it the way Remove does, and reload either way.
+// COMPLETED job's result.warnings (daemon routes/mounts.ts). The box is
+// pollJob's since cr5.jw — the ONE place, so no door can forget it; this
+// proves the door ASKS for it with the right title, and that its own onComplete
+// only reloads. The box itself (encoded body, onComplete riding the dismiss,
+// the two opt-outs) is proven by poll-job.harness w1-w9.
 
 function fireDisable() {
   const view = makeView()
@@ -581,14 +583,20 @@ check(
   `the Disable job posts the state action (got ${JSON.stringify(disableOpts && disableOpts.path)})`,
 )
 check(typeof (disableOpts && disableOpts.onComplete) === 'function', 'the disable opts carry an onComplete')
+check(
+  disableOpts && disableOpts.warningsTitle === 'Mount disabled',
+  `the disable door hands pollJob its warnings title (got ${JSON.stringify(disableOpts && disableOpts.warningsTitle)})`,
+)
 
-// The job COMPLETED carrying the daemon's warning (the failed automount stop).
+// The job COMPLETED carrying the daemon's warning (the failed automount stop):
+// the door builds NO box of its own anymore — pollJob shows the warnings —
+// and the reload still runs.
 disableOpts.onComplete({ result: { warnings: ['Could not stop the automount unit — x-anas-automount… (exit 5)'] } })
 await flush()
-check(captured.msgAlerts.length === 1, `the warnings-bearing job fires exactly one alert (got ${captured.msgAlerts.length})`)
-const wa = captured.msgAlerts[0]
-check(wa && wa.title === 'Mount disabled', `the alert is titled for the case (got ${JSON.stringify(wa && wa.title)})`)
-check(wa && String(wa.msg).indexOf('Could not stop the automount unit') !== -1, `the alert body carries the warning text (got ${JSON.stringify(wa && wa.msg)})`)
+check(
+  captured.msgAlerts.length === 0,
+  `the door raises no alert itself — pollJob owns the box (got ${JSON.stringify(captured.msgAlerts)})`,
+)
 check(
   captured.gets.includes('/mounts') && captured.gets.includes(`/mounts/${encodeURIComponent(MOUNTPOINT)}`),
   `the warning-bearing disable still reloads grid and detail (got ${JSON.stringify(captured.gets)})`,
@@ -596,6 +604,10 @@ check(
 
 // A completed job with NO warnings: no alert at all, the reloads still run.
 const disableOpts2 = fireDisable()
+check(
+  disableOpts2 && disableOpts2.warningsTitle === 'Mount disabled',
+  `every disable asks for the title (got ${JSON.stringify(disableOpts2 && disableOpts2.warningsTitle)})`,
+)
 disableOpts2.onComplete({ result: {} })
 await flush()
 check(captured.msgAlerts.length === 0, `a warnings-free job fires no alert (got ${JSON.stringify(captured.msgAlerts)})`)

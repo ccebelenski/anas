@@ -4921,6 +4921,10 @@
             view: grid,
             maxMs: 600000, // a real backup can run for minutes — don't announce "still running" (maxMs) before then; the poll keeps going regardless
             failTitle: 'Run failed',
+            // cr5.jw: this door merges prune, warnings and notices into ONE
+            // message (and toasts that line itself — no successMsg), richer
+            // than the standard box, so it renders them and opts out.
+            warnings: false,
             onComplete: function (job) {
                 // Retention (16.11): the prune counts ride the job result, and a
                 // prune that failed AFTER a good backup comes back as a warning

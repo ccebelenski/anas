@@ -19,6 +19,8 @@ Node "pve1"
 
 **Interaction model:** PVE-native. Grids with toolbars for collection views; double-click / button → `Ext.window.Window` for details and actions; `Proxmox.window.Edit` subclasses for mutations (they already handle 4xx display, loading masks, and submit flow); confirmation flows use the 409 + `X-Anas-Confirm-Code` API contract. Long operations submit a job and surface progress the way PVE tasks do.
 
+**A finished job's warnings (cr5.jw):** one place ends a followed job, `ANAS.pollJob` in `10-api.js`, and it shows the job's `result.warnings` in a box after the success toast. The door's `onComplete` runs once, when the operator dismisses that box. The follower's boxes (warnings, a failed job's error) show one at a time, in order, so no box replaces another. A door passes `warningsTitle` to name the box; it never builds its own. Two opt-outs exist: `alerts: false` for a dialog that shows the outcome inline, and `warnings: false` for the backup-run door, which merges warnings with its own prune and notice lines.
+
 **"Not installed" check (the Ceph pattern):** before rendering, panels probe the gateway (`GET /api/nodes/<node>/v1/health` through the local gateway). Connection refused / probe failure renders a friendly "ANAS is not installed on this node" panel with install instructions — we cannot auto-install like Ceph (we don't ship through PVE's packaging), so the panel shows the release-tarball path (`tar xzf anas-<version>.tar.gz && cd anas-<version> && ./install.sh`) instead of a wizard.
 
 **Code layout:** the panels live in `packages/pve-integration/` alongside the injection loader — plain ES5 ExtJS (matching PVE's bundle), split into per-view files concatenated to `anas.js` by the installer. No build step, no framework dependencies.
