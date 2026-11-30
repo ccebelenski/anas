@@ -1,0 +1,10 @@
+===== CASE K (real ANAS pool gtexpand on the stunt node, kernel 7.0.14-pve, mdadm 4.4): the hot-unplugged incoming disk RETURNS (its slice still carries this array's superblock). State found after the disk was re-attached and an ANAS Resume ran (ANAS issued no --replace because the slice was already listed (R)):
+  md127/dev-sdb1: in_sync
+  md127/dev-sdc1: in_sync
+  md127/dev-sdd1: spare,replacement
+--- try 1: mdadm --replace outgoing --with the listed (S)(R) slice: mdadm: Marked /dev/sdb1 (device 0 in /dev/md127) for replacement
+mdadm: Marked /dev/sdd1 in /dev/md127 as replacement for device 0
+rc=0
+  md127/dev-sdb1: in_sync,want_replacement
+  md127/dev-sdc1: in_sync
+  md127/dev-sdd1: spare,replacement

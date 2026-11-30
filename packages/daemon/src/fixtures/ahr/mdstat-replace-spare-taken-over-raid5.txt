@@ -1,0 +1,4 @@
+md127 : active raid5 dm-3[4](F) dm-4[3](R) dm-2[2] dm-1[1] dm-0[0]
+      815104 blocks super 1.2 level 5, 512k chunk, algorithm 2 [3/3] [UUU]
+      [>....................]  recovery =  2.6% (11136/407552) finish=2.9min speed=2227K/sec
+      

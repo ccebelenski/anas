@@ -1,0 +1,4 @@
+md127 : active raid5 dm-3[4](F) dm-4[3] dm-2[2] dm-1[1] dm-0[0](F)
+      118784 blocks super 1.2 level 5, 512k chunk, algorithm 2 [3/3] [UUU]
+      
+unused devices: <none>

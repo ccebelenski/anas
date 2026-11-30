@@ -1,7 +1,8 @@
 import type { AhrCapacity, AhrExpansionIntent, AhrExpansionPlanResponse, Job } from '@anas/shared'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
@@ -262,6 +263,16 @@ function buildExecutor(opts: { mdstat?: string, driveReplaceOf?: string, retireT
     : new MockExecutor()
   executor.addFixture({ command: '/usr/bin/cat', args: [...MDSTAT_CAT_ARGS], result: { stdout: opts.mdstat ?? MDSTAT_BASE, stderr: '', exitCode: 0 } })
   if (incoming) {
+    // cr5.rp: a live replace reads the outgoing member's md sysfs state before
+    // its `--add`; every member answers `in_sync` (case A's capture, before the replace).
+    const root = mkdtempSync(join(tmpdir(), 'anas-ahr-sys-'))
+    for (const d of DISKS) {
+      for (const p of d.parts) {
+        mkdirSync(join(root, `sys/block/${p.md}/md/dev-${p.name}`), { recursive: true })
+        writeFileSync(join(root, `sys/block/${p.md}/md/dev-${p.name}/state`), 'in_sync\n')
+      }
+    }
+    process.env.ANAS_SELFHEAL_KERNEL_ROOT = root
     // Per-disk trees for the replace path. The incoming disk already carries
     // its band-1 slice, so the partition step is the detect-then-delta no-op
     // it is on a resume and the run reaches the mdadm work under test.
@@ -1386,5 +1397,176 @@ describe('cr.63 L21 — the expand, replace and resume confirms are bound', () =
     assert.deepEqual(AHR_EXPAND_PRESENTATION_ONLY, {})
     assert.deepEqual(AHR_REPLACE_PRESENTATION_ONLY, {})
     assert.deepEqual(AHR_EXPAND_RESUME_PRESENTATION_ONLY, {})
+  })
+})
+
+/**
+ * cr5.rp: Abandon of a guided replace whose incoming disk failed. The replace
+ * job clears what the failed slice leaves when it fails; Abandon clears it too
+ * (a restart, or a cleanup that did not finish, can leave it), before the
+ * intent goes, and keeps the intent when it cannot. md127's member list is the
+ * captured failed shape of case A (fixtures/ahr/mdstat-replace-incoming-failed-raid5.txt)
+ * on tank's devices: dm-0 → sdq1 (X, the outgoing), dm-1/dm-2 → sdr1/sds1,
+ * dm-3 → sdt1 (W, the incoming).
+ */
+describe('cr5.rp — Abandon of a replace whose incoming disk failed', () => {
+  const W_PART = `/dev/disk/by-id/${W}-part1`
+  const captured = readFileSync(join(import.meta.dirname, '../../fixtures/ahr/mdstat-replace-incoming-failed-raid5.txt'), 'utf-8').split('\n')[0].replace('dm-0[', 'sdq1[').replace('dm-1[', 'sdr1[').replace('dm-2[', 'sds1[').replace('dm-3[', 'sdt1[')
+  const MDSTAT_FAILED_INCOMING = MDSTAT_BASE.replace('md127 : active raid5 sds1[2] sdr1[1] sdq1[0]', captured)
+  /** Case F (mdstat-replace-spare-taken-over-raid5.txt), the band's own spare dm-4 → sdx1: md copies onto it by itself. */
+  const takenOver = readFileSync(join(import.meta.dirname, '../../fixtures/ahr/mdstat-replace-spare-taken-over-raid5.txt'), 'utf-8').split('\n').slice(0, 3)
+  const MDSTAT_TAKEN_OVER = MDSTAT_BASE.replace(
+    /md127 : active raid5 sds1\[2\] sdr1\[1\] sdq1\[0\]\n.*\n/,
+    `${takenOver[0].replace('dm-0[', 'sdq1[').replace('dm-1[', 'sdr1[').replace('dm-2[', 'sds1[').replace('dm-3[', 'sdt1[').replace('dm-4[', 'sdx1[')}\n      4190208 blocks super 1.2 level 5, 512k chunk, algorithm 2 [3/3] [UUU]\n${takenOver[2]}\n`,
+  )
+  let dir: string
+  let sys: string
+  let executor: MockExecutor
+  let jobQueue: JobQueue
+  let server: ReturnType<typeof Fastify>
+
+  /**
+   * `afterRemove`: what mdstat shows once an mdadm --remove succeeded (the
+   * slice gone from the list, as case A's capture shows after its remove).
+   * `wNoSlice`: W is present but its band slice cannot be identified (node
+   * proof item c: its GPT was zapped by hand).
+   */
+  async function build(mdstat: string, opts: { wGone?: boolean, wNoSlice?: boolean, afterRemove?: string } = {}): Promise<void> {
+    executor = buildExecutor({ mdstat })
+    executor.prependFixture({ command: '/usr/bin/lsblk', args: diskLsblkArgs(`/dev/disk/by-id/${X}`), result: { stdout: diskTreeJson('sdq', SIZE_2G, [{ name: 'sdq1', size: B1_CLAMPED_2G, label: 'tank-d1-b1' }]), stderr: '', exitCode: 0 } })
+    executor.prependFixture({ command: '/usr/bin/lsblk', args: diskLsblkArgs(`/dev/disk/by-id/${W}`), result: opts.wGone
+      ? { stdout: '', stderr: `lsblk: /dev/disk/by-id/${W}: not a block device`, exitCode: 32 }
+      : { stdout: diskTreeJson('sdt', SIZE_4G, opts.wNoSlice ? [] : [{ name: 'sdt1', size: B1_INTERIOR, label: 'tank-d4-b1' }]), stderr: '', exitCode: 0 } })
+    // Y and Z answer their trees: the Abandon reads every disk of the pool before it removes a slice no disk carries.
+    for (const d of DISKS.filter(x => x.id === Y || x.id === Z))
+      executor.prependFixture({ command: '/usr/bin/lsblk', args: diskLsblkArgs(`/dev/disk/by-id/${d.id}`), result: { stdout: diskTreeJson(d.kernel, d.size, d.parts.map(p => ({ name: p.name, size: p.size, label: p.label }))), stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: '/usr/sbin/mdadm', result: { stdout: '', stderr: '', exitCode: 0 } })
+    if (opts.afterRemove !== undefined) {
+      const after = opts.afterRemove
+      const exec = executor.exec.bind(executor)
+      let removed = false
+      executor.exec = async (command, args, o) => {
+        if (removed && command === '/usr/bin/cat' && args.join(' ') === MDSTAT_CAT_ARGS.join(' ')) {
+          executor.calls.push({ command, args })
+          return { stdout: after, stderr: '', exitCode: 0 }
+        }
+        const r = await exec(command, args, o)
+        if (command === '/usr/sbin/mdadm' && args[1] === '--remove' && r.exitCode === 0)
+          removed = true
+        return r
+      }
+    }
+    jobQueue = new JobQueue()
+    server = Fastify({ logger: false })
+    await server.register(ahrExpansionRoutes, { prefix: '/v1', executor, jobQueue, confirmStore: new ConfirmStore(), diskIdentityCache: new DiskIdentityCache(executor), intentDir: dir })
+  }
+
+  beforeEach(async () => {
+    assert.notEqual(MDSTAT_FAILED_INCOMING, MDSTAT_BASE)
+    assert.notEqual(MDSTAT_TAKEN_OVER, MDSTAT_BASE)
+    dir = await mkdtemp(join(tmpdir(), 'anas-rp-abandon-'))
+    sys = await mkdtemp(join(tmpdir(), 'anas-rp-sys-'))
+    process.env.ANAS_SELFHEAL_KERNEL_ROOT = sys
+  })
+  afterEach(async () => {
+    await server?.close()
+    delete process.env.ANAS_SELFHEAL_KERNEL_ROOT
+    await rm(dir, { recursive: true, force: true })
+    await rm(sys, { recursive: true, force: true })
+  })
+
+  const replaceIntent = (): AhrExpansionIntent => ({ ...mkIntent('halted'), trigger: 'replace-disk', approvedDisks: [W, Y, Z], replacedDisk: X, replacementDisk: W })
+  const markFile = () => join(sys, 'sys/block/md127/md/dev-sdq1/state')
+
+  async function abandon(): Promise<Job> {
+    const first = await server.inject({ method: 'POST', url: '/v1/ahr/tank/expand/abandon', headers: IDENTITY_HEADERS })
+    assert.equal(first.statusCode, 409, first.body)
+    const warnings: string[] = first.json().error.warnings
+    assert.ok(warnings.includes(`For the replace of ${X} by ${W}: ANAS removes a failed slice of ${W} that a band still lists, where it can name the slice, and clears md's replacement mark on the slices of ${X} unless md is copying onto another slice; the job says what it did and what it left. ANAS does not fail, remove or wipe ${X} itself.`), warnings.join(' | '))
+    const second = await server.inject({ method: 'POST', url: '/v1/ahr/tank/expand/abandon', headers: { ...IDENTITY_HEADERS, 'x-anas-confirm': first.headers['x-anas-confirm-code'] as string } })
+    assert.equal(second.statusCode, 202, second.body)
+    return waitForJob(jobQueue, second.json().job.id)
+  }
+
+  it('removes the failed incoming slice, then clears the mark on the outgoing member, then clears the intent; the outgoing member is not touched', async () => {
+    await build(MDSTAT_FAILED_INCOMING)
+    await mkdir(join(sys, 'sys/block/md127/md/dev-sdq1'), { recursive: true })
+    await writeFile(markFile(), 'in_sync,want_replacement\n')
+    await writeIntent('tank', replaceIntent(), { dir })
+    const job = await abandon()
+    assert.equal(job.status, 'completed', JSON.stringify(job))
+    assert.deepEqual(mutatingCalls(executor).map(c => c.args.join(' ')), [`/dev/md127 --remove ${W_PART}`])
+    assert.equal(await readFile(markFile(), 'utf-8'), '-want_replacement')
+    assert.equal(await readIntent('tank', dir), null)
+  })
+
+  it('a mark it cannot read keeps the intent and says what to run', async () => {
+    await build(MDSTAT_FAILED_INCOMING)
+    // The state attribute is a directory here: the read fails (EISDIR).
+    await mkdir(markFile(), { recursive: true })
+    const intent = replaceIntent()
+    await writeIntent('tank', intent, { dir })
+    const job = await abandon()
+    assert.equal(job.status, 'failed', JSON.stringify(job))
+    assert.match(job.error!.message, new RegExp(`^ANAS did not abandon the replace of ${X} by ${W}: ANAS removed the failed slice of ${W} from tank-r1\\. ANAS could not read whether the slice of ${X} still carries md's replacement mark \\(EISDIR`))
+    assert.ok(job.error!.message.endsWith('ANAS kept the expansion intent; Abandon again after that.'), job.error!.message)
+    assert.equal((await readIntent('tank', dir))?.id, intent.id, 'the intent is kept')
+  })
+
+  it('case F: md copying onto the band\'s own spare does not trap the Abandon: the failed slice goes, the mark stays, the intent goes, a warning says what md is doing', async () => {
+    await build(MDSTAT_TAKEN_OVER, { afterRemove: MDSTAT_TAKEN_OVER.replace('sdt1[4](F) ', '') })
+    await mkdir(join(sys, 'sys/block/md127/md/dev-sdq1'), { recursive: true })
+    await writeFile(markFile(), 'in_sync,want_replacement\n')
+    await writeIntent('tank', replaceIntent(), { dir })
+    const job = await abandon()
+    assert.equal(job.status, 'completed', JSON.stringify(job))
+    assert.deepEqual(mutatingCalls(executor).map(c => c.args.join(' ')), [`/dev/md127 --remove ${W_PART}`])
+    assert.equal(await readFile(markFile(), 'utf-8'), 'in_sync,want_replacement\n', 'the mark is not touched while md holds a replacement')
+    assert.equal(await readIntent('tank', dir), null)
+    assert.deepEqual((job.result as { warnings?: string[] }).warnings, [
+      // sdx1 is on no disk the pool lists (review 2, POSSIBLE 4): named by the kernel, no hot-spare claim.
+      `md is copying the slice of ${X} onto sdx1 by itself: sdx1 was a spare in tank-r1, and md took it as the replacement when the new disk ${W} failed or left tank-r1. When the copy finishes, md marks the slice of ${X} faulty and leaves it listed in tank-r1 and tank-r1 has its full redundancy on sdx1. ANAS left md's replacement mark on the slice of ${X} in place.`,
+    ])
+  })
+
+  it('fold 2 point 4, the incoming disk present but its band slice not identifiable (node proof item c): every disk of the pool read, none carries it, so it is removed by the name mdstat lists and said', async () => {
+    await build(MDSTAT_FAILED_INCOMING, { wNoSlice: true, afterRemove: MDSTAT_BASE })
+    await mkdir(join(sys, 'sys/block/md127/md/dev-sdq1'), { recursive: true })
+    await writeFile(markFile(), 'in_sync,want_replacement\n')
+    await writeIntent('tank', replaceIntent(), { dir })
+    const job = await abandon()
+    assert.equal(job.status, 'completed', JSON.stringify(job))
+    assert.deepEqual(mutatingCalls(executor).map(c => c.args.join(' ')), ['/dev/md127 --remove sdt1'])
+    assert.equal(await readFile(markFile(), 'utf-8'), '-want_replacement')
+    assert.deepEqual((job.result as { warnings?: string[] }).warnings, [
+      `ANAS removed the failed slice sdt1 from tank-r1: ANAS could not match it to ${W}, it is not the slice of ${X}, and no other disk of the pool carries it.`,
+    ])
+  })
+
+  it('review 3 finding 6/7: the incoming disk gone (a disk of the pool that cannot be read): the failed slice is NOT removed, and the warning says why', async () => {
+    await build(MDSTAT_FAILED_INCOMING, { wGone: true })
+    await mkdir(join(sys, 'sys/block/md127/md/dev-sdq1'), { recursive: true })
+    await writeFile(markFile(), 'in_sync,want_replacement\n')
+    await writeIntent('tank', replaceIntent(), { dir })
+    const job = await abandon()
+    assert.equal(job.status, 'completed', JSON.stringify(job))
+    assert.deepEqual(mutatingCalls(executor), [])
+    assert.equal(await readFile(markFile(), 'utf-8'), '-want_replacement')
+    assert.deepEqual((job.result as { warnings?: string[] }).warnings, [
+      `tank-r1 still lists the failed slice sdt1; ANAS did not remove it, because it could not read every disk of the pool (${W}), and 'mdadm --detail /dev/md/tank-r1' shows it.`,
+    ])
+  })
+
+  it('fold 2 point 4: a failed slice still listed after the Abandon\'s acts is named in a warning', async () => {
+    await build(MDSTAT_FAILED_INCOMING, { wNoSlice: true })
+    executor.prependFixture({ command: '/usr/sbin/mdadm', args: ['/dev/md127', '--remove', 'sdt1'], result: { stdout: '', stderr: 'mdadm: hot remove failed for sdt1: No such device or address\n', exitCode: 1 } })
+    await mkdir(join(sys, 'sys/block/md127/md/dev-sdq1'), { recursive: true })
+    await writeFile(markFile(), 'in_sync\n')
+    await writeIntent('tank', replaceIntent(), { dir })
+    const job = await abandon()
+    assert.equal(job.status, 'completed', JSON.stringify(job))
+    assert.deepEqual((job.result as { warnings?: string[] }).warnings, [
+      `ANAS could not remove the failed slice sdt1 from tank-r1 (mdadm: hot remove failed for sdt1: No such device or address); remove it by hand with 'mdadm /dev/md127 --remove sdt1'.`,
+    ])
   })
 })

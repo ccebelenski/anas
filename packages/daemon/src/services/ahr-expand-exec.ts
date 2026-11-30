@@ -12,8 +12,9 @@ import type { AhrExpansionPlan, ExistingBand } from './ahr-layout.js'
 import { btrfsUsageArgs, parseBtrfsUsage } from '../parsers/btrfs-usage.js'
 import { parseFindmnt } from '../parsers/findmnt.js'
 import { LVS_ARGS, parseLvsReport, parsePvsReport, parseVgsReport, PVS_ARGS, VGS_ARGS } from '../parsers/lvm-report.js'
+import { MD_CLEAR_WANT_REPLACEMENT, mdMemberStateAttr, parseMdMemberState } from '../parsers/md-member-state.js'
 import { matchAhrArrayName, mdadmDetailExportArgs, parseMdadmDetailExport } from '../parsers/mdadm-detail.js'
-import { mdCannotRebuild, MDSTAT_CAT_ARGS, parseMdstat } from '../parsers/mdstat.js'
+import { mdCannotRebuild, mdMemberInSync, MDSTAT_CAT_ARGS, parseMdstat } from '../parsers/mdstat.js'
 import { BAND_LOST_HALT_TAIL, bandLostDuringWaitMessage, bandLostRefusalMessage } from './ahr-band-lost.js'
 import { LVM_MIXED_BLOCK_ARGS } from './ahr-exec.js'
 import { ahrDataOffsetArg, ahrDataOffsetBytes, planDiskPartitions } from './ahr-geometry.js'
@@ -25,6 +26,7 @@ import { AHR_FINDMNT_ARGS, stripSubvolSuffix } from './ahr-topology.js'
 import { mdadmFile } from './mdadm-conf-file.js'
 import { mdadmConf } from './mdadm-conf-owner.js'
 import { pveNotify } from './pve-notify.js'
+import { mdSysPath, readMdAttr, writeMdAttr } from './selfheal-io.js'
 import { UDEVADM, UDEVADM_SETTLE_BUDGET_MS, udevSettleArgs } from './udev-settle.js'
 
 /**
@@ -143,7 +145,9 @@ export interface ExpansionHooks {
   /**
    * Re-acquire the locks only — for the guided replace's retire of the
    * outgoing disk, which runs after the expansion cleared its intent, so there
-   * is no expansion left to re-gate (the step re-reads the disk itself).
+   * is no expansion left to re-gate (the step re-reads the disk itself), and
+   * for its cleanup after the incoming disk failed (cr5.rp), which undoes the
+   * job's own act and must not be stopped by a gate.
    */
   reacquire: () => Promise<void>
 }
@@ -159,6 +163,8 @@ export interface ExpansionOptions {
   log?: (line: string) => void
   /** mdadm.conf location the array-create pin writes (the server's resolved path). */
   mdadmConfPath?: string
+  /** md sysfs reads and writes of the guided replace (cr5.rp); absent = the owner's. Tests hand their own. */
+  mdAttrs?: MdAttrs
 }
 
 export interface ExpansionOutcome {
@@ -223,8 +229,12 @@ export function projectExistingBands(pool: AhrPool): ExistingBand[] {
       level: arr.level,
       // Spare slices (mdstat `(S)`, §11) are NOT band members: the planner
       // must never require the spare disk in the approved set, count it
-      // toward member totals, or treat it as growable membership.
-      members: arr.members.filter(m => m.memberState !== 'spare').map(m => m.disk),
+      // toward member totals, or treat it as growable membership. Nor is a
+      // replacement md is copying onto (`(R)`, memberState `rebuilding`): it
+      // shares the slot of the member it replaces (cr5.rp, node proof item b:
+      // a Resume during a running replace counted it and read the band as
+      // shrinking from 3 members to 2).
+      members: arr.members.filter(m => m.memberState !== 'spare' && m.memberState !== 'rebuilding').map(m => m.disk),
     })
     start = end
   }
@@ -326,6 +336,11 @@ function bandLabelRe(poolName: string, band: number): RegExp {
 }
 
 /** The `<pool>-d(\d+)-` label prefix, for d-number recovery/assignment. */
+/** A disk's slice of one band (`<pool>-d<n>-b<band>`), or undefined. */
+function bandSlice(disk: DiskTree | null, poolName: string, band: number): DiskTree['parts'][number] | undefined {
+  return disk?.parts.find(p => p.partlabel !== null && bandLabelRe(poolName, band).test(p.partlabel))
+}
+
 const dNumberCache = new Map<string, RegExp>()
 function dNumberRe(poolName: string): RegExp {
   let re = dNumberCache.get(poolName)
@@ -408,7 +423,7 @@ export async function ensureDiskPartitions(
   const diskNumber = await resolveDiskNumber(executor, poolName, disk)
   const specs = planDiskPartitions({ poolName, diskNumber, diskUsableBytes: usable, diskRawBytes: disk.sizeBytes, slices })
   const missing = specs.filter((spec) => {
-    if (disk.parts.some(p => p.partlabel !== null && bandLabelRe(poolName, spec.band).test(p.partlabel)))
+    if (bandSlice(disk, poolName, spec.band))
       return false // slice already carved (any d-number)
     const collision = disk.parts.find(p => p.number === spec.number)
     if (collision) {
@@ -519,7 +534,7 @@ async function expectedBandMembers(
       throw new Error(`approved disk '${diskId}' is not present — a missing disk is never treated as intent (§5.3)`)
     if (floorToGranularity(disk.sizeBytes) < band.range.endBytes)
       continue
-    const part = disk.parts.find(p => p.partlabel !== null && bandLabelRe(poolName, band.band).test(p.partlabel))
+    const part = bandSlice(disk, poolName, band.band)
     if (!part || part.number === null)
       throw new Error(`disk '${diskId}' has no partition for band ${band.band} — the partition step did not complete`)
     out.push({ diskId, partKernel: part.name, partNumber: part.number, partByIdPath: partByIdPath(diskId, part.number) })
@@ -549,7 +564,7 @@ export async function addSpareSlice(
   const disk = await readDiskTree(executor, byIdPath(diskId))
   if (!disk)
     throw new Error(`spare disk '${diskId}' is not present — a missing disk is never worked around`)
-  const part = disk.parts.find(p => p.partlabel !== null && bandLabelRe(poolName, band).test(p.partlabel))
+  const part = bandSlice(disk, poolName, band)
   if (!part || part.number === null)
     throw new Error(`spare disk '${diskId}' has no partition for band ${band} — the partition step did not complete`)
   if (currentMemberKernels.has(part.name))
@@ -923,7 +938,7 @@ async function detachBandSpares(
   const memberKernels = new Set(resolved.md.members.map(m => m.device))
   for (const s of spares) {
     const disk = await readDiskTree(executor, byIdPath(s.id))
-    const part = disk?.parts.find(p => p.partlabel !== null && bandLabelRe(poolName, band).test(p.partlabel))
+    const part = bandSlice(disk, poolName, band)
     if (!disk || !part || part.number === null || !memberKernels.has(part.name))
       continue
     await execChecked(executor, MDADM, [resolved.dev, '--remove', partByIdPath(s.id, part.number)])
@@ -1465,6 +1480,21 @@ export async function executeExpansion(
 
 // ---- Guided replace ---------------------------------------------------------
 
+/**
+ * The md sysfs attributes the guided replace reads and writes, through their
+ * owner (services/selfheal-io.ts). A seam for the tests; the daemon never
+ * passes one.
+ */
+export interface MdAttrs {
+  read: (mdKernel: string, key: string) => Promise<string>
+  write: (mdKernel: string, key: string, value: string) => Promise<void>
+}
+
+const MD_ATTRS: MdAttrs = {
+  read: async (mdKernel, key) => readMdAttr(mdSysPath(mdKernel), key),
+  write: async (mdKernel, key, value) => writeMdAttr(mdSysPath(mdKernel), key, value),
+}
+
 export interface ReplaceInput extends ExpansionInput {
   oldDiskId: string
   newDiskId: string
@@ -1493,6 +1523,7 @@ export async function executeReplace(
   const pollIntervalMs = opts.pollIntervalMs ?? 3000
   const { pool, oldDiskId, newDiskId } = input
   const hooks = opts.hooks
+  const mdAttrs = opts.mdAttrs ?? MD_ATTRS
   /** The pool as the last reguard read it (cr.38) — phase 3 starts from it, never from the route's copy. */
   let live = pool
   /** cr.38: re-acquire, re-read and re-gate before an act step (no-op without the guard). */
@@ -1529,63 +1560,182 @@ export async function executeReplace(
     for (const band of oldBands) {
       // cr.38: each band's swap is an act on the pool — under the locks, gated now.
       await reguard()
-      const arrays = await resolveAhrArrays(executor, pool.name, opts.mdadmConfPath)
-      const resolved = arrays.get(band)
-      if (!resolved)
-        throw new Error(`array ${pool.name}-r${band} not found for replace`)
+      const readBand = async (): Promise<ResolvedArray> => {
+        const resolved = (await resolveAhrArrays(executor, pool.name, opts.mdadmConfPath)).get(band)
+        if (!resolved)
+          throw new Error(`array ${pool.name}-r${band} not found for replace`)
+        return resolved
+      }
+      let resolved = await readBand()
       const label = `${pool.name}-r${band}`
 
-      const newPart = newDisk.parts.find(p => p.partlabel !== null && bandLabelRe(pool.name, band).test(p.partlabel))
+      const newPart = bandSlice(newDisk, pool.name, band)
       if (!newPart || newPart.number === null)
         throw new Error(`replacement disk '${newDiskId}' has no partition for band ${band}`)
       const newPartPath = partByIdPath(newDiskId, newPart.number)
+      const oldTree = await readDiskTree(executor, byIdPath(oldDiskId))
+      const oldPart = bandSlice(oldTree, pool.name, band)
+      const oldKernel = oldPart?.name ?? null
+      const target = (r: ResolvedArray): IncomingCleanupTarget => ({ label, dev: r.dev, kernelName: r.kernelName, oldDiskId, newDiskId, oldKernel, newKernel: newPart.name, newPartPath })
+      /** This run's acts on the band, appended wherever one is issued (review 2, finding 3). */
+      const acts: BandActs = { removed: false, markCleared: false, added: false, askedCopy: false }
+      const cleanupEnv: CleanupEnv = { attrs: mdAttrs, settleMs: pollIntervalMs }
+      /** The pool as the band's entry read it: a spare md takes later is named by it (node proof, item e). */
+      const bandPool = live
+      /** md holds another slice, or rebuilt the band without the incoming: nothing is added; the failed slice goes (oracle 3). */
+      const bandTaken = async (r: ResolvedArray, st: Extract<ReplaceBandState, { code: 'taken-over' | 'done-without-incoming' }>): Promise<never> => {
+        const cleanup = await clearFailedIncoming(executor, r.md, target(r), cleanupEnv)
+        const onto = st.code === 'taken-over' ? await resolveTakenSlice(executor, bandPool, band, st.onto) : null
+        throw new Error(bandTakenMessage(r.md, st, target(r), cleanup, acts.added, onto))
+      }
 
-      const oldDisk = await readDiskTree(executor, byIdPath(oldDiskId))
-      const oldPart = oldDisk?.parts.find(p => p.partlabel !== null && bandLabelRe(pool.name, band).test(p.partlabel))
-      const oldMember = oldPart ? resolved.md.members.find(m => m.device === oldPart.name) : undefined
-      const newAlreadyMember = resolved.md.members.some(m => m.device === newPart.name)
-
-      if (!oldMember && newAlreadyMember) {
+      // cr5.rp: the band as md shows it decides what is left to do. A failed
+      // incoming slice from an earlier run (a restart, a cleanup that did not
+      // finish) is cleared first: `--replace --with` a faulty slice is refused
+      // AND marks the outgoing member (case E), and while that mark is set md
+      // takes any disk added to the band as the replacement.
+      let state = replaceBandState(resolved.md, oldKernel, newPart.name)
+      if (state.code === 'incoming-failed') {
+        const cleanup = await clearFailedIncoming(executor, resolved.md, target(resolved), cleanupEnv)
+        acts.removed = cleanup.remove.code === 'removed'
+        acts.markCleared = cleanup.mark.code === 'cleared'
+        const said = incomingCleanupSentence(cleanup, target(resolved))
+        if (incomingCleanupLeft(cleanup, target(resolved)).length > 0)
+          throw new Error(`${label} still carries what an earlier run of this replace left behind, and ANAS added nothing to it: ${said}`)
+        log(`ahr.replace pool=${pool.name} band=${band} status=leftover-cleared detail=${said}`)
+        updateProgress(said)
+        resolved = await readBand()
+        state = replaceBandState(resolved.md, oldKernel, newPart.name)
+        if (state.code === 'incoming-failed')
+          throw new Error(`${label} still lists the failed slice of ${newDiskId} after ANAS removed it (${replaceBandSeen(resolved.md, oldKernel, newPart.name)}); ANAS added nothing to it`)
+      }
+      // Oracle 4: a failed slice in the band that is neither this replace's
+      // incoming nor its outgoing is another disk's; it is named, never silent.
+      for (const other of resolved.md.members.filter(m => m.faulty && m.device !== newPart.name && m.device !== oldKernel)) {
+        const said = otherFaultySliceSentence(label, other.device, newDiskId, oldDiskId)
+        log(`ahr.replace pool=${pool.name} band=${band} status=other-faulty-left slice=${other.device}`)
+        updateProgress(said)
+      }
+      if (state.code === 'swapped') {
         log(`ahr.replace pool=${pool.name} band=${band} status=already-swapped`)
         continue // this band's swap already completed (resume path)
       }
+      if (state.code === 'taken-over' || state.code === 'done-without-incoming')
+        await bandTaken(resolved, state)
+      if (state.code === 'outgoing-unidentified')
+        throw new Error(outgoingUnidentifiedMessage(resolved.md, target(resolved), oldTree !== null, `${pool.name}-d<n>-b${band}`, acts))
 
-      if (!newAlreadyMember)
-        await execChecked(executor, MDADM, [resolved.dev, '--add', newPartPath])
-
-      if (oldMember && !oldMember.faulty && oldPart) {
-        // Live outgoing member: copy without ever dropping redundancy.
-        updateProgress(`replacing ${oldDiskId} in ${label} (live copy, no degraded window)`)
-        await execChecked(executor, MDADM, [resolved.dev, '--replace', `/dev/${oldPart.name}`, '--with', newPartPath])
+      const oldMember = oldKernel === null ? undefined : resolved.md.members.find(m => m.device === oldKernel)
+      const outgoingLive = oldMember !== undefined && !oldMember.faulty
+      if (state.code === 'copying') {
+        // A restart mid-copy: md is already doing what this band asks.
+        updateProgress(`${label}: md is already copying onto ${newDiskId}`)
       }
       else {
-        // Dead/absent outgoing member: the --add above already starts the
-        // rebuild into the new slice (the band was degraded).
-        updateProgress(`rebuilding ${label} onto ${newDiskId}`)
+        const incoming = resolved.md.members.find(m => m.device === newPart.name)
+        let askCopy = outgoingLive
+        if (outgoingLive && oldKernel !== null) {
+          // Oracle 2 and fold 2 point 1: the mark decides, never the (R) flag
+          // alone. Marked with the incoming as the replacement = the copy was
+          // asked for and md has not started it: wait. Marked otherwise = a
+          // stale mark (case E): cleared before anything is added, so md does
+          // not take the --add by itself. Not marked = ask for the copy, also
+          // when the slice is listed (S)(R) (case K: a returned disk; the
+          // --replace then starts the copy, rc 0).
+          const mark = await readReplacementMark(resolved.kernelName, oldKernel, mdAttrs)
+          let markCleanup: IncomingCleanup | null = mark.code === 'unreadable' ? { remove: { code: 'none' }, mark } : null
+          if (mark.code === 'set' && incoming?.replacement === true) {
+            askCopy = false
+          }
+          else if (mark.code === 'set') {
+            markCleanup = { remove: { code: 'none' }, mark: await writeMarkClear(resolved.kernelName, oldKernel, mdAttrs) }
+          }
+          const markLeft = markCleanup === null ? null : markLeftSentence(markCleanup, target(resolved))
+          if (markLeft !== null)
+            throw new Error(`ANAS added nothing to ${label}: ${markLeft}`)
+          if (markCleanup?.mark.code === 'cleared') {
+            acts.markCleared = true
+            const said = incomingCleanupDone(markCleanup, target(resolved))
+            log(`ahr.replace pool=${pool.name} band=${band} status=stale-mark-cleared`)
+            updateProgress(said)
+          }
+        }
+        if (state.code === 'incoming-absent') {
+          await execChecked(executor, MDADM, [resolved.dev, '--add', newPartPath])
+          acts.added = true
+        }
+        if (askCopy) {
+          // Live outgoing member: copy without ever dropping redundancy.
+          updateProgress(`replacing ${oldDiskId} in ${label} (live copy, no degraded window)`)
+          acts.askedCopy = true
+          const r = await executor.exec(MDADM, [resolved.dev, '--replace', `/dev/${oldKernel}`, '--with', newPartPath])
+          if (r.exitCode !== 0) {
+            const words = r.stderr.split('\n').map(l => l.trim()).filter(l => l.length > 0).join(' ') || `mdadm --replace exited ${r.exitCode}`
+            const after = await readBand()
+            const st = replaceBandState(after.md, oldKernel, newPart.name)
+            if (st.code === 'taken-over' || st.code === 'done-without-incoming')
+              await bandTaken(after, st)
+            if (st.code === 'copying') {
+              // Case G: md already copies onto the incoming slice; mdadm's
+              // refusal of a second --with says only that.
+              log(`ahr.replace pool=${pool.name} band=${band} warn=replace-refused-copy-running detail=${words}`)
+            }
+            else {
+              // Case E: mdadm marks the outgoing member even when it refuses the --with.
+              const cleanup = await clearFailedIncoming(executor, after.md, target(after), cleanupEnv)
+              const said = incomingCleanupSentence(cleanup, target(after))
+              throw new Error(`mdadm refused to copy ${label} onto ${newDiskId}: ${words}. ${said || `md shows: ${replaceBandSeen(after.md, oldKernel, newPart.name)}.`}`)
+            }
+          }
+        }
+        else if (!outgoingLive) {
+          // Dead/absent outgoing member: the --add above already starts the
+          // rebuild into the new slice (the band was degraded).
+          updateProgress(`rebuilding ${label} onto ${newDiskId}`)
+        }
       }
 
       // cr.38 (§4.3): the copy is md's; the job only watches it.
       hooks?.release()
-      await waitForReplaceDone(executor, {
+      const end = await waitForReplaceDone(executor, {
         kernelName: resolved.kernelName,
         label,
-        oldPartKernel: oldPart?.name ?? null,
+        oldPartKernel: oldKernel,
+        newPartKernel: newPart.name,
+        incomingSeen: state.code !== 'incoming-absent',
         pollIntervalMs,
         updateProgress,
         log,
         poolName: pool.name,
       })
+      if (end.code === 'stalled')
+        throw new Error(replaceStalledMessage(target(resolved), end.seen, acts))
+      if (end.code !== 'swapped') {
+        // cr5.rp: the cleanup undoes this job's own act — under the locks,
+        // never behind a gate — on the band as it is now.
+        await hooks?.reacquire()
+        const now = await readBand()
+        const st = replaceBandState(now.md, oldKernel, newPart.name)
+        if (st.code === 'taken-over' || st.code === 'done-without-incoming')
+          await bandTaken(now, st)
+        if (st.code === 'outgoing-unidentified')
+          throw new Error(outgoingUnidentifiedMessage(now.md, target(now), oldTree !== null, `${pool.name}-d<n>-b${band}`, acts))
+        const cleanup = await clearFailedIncoming(executor, now.md, target(now), cleanupEnv)
+        throw new Error(incomingFailedMessage(now.md, target(now), cleanup, st.code === 'incoming-absent' ? 'gone' : 'failed'))
+      }
 
-      // The outgoing member is marked faulty once the copy lands — detach it.
-      if (oldPart) {
+      // Rule 2: "swapped" is what md shows after the wait, read again — the
+      // incoming slice in sync — never inferred from md being idle.
+      if (oldPart)
         await reguard()
-        const post = await resolveAhrArrays(executor, pool.name, opts.mdadmConfPath)
-        const still = post.get(band)?.md.members.find(m => m.device === oldPart.name)
-        if (still) {
-          const r = await executor.exec(MDADM, [resolved.dev, '--remove', `/dev/${oldPart.name}`])
-          if (r.exitCode !== 0)
-            log(`ahr.replace pool=${pool.name} band=${band} warn=remove-failed detail=${r.stderr.trim()}`)
-        }
+      const post = await readBand()
+      if (replaceBandState(post.md, oldKernel, newPart.name).code !== 'swapped')
+        throw new Error(replaceStalledMessage(target(post), replaceBandSeen(post.md, oldKernel, newPart.name), acts))
+      // The outgoing member is marked faulty once the copy lands — detach it.
+      if (oldKernel !== null && post.md.members.some(m => m.device === oldKernel)) {
+        const r = await executor.exec(MDADM, [post.dev, '--remove', `/dev/${oldKernel}`])
+        if (r.exitCode !== 0)
+          log(`ahr.replace pool=${pool.name} band=${band} warn=remove-failed detail=${r.stderr.trim()}`)
       }
       log(`ahr.replace pool=${pool.name} band=${band} status=swapped`)
     }
@@ -1657,23 +1807,435 @@ export async function executeReplace(
   return outcome
 }
 
-interface ReplaceWaitContext {
+// ---- Guided replace: the incoming slice (cr5.rp) ---------------------------
+//
+// Ground truth 2026-11-30 (kernel 7.0.14-pve, mdadm 4.4; fixtures/ahr/
+// mdstat-replace-incoming.PROVENANCE.md): when the incoming slice fails, md
+// stops the copy or the rebuild, lists the slice `(F)`, goes idle and retries
+// nothing. In a live copy the outgoing member stays in sync and KEEPS md's
+// `want_replacement` mark, also once the failed slice is removed, and while the
+// mark is set md takes any disk added to the band as the replacement at once,
+// which ends with the outgoing member dropped. `echo -want_replacement` into
+// the member's sysfs state clears it.
+
+/**
+ * Idle polls a replace waits for md to start a copy it was asked for before it
+ * stops and says what it sees. md starts the copy moments after `--replace` or
+ * `--add`; at the default 3 s poll this is half a minute.
+ */
+export const REPLACE_START_POLLS = 10
+
+/** One band of a guided replace, as mdstat shows its incoming slice. */
+export type ReplaceBandState
+  = | { code: 'swapped' } // the incoming slice in sync, the outgoing gone or faulty
+    | { code: 'copying' } // md's recovery running or queued, the incoming slice listed and not faulty
+    | { code: 'not-started' } // the incoming slice listed, not faulty, not in sync, no recovery
+    | { code: 'incoming-failed' } // the incoming slice listed (F)
+    | { code: 'incoming-absent' } // the incoming slice not in the array
+    | { code: 'taken-over', onto: string, copying: boolean } // md holds ANOTHER slice as the replacement (cases F, G, E)
+    | { code: 'done-without-incoming' } // md rebuilt the band without the incoming (case I): whole, idle, the outgoing gone or faulty
+    | { code: 'outgoing-unidentified' } // whole and idle, the outgoing slice not identified, no faulty member that could be it (review 3, finding 3)
+
+/**
+ * md's own copy for a replace or a rebuild: `recovery` (every capture, cases A
+ * to J), or a sync md has queued. A `check`, `resync` or `reshape` is not the
+ * replace's copy and never holds its wait.
+ */
+function replaceCopyRunning(md: MdstatArray): boolean {
+  return md.sync?.action === 'recovery' || md.syncDelayed || md.syncPending
+}
+
+/** THE classifier the band entry, the wait, the verdict after it and the Abandon all ask. */
+export function replaceBandState(md: MdstatArray, oldKernel: string | null, newKernel: string | null): ReplaceBandState {
+  const other = md.members.find(m => m.replacement && !m.faulty && m.device !== newKernel)
+  if (other)
+    return { code: 'taken-over', onto: other.device, copying: replaceCopyRunning(md) }
+  const incoming = newKernel === null ? undefined : md.members.find(m => m.device === newKernel)
+  const outgoing = oldKernel === null ? undefined : md.members.find(m => m.device === oldKernel)
+  const outgoingOut = !outgoing || outgoing.faulty
+  if (incoming && !incoming.faulty) {
+    if (mdMemberInSync(md, incoming.device) && outgoingOut)
+      return { code: 'swapped' }
+    return replaceCopyRunning(md) ? { code: 'copying' } : { code: 'not-started' }
+  }
+  if (outgoingOut && !replaceCopyRunning(md) && md.raidDevices !== null && md.activeDevices === md.raidDevices) {
+    // A slice that could not be identified is not a slice that is gone: with
+    // no faulty member that could be it, the outgoing may be a live member.
+    if (oldKernel === null && !md.members.some(m => m.faulty && m.device !== newKernel))
+      return { code: 'outgoing-unidentified' }
+    return { code: 'done-without-incoming' }
+  }
+  return incoming ? { code: 'incoming-failed' } : { code: 'incoming-absent' }
+}
+
+function memberSeen(md: MdstatArray, kernel: string, what: string): string {
+  const m = md.members.find(x => x.device === kernel)
+  if (!m)
+    return `md does not list ${what}`
+  if (m.faulty)
+    return `md lists ${what} as faulty`
+  if (m.spare)
+    return m.replacement ? `md lists ${what} as a spare it holds as the replacement` : `md lists ${what} as a spare`
+  return m.replacement ? `md lists ${what} as the replacement` : `md lists ${what} as a member`
+}
+
+/** What md shows of a replace's band, for the sentence that stops on it. */
+function replaceBandSeen(md: MdstatArray, oldKernel: string | null, newKernel: string): string {
+  return [
+    memberSeen(md, newKernel, `the incoming slice ${newKernel}`),
+    oldKernel === null ? 'ANAS found no slice of the outgoing disk' : memberSeen(md, oldKernel, `the outgoing slice ${oldKernel}`),
+    md.activeDevices !== null && md.raidDevices !== null ? `${md.activeDevices} of ${md.raidDevices} members in sync` : `ANAS could not read md's member counts`,
+    md.sync !== null ? `md is running a ${md.sync.action} at ${md.sync.percent.toFixed(1)}%` : md.syncDelayed || md.syncPending ? 'md has a sync queued' : 'md is idle',
+  ].join('; ')
+}
+
+/** One band of a replace, named for its cleanup and its sentences. */
+interface IncomingCleanupTarget {
+  label: string
+  /** `/dev/mdNNN`. */
+  dev: string
+  kernelName: string
+  oldDiskId: string
+  newDiskId: string
+  /** The outgoing disk's slice in this band; null when the disk or the slice is not there. */
+  oldKernel: string | null
+  /** The incoming disk's slice in this band; null when ANAS could not read which one it is. */
+  newKernel: string | null
+  newPartPath: string | null
+}
+
+/** What clearing a failed incoming slice did, one code per act. `arg` is what the remove named. */
+export interface IncomingCleanup {
+  remove: { code: 'removed', arg: string } | { code: 'none' } | { code: 'failed', arg: string, detail: string }
+  mark:
+    | { code: 'cleared' }
+    | { code: 'not-set' }
+    | { code: 'no-outgoing' }
+    | { code: 'replacement-held', onto: string, copying: boolean }
+    | { code: 'unreadable', detail: string }
+    | { code: 'failed', detail: string }
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+/**
+ * Clear what a failed incoming slice leaves on one band, in the captured order
+ * (case E): remove the slice when md lists it faulty, then clear md's
+ * `want_replacement` mark on the outgoing member when it is listed, not
+ * faulty, carries the mark, and no replacement is held. The remove names the
+ * by-id path while the incoming disk is there, else the kernel name mdstat
+ * lists (case J: the by-id path of a disk that left is gone). The outgoing
+ * member is never failed, removed or zeroed here.
+ */
+async function clearFailedIncoming(executor: CommandExecutor, md: MdstatArray, t: IncomingCleanupTarget, env: CleanupEnv): Promise<IncomingCleanup> {
+  const incoming = t.newKernel === null ? undefined : md.members.find(m => m.device === t.newKernel)
+  let remove: IncomingCleanup['remove'] = { code: 'none' }
+  if (incoming?.faulty) {
+    const present = t.newPartPath !== null && (await readDiskTree(executor, byIdPath(t.newDiskId))) !== null
+    remove = await removeFaultySlice(executor, t.dev, present ? t.newPartPath! : incoming.device, env.settleMs)
+  }
+  return { remove, mark: await clearReplacementMark(md, t, env.attrs) }
+}
+
+/** What the cleanup needs besides the band: the md sysfs owner, and the settle before a busy remove is retried. */
+interface CleanupEnv {
+  attrs: MdAttrs
+  settleMs: number
+}
+
+/** mdadm's answer to a remove issued while md still holds the failed slice (node proof 2026-11-30, item d). */
+const REMOVE_BUSY_RE = /Device or resource busy/i
+
+/** Settle before the one retry of a busy remove, outside a job (Abandon). */
+export const REMOVE_SETTLE_MS = 2000
+
+/**
+ * Remove one faulty slice from an array. A remove md refuses as busy right
+ * after the failure (node proof, item d: a remove a few seconds later worked)
+ * is retried ONCE after `settleMs`; no loop.
+ */
+async function removeFaultySlice(executor: CommandExecutor, dev: string, arg: string, settleMs: number): Promise<IncomingCleanup['remove']> {
+  let r = await executor.exec(MDADM, [dev, '--remove', arg])
+  if (r.exitCode !== 0 && REMOVE_BUSY_RE.test(r.stderr)) {
+    await sleep(settleMs)
+    r = await executor.exec(MDADM, [dev, '--remove', arg])
+  }
+  return r.exitCode === 0 ? { code: 'removed', arg } : { code: 'failed', arg, detail: r.stderr.trim() || `mdadm exited ${r.exitCode}` }
+}
+
+/** Whether the outgoing member carries md's replacement mark, read from its sysfs state. */
+async function readReplacementMark(kernelName: string, outgoing: string, attrs: MdAttrs): Promise<{ code: 'set' } | { code: 'not-set' } | { code: 'unreadable', detail: string }> {
+  const attr = mdMemberStateAttr(outgoing)
+  let read: ReturnType<typeof parseMdMemberState>
+  try {
+    read = parseMdMemberState(await attrs.read(kernelName, attr))
+  }
+  catch (err) {
+    return { code: 'unreadable', detail: errorText(err) }
+  }
+  if (read.code === 'empty')
+    return { code: 'unreadable', detail: `${attr} read empty` }
+  return read.words.has('want_replacement') ? { code: 'set' } : { code: 'not-set' }
+}
+
+/** Write `-want_replacement` into the outgoing member's state (cases E, G: rc 0, the word goes). */
+async function writeMarkClear(kernelName: string, outgoing: string, attrs: MdAttrs): Promise<{ code: 'cleared' } | { code: 'failed', detail: string }> {
+  try {
+    await attrs.write(kernelName, mdMemberStateAttr(outgoing), MD_CLEAR_WANT_REPLACEMENT)
+  }
+  catch (err) {
+    return { code: 'failed', detail: errorText(err) }
+  }
+  return { code: 'cleared' }
+}
+
+async function clearReplacementMark(md: MdstatArray, t: IncomingCleanupTarget, attrs: MdAttrs): Promise<IncomingCleanup['mark']> {
+  const outgoing = t.oldKernel === null ? undefined : md.members.find(m => m.device === t.oldKernel)
+  if (!outgoing || outgoing.faulty)
+    return { code: 'no-outgoing' }
+  // A replacement md holds keeps the mark: case F, the write takes the word
+  // away and the copy onto the spare goes on, so it is not written then.
+  const held = md.members.find(m => m.replacement && !m.faulty)
+  if (held)
+    return { code: 'replacement-held', onto: held.device, copying: replaceCopyRunning(md) }
+  const read = await readReplacementMark(t.kernelName, outgoing.device, attrs)
+  if (read.code !== 'set')
+    return read
+  return writeMarkClear(t.kernelName, outgoing.device, attrs)
+}
+
+/** The remove that failed, with a hand command that names what the remove named. */
+function removeLeftSentence(c: IncomingCleanup, t: IncomingCleanupTarget): string | null {
+  return c.remove.code === 'failed'
+    ? `ANAS could not remove the failed slice of ${t.newDiskId} from ${t.label} (${c.remove.detail}); remove it by hand with 'mdadm ${t.dev} --remove ${c.remove.arg}'.`
+    : null
+}
+
+/** The mark that could not be read or cleared: the hazard and the hand command. */
+function markLeftSentence(c: IncomingCleanup, t: IncomingCleanupTarget): string | null {
+  if (c.mark.code !== 'failed' && c.mark.code !== 'unreadable')
+    return null
+  const path = `/sys/block/${t.kernelName}/md/${mdMemberStateAttr(t.oldKernel ?? '')}`
+  const hazard = `before you add any disk to ${t.label}: while the slice carries the mark, md takes any disk added to ${t.label} as the replacement and then drops ${t.oldDiskId} from it.`
+  return c.mark.code === 'failed'
+    ? `ANAS could not clear md's replacement mark on the slice of ${t.oldDiskId} (${c.mark.detail}); clear it by hand with 'echo ${MD_CLEAR_WANT_REPLACEMENT} > ${path}' ${hazard}`
+    : `ANAS could not read whether the slice of ${t.oldDiskId} still carries md's replacement mark (${c.mark.detail}); read ${path}, and if it lists want_replacement, clear it with 'echo ${MD_CLEAR_WANT_REPLACEMENT} > ${path}' ${hazard}`
+}
+
+/** What the cleanup could not finish, each naming the hand command; empty when nothing is left. */
+function incomingCleanupLeft(c: IncomingCleanup, t: IncomingCleanupTarget): string[] {
+  return [removeLeftSentence(c, t), markLeftSentence(c, t)].filter((s): s is string => s !== null)
+}
+
+/** What the cleanup did, as one sentence; '' when it did nothing. */
+function incomingCleanupDone(c: IncomingCleanup, t: IncomingCleanupTarget): string {
+  const done: string[] = []
+  if (c.remove.code === 'removed')
+    done.push(`removed the failed slice of ${t.newDiskId} from ${t.label}`)
+  if (c.mark.code === 'cleared')
+    done.push(`cleared md's replacement mark on the slice of ${t.oldDiskId}`)
+  return done.length === 0
+    ? ''
+    : `ANAS ${done.join(' and ')}${c.mark.code === 'cleared' ? `, so md does not take a disk added to ${t.label} later as its replacement` : ''}.`
+}
+
+/** What the cleanup did and what it left, as sentences; '' when there was nothing to do. */
+function incomingCleanupSentence(c: IncomingCleanup, t: IncomingCleanupTarget): string {
+  return [incomingCleanupDone(c, t), ...incomingCleanupLeft(c, t)].filter(s => s.length > 0).join(' ')
+}
+
+function redundancySentence(md: MdstatArray, label: string, still: boolean): string {
+  if (md.activeDevices === null || md.raidDevices === null)
+    return `ANAS could not read md's member counts for ${label}.`
+  return md.activeDevices >= md.raidDevices
+    ? `${label} has its full redundancy.`
+    : `${label} is ${still ? 'still ' : ''}degraded (${md.activeDevices} of ${md.raidDevices} members in sync): it has not regained its redundancy.`
+}
+
+/**
+ * The halt sentence of a replace whose incoming slice failed (`failed`: md
+ * lists it `(F)`) or left the band (`gone`: case J, a disk off its bus), true
+ * in both shapes, a live copy and a rebuild (md re-read after the failure).
+ */
+function incomingFailedMessage(md: MdstatArray, t: IncomingCleanupTarget, cleanup: IncomingCleanup, how: 'failed' | 'gone'): string {
+  const outgoing = t.oldKernel === null ? undefined : md.members.find(m => m.device === t.oldKernel)
+  const live = outgoing !== undefined && !outgoing.faulty
+  const work = live ? 'copy' : 'rebuild'
+  const what = how === 'failed'
+    ? `the new disk ${t.newDiskId} failed while md was ${live ? 'copying' : 'rebuilding'} ${t.label} onto it, and md stopped the ${work}.`
+    : `the slice of the new disk ${t.newDiskId} is no longer in ${t.label} (the disk may have dropped off its bus), and the ${work} onto it stopped.`
+  const head = live
+    ? `${what} ${t.oldDiskId} is still a member of ${t.label}; ANAS did not fail, remove or wipe it. ${redundancySentence(md, t.label, false)}`
+    : `${what} ${redundancySentence(md, t.label, true)}`
+  const next = `If ${t.newDiskId} comes back healthy (a loose cable, say), Resume ${live ? 'copies' : 'rebuilds'} ${t.label} onto it again; to use another disk, Abandon this replace and start a new one with that disk.`
+  return [head, incomingCleanupSentence(cleanup, t), next].filter(s => s.length > 0).join(' ')
+}
+
+/** What md is doing when it holds another slice as the replacement (cases F and I: copying, then done). */
+function takenOverSentence(t: IncomingCleanupTarget, onto: TakenSlice, copying: boolean): string {
+  const name = onto.diskId === null ? onto.kernel : `${onto.diskId} (${onto.kernel})`
+  if (!copying)
+    return `md holds ${name} in ${t.label} as the replacement for the slice of ${t.oldDiskId} but is not copying onto it; 'mdadm --detail /dev/md/${t.label}' shows the band.`
+  const was = onto.hotSpare ? `the pool's hot spare in ${t.label}` : `a spare in ${t.label}`
+  const after = onto.hotSpare
+    ? `${t.label} has its full redundancy on ${name}, and the pool has no hot spare left`
+    : `and ${t.label} has its full redundancy on ${name}`
+  return `md is copying the slice of ${t.oldDiskId} onto ${name} by itself: ${name} was ${was}, and md took it as the replacement when the new disk ${t.newDiskId} failed or left ${t.label}. When the copy finishes, md marks the slice of ${t.oldDiskId} faulty and leaves it listed in ${t.label}${onto.hotSpare ? ', ' : ' '}${after}.`
+}
+
+/** The slice md took as the replacement, named by its disk when one of the pool's disks carries it (node proof, item e). */
+interface TakenSlice {
+  kernel: string
+  diskId: string | null
+  /** The disk is one the pool topology lists as its hot spare. */
+  hotSpare: boolean
+}
+
+/** Which of the pool's disks carries a band's slice `kernel` (its band slice read from the disk), or null. */
+/**
+ * Which disk the pool lists carries `kernel` as its slice of `band`: `owner`;
+ * `none` only when EVERY disk the pool lists was read and none carries it;
+ * `unknown` when a disk could not be read or the pool lists none (review 3,
+ * findings 6 and 7: unknown is not no).
+ */
+type SliceOwner
+  = | { code: 'owner', disk: AhrPool['disks'][number] }
+    | { code: 'none' }
+    | { code: 'unknown', reason: string }
+
+async function poolSliceOwner(executor: CommandExecutor, pool: Pick<AhrPool, 'name' | 'disks'>, band: number, kernel: string): Promise<SliceOwner> {
+  if (pool.disks.length === 0)
+    return { code: 'unknown', reason: 'the pool lists no disks to check it against' }
+  const unread: string[] = []
+  for (const disk of pool.disks) {
+    const tree = await readDiskTree(executor, byIdPath(disk.id))
+    if (tree === null) {
+      unread.push(disk.id)
+      continue
+    }
+    if (bandSlice(tree, pool.name, band)?.name === kernel)
+      return { code: 'owner', disk }
+  }
+  return unread.length > 0 ? { code: 'unknown', reason: `it could not read every disk of the pool (${unread.join(', ')})` } : { code: 'none' }
+}
+
+async function resolveTakenSlice(executor: CommandExecutor, pool: Pick<AhrPool, 'name' | 'disks'>, band: number, kernel: string): Promise<TakenSlice> {
+  const owner = await poolSliceOwner(executor, pool, band, kernel)
+  return owner.code === 'owner' ? { kernel, diskId: owner.disk.id, hotSpare: owner.disk.role === 'spare' } : { kernel, diskId: null, hotSpare: false }
+}
+
+/** A failed slice in the band that is neither the incoming's nor the outgoing's: named, left alone. */
+function otherFaultySliceSentence(label: string, kernel: string, newDiskId: string, oldDiskId: string): string {
+  return `${label} also lists the failed slice ${kernel}, which is not the slice of ${newDiskId} or of ${oldDiskId}; ANAS left it ('mdadm --detail /dev/md/${label}' shows it).`
+}
+
+/** The outgoing slice md took out of use and left listed (case I): named, left to the operator. */
+function outgoingLeftListedSentence(md: MdstatArray, t: IncomingCleanupTarget): string | null {
+  const outgoing = t.oldKernel === null ? undefined : md.members.find(m => m.device === t.oldKernel)
+  return outgoing?.faulty
+    ? `${t.label} still lists the slice of ${t.oldDiskId}, as faulty; ANAS leaves it for you to remove ('mdadm --detail /dev/md/${t.label}' shows it).`
+    : null
+}
+
+/**
+ * The halt sentence when md holds another slice as the replacement, or has
+ * rebuilt the band without the incoming (oracle 3): the job adds nothing to
+ * such a band, and says what md is doing or did.
+ */
+function bandTakenMessage(md: MdstatArray, state: Extract<ReplaceBandState, { code: 'taken-over' | 'done-without-incoming' }>, t: IncomingCleanupTarget, cleanup: IncomingCleanup, addedThisRun: boolean, onto: TakenSlice | null): string {
+  const said = incomingCleanupSentence(cleanup, t)
+  if (state.code === 'taken-over') {
+    const taken = onto ?? { kernel: state.onto, diskId: null, hotSpare: false }
+    const name = taken.diskId === null ? taken.kernel : `${taken.diskId} (${taken.kernel})`
+    return [
+      takenOverSentence(t, taken, state.copying),
+      said,
+      `ANAS did not touch ${name} or md's replacement mark, and did not fail, remove or wipe ${t.oldDiskId}. This replace has nothing left to copy onto ${t.newDiskId} in ${t.label}: Abandon it${state.copying && taken.hotSpare ? ', and attach a new hot spare once md has finished' : ''}.`,
+    ].filter(s => s.length > 0).join(' ')
+  }
+  return [
+    `md has already rebuilt ${t.label} without the new disk ${t.newDiskId}: ${redundancySentence(md, t.label, false)}`,
+    said,
+    outgoingLeftListedSentence(md, t) ?? '',
+    `This replace has nothing left to do in ${t.label}${addedThisRun ? '' : ', and ANAS added nothing to it'}: Abandon it.`,
+  ].filter(s => s.length > 0).join(' ')
+}
+
+/** What this run did to the band before it stopped, for the stall sentence (oracle 6). */
+interface BandActs {
+  removed: boolean
+  markCleared: boolean
+  added: boolean
+  askedCopy: boolean
+}
+
+/** What this run did to the band, as one sentence; `none` when it did nothing. */
+function bandActsSentence(t: IncomingCleanupTarget, acts: BandActs, none: string): string {
+  const done = [
+    ...(acts.removed ? [`removed the failed slice of ${t.newDiskId} from ${t.label}`] : []),
+    ...(acts.markCleared ? [`cleared md's replacement mark on the slice of ${t.oldDiskId}`] : []),
+    ...(acts.added ? [`added the slice of ${t.newDiskId} to ${t.label}`] : []),
+    ...(acts.askedCopy ? [`asked md to copy ${t.label} onto ${t.newDiskId}`] : []),
+  ]
+  return done.length === 0
+    ? none
+    : `In this run ANAS ${done.length === 1 ? done[0] : `${done.slice(0, -1).join(', ')} and ${done.at(-1)}`}; it changed nothing else.`
+}
+
+/** The halt sentence of a replace whose band md shows as neither done nor failed. */
+function replaceStalledMessage(t: IncomingCleanupTarget, seen: string, acts: BandActs): string {
+  return `ANAS stopped waiting on ${t.label}: md is not copying onto ${t.newDiskId}, and what it shows neither completes the replace nor says that ${t.newDiskId} failed (${seen}). ${bandActsSentence(t, acts, 'ANAS changed nothing more.')} Check 'cat /proc/mdstat' and 'mdadm --detail /dev/md/${t.label}' before you Resume.`
+}
+
+/**
+ * The halt sentence of a band whose outgoing slice could not be identified
+ * while md shows the band whole (review 3, finding 3): a read that could not
+ * see never says the outgoing is gone.
+ */
+function outgoingUnidentifiedMessage(md: MdstatArray, t: IncomingCleanupTarget, oldDiskRead: boolean, labelPattern: string, acts: BandActs): string {
+  const why = oldDiskRead ? `no partition of ${t.oldDiskId} carries the label of its ${t.label} slice` : `ANAS could not read ${t.oldDiskId}`
+  return `ANAS could not identify the slice of ${t.oldDiskId} in ${t.label}: ${why}. md shows ${t.label} whole (${replaceBandSeen(md, null, t.newKernel ?? '')}), so the slice of ${t.oldDiskId} may still be one of its members. ${bandActsSentence(t, acts, `ANAS added nothing to ${t.label} and changed nothing.`)} Check that ${t.oldDiskId} is attached and that 'lsblk -o NAME,PARTLABEL /dev/disk/by-id/${t.oldDiskId}' lists a partition labelled ${labelPattern}, then Resume, or Abandon the replace.`
+}
+
+/** What a replace's band shows when its wait ends: a terminal state of {@link replaceBandState}, or a copy md never started. */
+export type ReplaceWaitEnd
+  = | Exclude<ReplaceBandState, { code: 'copying' | 'not-started' }>
+    | { code: 'stalled', seen: string }
+
+export interface ReplaceWaitContext {
   poolName: string
   label: string
   kernelName: string
   /** The outgoing member's kernel partition name, when the disk is present. */
   oldPartKernel: string | null
+  /** The incoming slice's kernel partition name. */
+  newPartKernel: string
+  /**
+   * The band's entry read listed the incoming slice. A slice not listed is
+   * "gone" only once it was seen (here or in the wait): right after an
+   * `--add`, mdstat may not list it yet (review 2, finding 1).
+   */
+  incomingSeen: boolean
   pollIntervalMs: number
   updateProgress: (message: string) => void
   log: (line: string) => void
 }
 
 /**
- * Wait for one band's replace/rebuild copy to finish: the sync thread idle
- * AND the outgoing member (when present) no longer a healthy in-array member.
- * Observation only — like every wait, it never issues md commands.
+ * Wait for one band's replace or rebuild copy to end, on what md shows of the
+ * INCOMING slice ({@link replaceBandState}): in sync; failed (the first poll
+ * that lists it `(F)`); gone from the array once it was seen listed (at once,
+ * case J; a slice not listed YET after the `--add` waits with the transient);
+ * another slice held
+ * as the replacement (case F); the band rebuilt without it (case I); or a copy
+ * md never starts ({@link REPLACE_START_POLLS} idle polls). Every exit is a
+ * code; nothing here sleeps for ever. Observation only — it issues no md command.
  */
-async function waitForReplaceDone(executor: CommandExecutor, ctx: ReplaceWaitContext): Promise<void> {
+export async function waitForReplaceDone(executor: CommandExecutor, ctx: ReplaceWaitContext): Promise<ReplaceWaitEnd> {
+  let idlePolls = 0
+  let seen = ctx.incomingSeen
   for (;;) {
     const text = await execChecked(executor, CAT, MDSTAT_CAT_ARGS)
     const md = parseMdstat(text).find(a => a.kernelName === ctx.kernelName)
@@ -1683,26 +2245,135 @@ async function waitForReplaceDone(executor: CommandExecutor, ctx: ReplaceWaitCon
       throw new Error(`array ${ctx.label} went INACTIVE during the replace — daemon boot recovery (GT-8 ladder) is required before resuming`)
     if (mdCannotRebuild(md))
       throw new Error(bandLostDuringWaitMessage(ctx.label, mdCounts(md)))
-    if (md.sync) {
-      const speed = md.sync.speedKibPerSec !== null ? `${(md.sync.speedKibPerSec / 1024).toFixed(1)} MiB/s` : 'speed n/a'
-      const eta = md.sync.finishMinutes !== null ? `ETA ${Math.ceil(md.sync.finishMinutes)} min` : 'ETA n/a'
-      ctx.updateProgress(`${md.sync.action} ${ctx.label}: ${md.sync.percent.toFixed(1)}% (${speed}, ${eta})`)
-      await sleep(ctx.pollIntervalMs)
-      continue
+    seen ||= md.members.some(m => m.device === ctx.newPartKernel)
+    const raw = replaceBandState(md, ctx.oldPartKernel, ctx.newPartKernel)
+    // Not listed YET is not "left": until the slice was seen, it counts with the not-started transient.
+    const state: ReplaceBandState = raw.code === 'incoming-absent' && !seen ? { code: 'not-started' } : raw
+    if (state.code === 'copying') {
+      idlePolls = 0
+      if (md.sync) {
+        const speed = md.sync.speedKibPerSec !== null ? `${(md.sync.speedKibPerSec / 1024).toFixed(1)} MiB/s` : 'speed n/a'
+        const eta = md.sync.finishMinutes !== null ? `ETA ${Math.ceil(md.sync.finishMinutes)} min` : 'ETA n/a'
+        ctx.updateProgress(`${md.sync.action} ${ctx.label}: ${md.sync.percent.toFixed(1)}% (${speed}, ${eta})`)
+      }
+      else {
+        ctx.updateProgress(`${ctx.label}: md queued the copy behind another array`)
+      }
     }
-    if (md.syncDelayed || md.syncPending) {
-      ctx.updateProgress(`${ctx.label}: copy queued behind another array`)
-      await sleep(ctx.pollIntervalMs)
-      continue
+    else if (state.code === 'not-started') {
+      idlePolls++
+      if (idlePolls >= REPLACE_START_POLLS)
+        return { code: 'stalled', seen: replaceBandSeen(md, ctx.oldPartKernel, ctx.newPartKernel) }
+      ctx.updateProgress(`${ctx.label}: waiting for md to start the copy`)
     }
-    const oldEntry = ctx.oldPartKernel ? md.members.find(m => m.device === ctx.oldPartKernel) : undefined
-    if (oldEntry && !oldEntry.faulty) {
-      // want-replacement set but the copy has not started/landed yet.
-      await sleep(ctx.pollIntervalMs)
-      continue
+    else {
+      return state
     }
-    return
+    await sleep(ctx.pollIntervalMs)
   }
+}
+
+/** What Abandon of a replace did and saw on the pool's bands. */
+export type ReplaceLeftovers
+  = | { code: 'abandonable', said: string[], warnings: string[] }
+    | { code: 'left', sentence: string }
+
+/**
+ * Abandon of a guided replace (cr5.rp): clear what a failed incoming slice
+ * left on every band of the pool, before the intent goes. Only a mark ANAS
+ * could not read or clear keeps the intent (`left`): while it is set md takes
+ * any disk added as the replacement. Everything else it cannot settle — md
+ * copying onto another slice (case F), a failed slice it cannot remove, the
+ * outgoing slice md took out of use (case I) — goes, the intent with it, and
+ * is said in `warnings`. After its acts it reads the bands again, and every
+ * failed slice still listed that is not the outgoing slice is named
+ * (fold 2, point 4; node proof, item c).
+ */
+export async function clearReplaceLeftovers(
+  executor: CommandExecutor,
+  input: { pool: Pick<AhrPool, 'name' | 'disks'>, oldDiskId: string, newDiskId: string },
+  opts: { mdadmConfPath?: string, mdAttrs?: MdAttrs, settleMs?: number } = {},
+): Promise<ReplaceLeftovers> {
+  const { pool, oldDiskId, newDiskId } = input
+  const poolName = pool.name
+  const env: CleanupEnv = { attrs: opts.mdAttrs ?? MD_ATTRS, settleMs: opts.settleMs ?? REMOVE_SETTLE_MS }
+  const arrays = await resolveAhrArrays(executor, poolName, opts.mdadmConfPath)
+  const oldDisk = await readDiskTree(executor, byIdPath(oldDiskId))
+  const newDisk = await readDiskTree(executor, byIdPath(newDiskId))
+  const said: string[] = []
+  const warnings: string[] = []
+  const left: string[] = []
+  /** Per band: the outgoing slice, and the slices whose failed remove is already said. */
+  const named = new Map<number, { oldKernel: string | null, failed: Set<string> }>()
+  // eslint-disable-next-line e18e/prefer-array-to-sorted -- toSorted() is ES2023; this package targets ES2022 (no such lib member)
+  for (const [band, resolved] of [...arrays.entries()].sort((a, b) => a[0] - b[0])) {
+    const oldPart = bandSlice(oldDisk, poolName, band)
+    const newPart = bandSlice(newDisk, poolName, band)
+    const t: IncomingCleanupTarget = {
+      label: `${poolName}-r${band}`,
+      dev: resolved.dev,
+      kernelName: resolved.kernelName,
+      oldDiskId,
+      newDiskId,
+      oldKernel: oldPart?.name ?? null,
+      newKernel: newPart?.name ?? null,
+      newPartPath: newPart?.number != null ? partByIdPath(newDiskId, newPart.number) : null,
+    }
+    const failed = new Set<string>()
+    named.set(band, { oldKernel: t.oldKernel, failed })
+    const state = replaceBandState(resolved.md, t.oldKernel, t.newKernel)
+    const cleanup = await clearFailedIncoming(executor, resolved.md, t, env)
+    if (markLeftSentence(cleanup, t) !== null) {
+      left.push(incomingCleanupSentence(cleanup, t))
+      continue
+    }
+    const done = incomingCleanupDone(cleanup, t)
+    if (done.length > 0)
+      said.push(done)
+    const removeLeft = removeLeftSentence(cleanup, t)
+    if (removeLeft !== null && t.newKernel !== null) {
+      failed.add(t.newKernel)
+      warnings.push(removeLeft)
+    }
+    if (cleanup.mark.code === 'replacement-held')
+      warnings.push(`${takenOverSentence(t, await resolveTakenSlice(executor, pool, band, cleanup.mark.onto), cleanup.mark.copying)} ANAS left md's replacement mark on the slice of ${oldDiskId} in place.`)
+    if (state.code === 'done-without-incoming') {
+      const listed = outgoingLeftListedSentence(resolved.md, t)
+      if (listed !== null)
+        warnings.push(`md has already rebuilt ${t.label} without ${newDiskId}. ${listed}`)
+    }
+    // A failed slice this run could not match to the incoming disk (its disk
+    // is gone, or its slice cannot be identified on it): when the outgoing
+    // slice is known, it is not that, and no other disk of the pool carries
+    // it, it is in THIS array and is removed by the name mdstat lists.
+    if (t.oldKernel !== null) {
+      for (const m of resolved.md.members.filter(x => x.faulty && x.device !== t.oldKernel && x.device !== t.newKernel)) {
+        // Removed only when every disk of the pool was read and none carries it.
+        const owner = await poolSliceOwner(executor, pool, band, m.device)
+        if (owner.code !== 'none')
+          continue
+        const r = await removeFaultySlice(executor, t.dev, m.device, env.settleMs)
+        if (r.code === 'removed') {
+          warnings.push(`ANAS removed the failed slice ${m.device} from ${t.label}: ANAS could not match it to ${newDiskId}, it is not the slice of ${oldDiskId}, and no other disk of the pool carries it.`)
+        }
+        else if (r.code === 'failed') {
+          failed.add(m.device)
+          warnings.push(`ANAS could not remove the failed slice ${m.device} from ${t.label} (${r.detail}); remove it by hand with 'mdadm ${t.dev} --remove ${m.device}'.`)
+        }
+      }
+    }
+  }
+  if (left.length > 0)
+    return { code: 'left', sentence: `ANAS did not abandon the replace of ${oldDiskId} by ${newDiskId}: ${[...said, ...left].join(' ')} ANAS kept the expansion intent; Abandon again after that.` }
+  // Read the bands again: a failed slice still listed is never left unsaid.
+  for (const [band, resolved] of await resolveAhrArrays(executor, poolName, opts.mdadmConfPath)) {
+    const seen = named.get(band)
+    for (const m of resolved.md.members.filter(x => x.faulty && x.device !== seen?.oldKernel && !seen?.failed.has(x.device))) {
+      const owner = await poolSliceOwner(executor, pool, band, m.device)
+      warnings.push(`${pool.name}-r${band} still lists the failed slice ${m.device}${owner.code === 'owner' ? ` of ${owner.disk.id}` : ''}; ANAS did not remove it${owner.code === 'unknown' ? `, because ${owner.reason}` : ''}, and 'mdadm --detail /dev/md/${pool.name}-r${band}' shows it.`)
+    }
+  }
+  return { code: 'abandonable', said, warnings }
 }
 
 // ---- Re-add (story 11.9: the returned-disk verb) ---------------------------
@@ -1763,7 +2434,7 @@ export async function executeReadd(
   const rejects: string[] = []
   // eslint-disable-next-line e18e/prefer-array-to-sorted -- toSorted() is ES2023; this package targets ES2022 (no such lib member)
   for (const [band, array] of [...arrays.entries()].sort((a, b) => a[0] - b[0])) {
-    const part = disk.parts.find(p => p.partlabel !== null && bandLabelRe(pool.name, band).test(p.partlabel))
+    const part = bandSlice(disk, pool.name, band)
     if (!part)
       continue
     // Already an active in-sync member? Nothing to do for this band.

@@ -1,0 +1,2 @@
+mdadm: Marked /dev/mapper/gtr-a (device 0 in /dev/md/gtr) for replacement
+mdadm: /dev/mapper/gtr-s is active and cannot be a replacement

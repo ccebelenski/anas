@@ -2,7 +2,7 @@ import type { AhrCapacity, AhrExpansionIntent, AhrExpansionStep, AhrPool, AhrPre
 import type { AhrExpansionPlan } from '../ahr-layout.js'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -180,9 +180,24 @@ function pinConf(pins: [string, string][]): void {
   process.env.ANAS_MDADM_CONF = path
 }
 
+/**
+ * cr5.rp: a live replace reads the outgoing member's md sysfs state before its
+ * `--add` (a stale replacement mark is cleared first). The world's members
+ * answer `in_sync`, as case A's capture shows them before the replace.
+ */
+function memberStates(): void {
+  const root = mkdtempSync(join(tmpdir(), 'anas-ahr-sys-'))
+  for (const [md, member] of [['md127', 'sdq1'], ['md127', 'sdr1'], ['md127', 'sds1'], ['md126', 'sdr2'], ['md126', 'sds2']]) {
+    mkdirSync(join(root, `sys/block/${md}/md/dev-${member}`), { recursive: true })
+    writeFileSync(join(root, `sys/block/${md}/md/dev-${member}/state`), 'in_sync\n')
+  }
+  process.env.ANAS_SELFHEAL_KERNEL_ROOT = root
+}
+
 /** Register the baseline tank world on a fresh MockExecutor. */
 function world(opts: { mdstat?: string | string[], r2Export?: string, pins?: [string, string][] } = {}): MockExecutor {
   pinConf(opts.pins ?? [['tank-r1', R1_UUID], ['tank-r2', R2_UUID], ['tank-r3', R3_UUID]])
+  memberStates()
   const executor = new MockExecutor()
   const mdstat = opts.mdstat ?? MDSTAT_BASE
   if (Array.isArray(mdstat))

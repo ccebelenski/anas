@@ -1,0 +1,176 @@
+===== CASE A: raid5 [3/3], --replace a --with n, the INCOMING n is failed with mdadm --fail mid-copy
+--- spare added
+  dev-dm-0: state=in_sync slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-3: state=spare slot=none
+--- replace running
+  dev-dm-0: state=in_sync,want_replacement slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-3: state=spare,replacement slot=0
+--- incoming failed (mdadm --fail), +3 s
+  dev-dm-0: state=in_sync,want_replacement slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-3: state=faulty,replacement slot=none
+--- +13 s
+  dev-dm-0: state=in_sync,want_replacement slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-3: state=faulty,replacement slot=none
+--- mdadm --wait rc: 1
+--- incoming removed
+  dev-dm-0: state=in_sync,want_replacement slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+===== CASE B: same, the INCOMING n starts returning real I/O errors mid-copy (dm error target)
+--- replace running
+  dev-dm-0: state=in_sync,want_replacement slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-3: state=spare,replacement slot=0
+--- incoming I/O dead, +6 s
+  dev-dm-0: state=in_sync,want_replacement slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-3: state=faulty,replacement slot=none
+--- +16 s
+  dev-dm-0: state=in_sync,want_replacement slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-3: state=faulty,replacement slot=none
+===== CASE C: raid5 already degraded [3/2] (outgoing dead and removed), n added as spare and rebuilding, n dies (I/O) mid-rebuild
+--- degraded
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+--- rebuild onto n running
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-3: state=spare slot=0
+--- n I/O dead, +6 s
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-3: state=faulty,write_error slot=none
+--- +14 s
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-3: state=faulty,write_error slot=none
+--- mdadm --wait rc: 1
+===== CASE D: raid1 [2/2], --replace a --with n, n dies (I/O) mid-copy
+--- replace running
+  dev-dm-0: state=in_sync,want_replacement slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=spare,replacement slot=0
+--- incoming I/O dead, +6 s
+  dev-dm-0: state=in_sync,want_replacement slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=faulty,write_error,replacement slot=none
+--- +14 s
+  dev-dm-0: state=in_sync,want_replacement slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=faulty,write_error,replacement slot=none
+===== CASE E: after the incoming n failed and was removed, the outgoing a still carries want_replacement. Is it cleared by hand, and what does a NEW spare do while it is set?
+--- a second --replace --with the FAULTY n: mdadm: Marked /dev/mapper/gtr-a (device 0 in /dev/md/gtr) for replacement
+--- faulty incoming removed; a still want_replacement
+  dev-dm-0: state=in_sync,want_replacement slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+--- a NEW spare s added while want_replacement is set (nothing else asked)
+  dev-dm-0: state=in_sync,want_replacement slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-4: state=spare,replacement slot=0
+--- clear by hand: echo -want_replacement > dev-dm-0/state: rc=0
+--- after the clear
+  dev-dm-0: state=in_sync slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+--- a spare t added after the clear
+  dev-dm-0: state=in_sync slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-5: state=spare slot=none
+===== CASE F: the band has its own hot spare s (S) attached; --replace a --with n; n dies. Does md take the spare by itself?
+--- hot spare s attached
+  dev-dm-0: state=in_sync slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-4: state=spare slot=none
+--- replace onto n running, s still a spare
+  dev-dm-0: state=in_sync,want_replacement slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-3: state=spare,replacement slot=0
+  dev-dm-4: state=spare slot=none
+--- n I/O dead, +6 s
+  dev-dm-0: state=in_sync,want_replacement slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-3: state=faulty,replacement slot=none
+  dev-dm-4: state=spare,replacement slot=0
+--- --remove of the faulty n: mdadm: hot removed /dev/mapper/gtr-n from /dev/md/gtr
+--- clear the mark while md copies onto s: rc=0
+--- after the clear attempt
+  dev-dm-0: state=in_sync slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-4: state=spare,replacement slot=0
+===== CASE G: the mark cleared with NO trailing newline (printf), and a stale mark followed by --add then --replace --with the slice md already took
+--- state before: in_sync,want_replacement
+--- printf (no newline) clear: rc=0; state after: in_sync
+--- mark set again by hand: rc=0; state: in_sync,want_replacement
+--- stale mark, then a plain --add of s
+  dev-dm-0: state=in_sync,want_replacement slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-4: state=spare,replacement slot=0
+--- --replace a --with s, s already the replacement: mdadm: Marked /dev/mapper/gtr-a (device 0 in /dev/md/gtr) for replacement
+--- after that --replace
+  dev-dm-0: state=in_sync,want_replacement slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-4: state=spare,replacement slot=0
+===== CASE H: a live replace run to COMPLETION (raid5), polled every 0.5 s until md is idle; what the landed band shows
+--- landed
+  dev-dm-0: state=faulty slot=none
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-3: state=in_sync slot=0
+--- --remove of the outgoing a: mdadm: hot removed /dev/mapper/gtr-a from /dev/md/gtr
+--- outgoing removed
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-3: state=in_sync slot=0
+===== CASE I: case F run to COMPLETION: hot spare s attached, replace a with n, n dies, md finishes onto s
+--- n dead, md copying onto s
+  dev-dm-0: state=in_sync,want_replacement slot=0
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-3: state=faulty,replacement slot=none
+  dev-dm-4: state=spare,replacement slot=0
+--- md finished onto the spare by itself
+  dev-dm-0: state=faulty slot=none
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-3: state=faulty,replacement slot=none
+  dev-dm-4: state=in_sync slot=0
+--- a plain --add of n (healthy again? no: still dead) skipped; --remove of faulty n: mdadm: hot removed /dev/mapper/gtr-n from /dev/md/gtr
+--- --remove of the outgoing a (now faulty): mdadm: hot removed /dev/mapper/gtr-a from /dev/md/gtr
+--- after both removes
+  dev-dm-1: state=in_sync slot=1
+  dev-dm-2: state=in_sync slot=2
+  dev-dm-4: state=in_sync slot=0
+===== CASE J (kernel 7.0.14-pve, mdadm 4.4): the INCOMING disk is physically hot-unplugged mid-copy (real QEMU SCSI disks, 200 MiB partitions, by-id paths); which --remove still works
+--- replace running
+  dev-sdb1: in_sync,want_replacement
+  dev-sdc1: in_sync
+  dev-sdd1: in_sync
+  dev-sde1: spare,replacement
+--- incoming hot-unplugged, +6 s
+  dev-sdb1: in_sync,want_replacement
+  dev-sdc1: in_sync
+  dev-sdd1: in_sync
+  dev-sdb1: in_sync,want_replacement
+  dev-sdc1: in_sync
+  dev-sdd1: in_sync

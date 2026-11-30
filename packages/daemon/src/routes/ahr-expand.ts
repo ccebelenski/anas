@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto'
 import { AhrExpandRequest, AhrReplaceRequest, DiskId, PoolName } from '@anas/shared'
 import { guardCheck, guardConfirm, guarded, GuardReads, refusalBody, sendRefusal } from '../safety/guard.js'
 import { inventoryUnreadableRefusal } from '../services/ahr-disk-recheck.js'
-import { executeReadd } from '../services/ahr-expand-exec.js'
+import { clearReplaceLeftovers, executeReadd } from '../services/ahr-expand-exec.js'
 // The §5.3 recompute-and-continue core is shared with the daemon boot scan
 // (services/ahr-boot-scan.ts) — ONE implementation, no drift (single source).
 import { computePlan, resolveApproved, resumeExpansion, submitExpansion } from '../services/ahr-expand-resume.js'
@@ -579,6 +579,9 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
         `Current layout: ${layout}; usable ${fmtKnownBytes(pool.capacity.usableBytes)}${pool.capacity.pendingBytes > 0 ? `, ${fmtBytes(pool.capacity.pendingBytes)} pending` : ''}.`,
         `Steps that already completed (grown arrays, added capacity) remain in effect; the remaining steps simply never run.`,
         `The approved disk set (${intent.approvedDisks.join(', ')}) is forgotten.`,
+        ...(intent.replacedDisk && intent.replacementDisk
+          ? [`For the replace of ${intent.replacedDisk} by ${intent.replacementDisk}: ANAS removes a failed slice of ${intent.replacementDisk} that a band still lists, where it can name the slice, and clears md's replacement mark on the slices of ${intent.replacedDisk} unless md is copying onto another slice; the job says what it did and what it left. ANAS does not fail, remove or wipe ${intent.replacedDisk} itself.`]
+          : []),
       ],
     })) {
       return reply
@@ -589,8 +592,21 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
       { ...identity, params: { pool: pool.name, intent: intent.id } },
       guarded(spec, pre, async (live, { updateProgress }) => {
         updateProgress(`Abandoning expansion intent ${live.intent!.id}`)
+        // cr5.rp: a replace whose incoming disk failed can leave the failed
+        // slice and md's replacement mark behind (a restart, a cleanup that
+        // did not finish); they go before the intent does, or the intent stays.
+        const { replacedDisk, replacementDisk } = live.intent!
+        const warnings: string[] = []
+        if (replacedDisk && replacementDisk) {
+          const leftovers = await clearReplaceLeftovers(executor, { pool: live, oldDiskId: replacedDisk, newDiskId: replacementDisk }, { mdadmConfPath })
+          if (leftovers.code === 'left')
+            throw new Error(leftovers.sentence)
+          for (const said of leftovers.said)
+            updateProgress(said)
+          warnings.push(...leftovers.warnings)
+        }
         await clearIntent(live.name, intentDir)
-        return { abandoned: live.name }
+        return { abandoned: live.name, ...(warnings.length > 0 ? { warnings } : {}) }
       }),
       { locks: pre.locks },
     )

@@ -1,0 +1,4 @@
+md127 : active raid1 dm-2[2](F) dm-1[1] dm-0[0]
+      408576 blocks super 1.2 [2/2] [UU]
+      
+unused devices: <none>

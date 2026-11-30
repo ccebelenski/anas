@@ -250,6 +250,23 @@ export function mdCannotRebuild(md: MdstatArray): boolean {
 }
 
 /**
+ * Is `device` a member md holds in sync, as far as /proc/mdstat can prove it
+ * (cr5.rp)? mdstat prints NO flag on a member that holds a slot while md is
+ * still rebuilding it (captured 2026-11-30: `dm-3[3]` during a rebuild, sysfs
+ * `spare`), so the flags alone never say "in sync": the member is listed
+ * without `(F)`, `(S)` or `(R)` and every slot is in sync (`[n/n]`; a member
+ * md is rebuilding leaves its slot out of the count, and one it copies onto
+ * in a replace is `(R)`). A sync line does not change it: a `check` over a
+ * whole band is not a rebuild of a member. Counts it cannot read answer false.
+ */
+export function mdMemberInSync(md: MdstatArray, device: string): boolean {
+  const member = md.members.find(m => m.device === device)
+  if (!member || member.faulty || member.spare || member.replacement)
+    return false
+  return md.raidDevices !== null && md.activeDevices !== null && md.activeDevices === md.raidDevices
+}
+
+/**
  * Does mdstat show that a member was being rebuilt on this failed array, or
  * was added to it since? (Reviews 2 and 3.) The proven hand recovery holds
  * only while nothing was added: after an add md "recovers" without sources,
