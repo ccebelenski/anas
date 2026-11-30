@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify'
 import type { CommandExecutor } from '../executor/types.js'
 import type { LockClaim, LockMode } from '../jobs/locks.js'
 import type { JobQueue } from '../jobs/queue.js'
+import type { PoolMount } from '../parsers/zfs-list.js'
 import type { ParsedPoolStatus } from '../parsers/zpool-status.js'
 import type { ConfirmStore } from '../safety/confirm.js'
 import type { Advisory, Gate, GuardReads, GuardSpec, ObjectView, Refusal } from '../safety/guard.js'
@@ -15,6 +16,7 @@ import { parseByIdToKernel, parseByIdToKernelFull, parseDiskByIdListing, wholeDi
 import { parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
 import { hasMount } from '../parsers/fstab.js'
 import { PVE_STORAGE_CFG } from '../parsers/pve-storage.js'
+import { parsePoolMountpoints } from '../parsers/zfs-list.js'
 import { parseZpoolFeature, parseZpoolGet } from '../parsers/zpool-get.js'
 import { execZpool, parseZpoolList, unmanagedPoolName, zfsUnavailableReason, zfsUnavailableRefusal, zpoolListUnreadable } from '../parsers/zpool-list.js'
 import { parsePoolBusyState, parseZpoolStatusPool, readZpoolStatusAnswer } from '../parsers/zpool-status.js'
@@ -28,7 +30,7 @@ import { fstabFile } from '../services/fstab-file.js'
 import { createIscsiClaimCache, heldByLun, heldByLunRefusal, LIO_UNREADABLE_KEY, lioUnreadableAdvisory } from '../services/iscsi-held.js'
 import { mountTargetGate, mountTargetRefusal, normalizeMountpointPath, swapStageGate, swapStageRefusal } from '../services/mounts.js'
 import { BLKID_AMBIVALENT, BLKID_FOUND, BLKID_NOTHING, blkidContentSignatures, blkidPartEntryName, LSBLK_NONE_FOUND, parsePartitionProbe, PART_BY_ID_RE, PARTITION_PROBE_ARGS } from '../services/partition-device.js'
-import { poolReferenceKey, poolReferenceWarning, poolUnreadableWarning, readPoolReferences } from '../services/pool-references.js'
+import { poolReferenceKey, poolReferenceWarning, poolUnreadableWarning, readPoolReferences, readZfsScopePaths } from '../services/pool-references.js'
 import { loadPveFootprint, systemPoolRefusalFrom } from '../services/pve-footprint.js'
 import { buildCapability, buildExpansionTargets, busyDetail, detectLocalZfsVersion, RAIDZ_EXPANSION_FEATURE, raidzDegradedDetail, raidzParity } from '../services/zfs-expansion.js'
 import { syncZfsImportUnit } from '../services/zfs-import-unit.js'
@@ -344,45 +346,6 @@ async function evaluateDiskOwnership(
       return 'shared'
   }
   return 'exclusive'
-}
-
-/** The pool root dataset's mountpoint + mounted flag (story 3.27). */
-interface PoolMount {
-  /** The `mountpoint` property value: a path, or `legacy`/`none`/`-`. */
-  mountpoint: string
-  /** Whether the `mounted` property reports `yes`. */
-  mounted: boolean
-}
-
-/**
- * Parse `zfs list -H -o name,mountpoint,mounted` into a dataset-name →
- * {mountpoint, mounted} map. Tab-separated, header-less rows. Pure and total:
- * malformed rows are skipped, never throws. Keyed by full dataset name so the
- * caller looks up a pool root by its bare name.
- */
-export function parsePoolMountpoints(text: string): Map<string, PoolMount> {
-  const out = new Map<string, PoolMount>()
-  for (const rawLine of text.split('\n')) {
-    const line = rawLine.replace(TRAILING_CR_RE, '')
-    if (line.trim() === '')
-      continue
-    const parts = line.split('\t')
-    if (parts.length < 3)
-      continue
-    const name = parts[0].trim()
-    if (!name)
-      continue
-    out.set(name, { mountpoint: parts[1].trim(), mounted: parts[2].trim() === 'yes' })
-  }
-  return out
-}
-
-/** The pool part of a ZFS name: `tank` of `tank/a`, of a snapshot `tank@s`, and of a bind mount's findmnt source `tank/a[/sub]`. */
-const ZFS_NAME_POOL_END_RE = /[/@[]/
-
-/** Is this ZFS name (a dataset, or a findmnt zfs SOURCE) on `pool`? (cr.57, review L25) */
-function datasetOfPool(name: string, pool: string): boolean {
-  return name.split(ZFS_NAME_POOL_END_RE, 1)[0] === pool
 }
 
 /**
@@ -858,54 +821,14 @@ export async function poolRoutes(
   const diskIdentityCache = opts.diskIdentityCache ?? new DiskIdentityCache(executor)
 
   /**
-   * The paths the pool owns (story cr.24) — every dataset's mountpoint, read
-   * FRESH each call so the confirm door and the job see the pool as it is now
-   * (the job-time re-read is the whole point of ruling (j)). Only path
-   * mountpoints count: `legacy`/`none`/`-` have no path a reference points at.
-   *
-   * cr.57 (review L25), two more facts: a `mountpoint=legacy` dataset has a
-   * path all the same — wherever it is MOUNTED (fstab or by hand) — so every
-   * live mount whose filesystem is one of the pool's datasets (`findmnt`,
-   * fstype `zfs`, source `<pool>` or `<pool>/…`) adds its target; and a read
-   * that fails is `unreadable`, never "the pool has no paths" (the strict
-   * read here; `readPoolMountpoints` stays fail-open for its other callers).
-   */
-  async function poolOwnedPaths(poolName: string): Promise<{ paths: string[], unreadable: boolean }> {
-    const paths = new Set<string>()
-    let unreadable = false
-    const list = await executor.exec(ZFS, ['list', '-H', '-o', 'name,mountpoint,mounted'])
-    if (list.exitCode === 0) {
-      for (const [dataset, m] of parsePoolMountpoints(list.stdout)) {
-        if (datasetOfPool(dataset, poolName) && m.mountpoint.startsWith('/'))
-          paths.add(m.mountpoint)
-      }
-    }
-    else {
-      unreadable = true
-    }
-    // cr.60 (L26): the ONE strict mount-table read (a wrong shape at any
-    // depth is unreadable too; `datasetOfPool` already cuts a bind's
-    // `[fsroot]` suffix, so `tank[/home]` counts as pool tank's).
-    const mounted = await readFindmntTable(executor, ['--json', '--real'])
-    if (mounted !== null) {
-      for (const fs of parseFindmnt(mounted)) {
-        if (fs.fstype === 'zfs' && fs.target.startsWith('/') && datasetOfPool(fs.source, poolName))
-          paths.add(fs.target)
-      }
-    }
-    else {
-      unreadable = true
-    }
-    return { paths: [...paths], unreadable }
-  }
-
-  /**
    * The ONE "what references this pool" answer (story cr.24). The reference
    * sources come from the same paths the share/backup/schedule/mount routes
-   * edit; absent options leave a source unchecked (never unreadable).
+   * edit; absent options leave a source unchecked (never unreadable). The
+   * pool's OWN paths come from the one scope reader (cr5.dr), fresh like every
+   * other reference read.
    */
   async function poolReferences(poolName: string) {
-    const owned = await poolOwnedPaths(poolName)
+    const owned = await readZfsScopePaths(executor, poolName)
     return readPoolReferences({
       executor,
       pool: poolName,

@@ -1,8 +1,10 @@
 import type { CommandExecutor } from '../executor/types.js'
 import { effectiveArchiveKind, isPathWithin, zvolDatasetFromPath } from '@anas/shared'
 import { parseExports } from '../parsers/exports.js'
+import { parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
 import { parseFstab } from '../parsers/fstab.js'
 import { parseSmbConf, SMB_OTHER_CONFIG_WARNING, smbOtherConfiguration } from '../parsers/smb-conf.js'
+import { parsePoolMountpoints } from '../parsers/zfs-list.js'
 import { BACKUP_UNIT_KIND, readAllTasks as readAllBackupTasks } from './backup-units.js'
 import { CLOUD_UNIT_KIND, readAllTasks as readAllCloudTasks } from './cloud-units.js'
 import { exportsFile } from './exports-file.js'
@@ -43,7 +45,14 @@ import { listServiceUnitsChecked } from './systemd-unit-store.js'
  * fail-opens to the distro default), so reporting it would warn on every pool
  * that merely has the default on. Only the AHR node-level `anas-scrub` timer
  * dangles (its pool list names a pool that will no longer exist) and is listed.
+ *
+ * Story cr5.dr widened the READER from pools to any ZFS SCOPE: the pool's name
+ * space IS a dataset name space, so a dataset door passes the dataset's full
+ * name as `ctx.pool` and the same matching answers "at or under the dataset"
+ * (see {@link readDatasetReferences}).
  */
+
+const ZFS = '/usr/sbin/zfs'
 
 /** The kinds of reference this helper can find, and can fail to read. */
 export type PoolReferenceKind
@@ -95,8 +104,11 @@ export interface PoolReferenceRead {
 export interface PoolReferenceContext {
   executor: CommandExecutor
   /**
-   * The pool's name — the pool-rooted namespace references are matched by
-   * (replication source/target pool, snapshot / AHR scrub targets).
+   * The scope in the ZFS dataset-name namespace, matched by the name-based
+   * kinds (replication source/target, snapshot / AHR scrub targets): a POOL
+   * name today; since cr5.dr a dataset door passes the dataset's FULL name
+   * ({@link readDatasetReferences}), and "in the namespace" reads as "at or
+   * under the scope".
    */
   pool: string
   /**
@@ -160,9 +172,19 @@ export function poolReferenceKey(ref: PoolReference): string {
   return `${ref.kind}|${ref.name}|${ref.path}`
 }
 
-/** Is a dataset-name IN the pool's dataset namespace (pool root or below)? */
-function datasetOnPool(dataset: string, pool: string): boolean {
-  return dataset === pool || dataset.startsWith(`${pool}/`)
+/** What ends a ZFS dataset name inside a wider name: a snapshot `@`, or a bind mount's findmnt source suffix `tank/a[/sub]`. */
+const ZFS_NAME_SUFFIX_RE = /[@[]/
+
+/**
+ * Is a ZFS name (a dataset, or a findmnt zfs SOURCE carrying a `[/sub]` bind
+ * suffix) at or under `scope`? The scope is a pool name or (cr5.dr) a dataset
+ * name: `tank` covers the whole pool; `tank/a` covers `tank/a` and `tank/a/b`
+ * but never the sibling `tank/ab` and never the parent `tank`. For a pool
+ * scope this is exactly the old pool-rooted reading (a pool name has no `/`).
+ */
+function nameAtOrUnder(name: string, scope: string): boolean {
+  const dataset = name.split(ZFS_NAME_SUFFIX_RE, 1)[0]
+  return dataset === scope || dataset.startsWith(`${scope}/`)
 }
 
 const TRAILING_SLASHES_RE = /\/+$/
@@ -184,7 +206,7 @@ function isOwnMount(entry: { spec: string, mountpoint: string, fstype: string },
     return false
   if (own.mountpoints?.some(mp => samePath(mp, entry.mountpoint)))
     return true
-  return own.zfsDatasets === true && entry.fstype === 'zfs' && datasetOnPool(entry.spec, ctx.pool)
+  return own.zfsDatasets === true && entry.fstype === 'zfs' && nameAtOrUnder(entry.spec, ctx.pool)
 }
 
 /**
@@ -259,7 +281,7 @@ export async function readPoolReferences(ctx: PoolReferenceContext): Promise<Poo
             // An `img` archive's source may be a ZVOL DEVICE (`/dev/zvol/<pool>/<vol>`),
             // which is not a path under a mountpoint — match it by its dataset name.
             const dataset = zvolDatasetFromPath(archive.path)
-            if (dataset && datasetOnPool(dataset, ctx.pool))
+            if (dataset && nameAtOrUnder(dataset, ctx.pool))
               refs.push({ kind: 'backup', name: task.name, path: archive.path })
           }
         }
@@ -282,17 +304,23 @@ export async function readPoolReferences(ctx: PoolReferenceContext): Promise<Poo
       if (!replication.complete)
         unreadableSources.push({ kind: 'replication', unreadable: true })
       for (const task of replication.tasks) {
-        if (task.source.pool === ctx.pool) {
-          const dataset = task.source.dataset === '' ? ctx.pool : `${task.source.pool}/${task.source.dataset}`
-          refs.push({ kind: 'replication', name: task.name, path: dataset })
-        }
-        // A LOCAL target on this pool (stage-3 `location.kind` defaults to local):
-        // a remote target's zfs recv runs on the other node and does not live here.
+        // cr5.dr: the task's FULL dataset names are matched against the scope,
+        // not its pool part alone — a dataset destroy names a task whose
+        // source dataset IS the dataset or sits below it. For a pool scope
+        // this answers exactly what `task.source.pool === ctx.pool` did (the
+        // full name always lives inside its pool's namespace).
+        const sourcePath = task.source.dataset === '' ? task.source.pool : `${task.source.pool}/${task.source.dataset}`
+        if (nameAtOrUnder(sourcePath, ctx.pool))
+          refs.push({ kind: 'replication', name: task.name, path: sourcePath })
+        // A LOCAL target on this scope (stage-3 `location.kind` defaults to
+        // local): a remote target's zfs recv runs on the other node and does
+        // not live here.
         const location = task.target.location
-        if (task.target.pool === ctx.pool && (location === undefined || location.kind === 'local')) {
+        if (location === undefined || location.kind === 'local') {
           const dataset = task.target.dataset ?? ''
-          const targetPath = dataset === '' ? ctx.pool : `${task.target.pool}/${dataset}`
-          refs.push({ kind: 'replication', name: task.name, path: targetPath })
+          const targetPath = dataset === '' ? task.target.pool : `${task.target.pool}/${dataset}`
+          if (nameAtOrUnder(targetPath, ctx.pool))
+            refs.push({ kind: 'replication', name: task.name, path: targetPath })
         }
       }
     }
@@ -302,7 +330,7 @@ export async function readPoolReferences(ctx: PoolReferenceContext): Promise<Poo
       if (!schedules.complete)
         unreadableSources.push({ kind: 'snapshot-schedule', unreadable: true })
       for (const schedule of schedules.schedules) {
-        if (schedule.target.kind === 'zfs' && datasetOnPool(schedule.target.dataset, ctx.pool))
+        if (schedule.target.kind === 'zfs' && nameAtOrUnder(schedule.target.dataset, ctx.pool))
           refs.push({ kind: 'snapshot-schedule', name: schedule.name, path: schedule.target.dataset })
         if (schedule.target.kind === 'ahr' && schedule.target.pool === ctx.pool)
           refs.push({ kind: 'snapshot-schedule', name: schedule.name, path: schedule.target.pool })
@@ -344,30 +372,88 @@ export async function readPoolReferences(ctx: PoolReferenceContext): Promise<Poo
   return { refs, unreadableSources }
 }
 
+/** What {@link readZfsScopePaths} answers: the paths the scope owns, and whether that could be fully read. */
+export interface ZfsScopePaths {
+  paths: string[]
+  /** The `zfs list` or the mount-table read failed — `paths` holds only what WAS read, and the door discloses it (cr.57 / review L25). */
+  unreadable: boolean
+}
+
+/**
+ * The ONE derivation of "the paths a ZFS scope owns" (story cr5.dr: lifted out
+ * of the pool routes' closure so the pool door and the dataset door ask the
+ * same question and get the same answer). `scope` is a POOL name or a DATASET
+ * name: for `tank` every dataset of the pool, for `tank/a` the dataset and its
+ * descendants — never the sibling `tank/ab`, never the parent `tank`.
+ *
+ * Read FRESH each call so the confirm door and the job see the scope as it is
+ * now (the job-time re-read is the whole point of ruling (j)). Only path
+ * mountpoints count: `legacy`/`none`/`-` have no path a reference points at.
+ *
+ * cr.57 (review L25), two more facts: a `mountpoint=legacy` dataset has a
+ * path all the same — wherever it is MOUNTED (fstab or by hand) — so every
+ * live mount whose filesystem is one of the scope's datasets (`findmnt`,
+ * fstype `zfs`, source at or under the scope) adds its target; and a read
+ * that fails is `unreadable`, never "the scope has no paths" (the strict
+ * read here; `readPoolMountpoints` stays fail-open for its other callers).
+ */
+export async function readZfsScopePaths(executor: CommandExecutor, scope: string): Promise<ZfsScopePaths> {
+  const paths = new Set<string>()
+  let unreadable = false
+  const list = await executor.exec(ZFS, ['list', '-H', '-o', 'name,mountpoint,mounted'])
+  if (list.exitCode === 0) {
+    for (const [dataset, m] of parsePoolMountpoints(list.stdout)) {
+      if (nameAtOrUnder(dataset, scope) && m.mountpoint.startsWith('/'))
+        paths.add(m.mountpoint)
+    }
+  }
+  else {
+    unreadable = true
+  }
+  // cr.60 (L26): the ONE strict mount-table read (a wrong shape at any
+  // depth is unreadable too; `nameAtOrUnder` already cuts a bind's `[fsroot]`
+  // suffix, so `tank[/home]` counts as pool tank's).
+  const mounted = await readFindmntTable(executor, ['--json', '--real'])
+  if (mounted !== null) {
+    for (const fs of parseFindmnt(mounted)) {
+      if (fs.fstype === 'zfs' && fs.target.startsWith('/') && nameAtOrUnder(fs.source, scope))
+        paths.add(fs.target)
+    }
+  }
+  else {
+    unreadable = true
+  }
+  return { paths: [...paths], unreadable }
+}
+
 /**
  * The confirm-door sentence for ONE reference (story cr.24). The KIND and the
  * NAME are always present so the operator can act on the warning, and the path
  * says where it points at. ASCII only (the confirm body can become a job error
  * and a notification body line — the mojibake rule).
+ *
+ * `noun` names the scope the reference sits on: `'pool'` everywhere it always
+ * did, `'dataset'` for the dataset destroy door (cr5.dr) — the one word the
+ * two doors differ by.
  */
-export function poolReferenceWarning(ref: PoolReference): string {
+export function poolReferenceWarning(ref: PoolReference, noun: 'pool' | 'dataset' = 'pool'): string {
   switch (ref.kind) {
     case 'smb':
-      return `SMB share '${ref.name}' serves '${ref.path}', which is a path on this pool, and will stop working`
+      return `SMB share '${ref.name}' serves '${ref.path}', which is a path on this ${noun}, and will stop working`
     case 'nfs':
-      return `NFS export '${ref.name}' serves a path on this pool and will stop working`
+      return `NFS export '${ref.name}' serves a path on this ${noun} and will stop working`
     case 'backup':
-      return `Backup task '${ref.name}' backs up '${ref.path}', which lives on this pool - the source disappears with it`
+      return `Backup task '${ref.name}' backs up '${ref.path}', which lives on this ${noun} - the source disappears with it`
     case 'replication':
-      return `Replication task '${ref.name}' references '${ref.path}' on this pool and will break`
+      return `Replication task '${ref.name}' references '${ref.path}' on this ${noun} and will break`
     case 'cloud':
-      return `Cloud-sync task '${ref.name}' syncs '${ref.path}', which lives on this pool`
+      return `Cloud-sync task '${ref.name}' syncs '${ref.path}', which lives on this ${noun}`
     case 'snapshot-schedule':
-      return `Snapshot schedule '${ref.name}' takes snapshots of '${ref.path}' on this pool`
+      return `Snapshot schedule '${ref.name}' takes snapshots of '${ref.path}' on this ${noun}`
     case 'scrub-schedule':
-      return `Scrub schedule '${ref.name}' targets '${ref.path}' on this pool`
+      return `Scrub schedule '${ref.name}' targets '${ref.path}' on this ${noun}`
     case 'mount':
-      return `Mount '${ref.name}' is mounted beneath this pool and will stop working`
+      return `Mount '${ref.name}' is mounted beneath this ${noun} and will stop working`
   }
 }
 
@@ -408,7 +494,7 @@ export function poolUnreadableWarning(source: UnreadablePoolSource, pool: string
  */
 export function poolReferenceWarnings(read: PoolReferenceRead, pool: string): string[] {
   return [
-    ...read.refs.map(poolReferenceWarning),
+    ...read.refs.map(ref => poolReferenceWarning(ref)),
     ...read.unreadableSources.map(s => poolUnreadableWarning(s, pool)),
   ]
 }
@@ -497,4 +583,62 @@ export function mountUnreadableWarning(source: UnreadablePoolSource, mountpoint:
     default:
       return poolUnreadableWarning(source, mountpoint)
   }
+}
+
+// ---------------------------------------------------------------------------
+// Story cr5.dr — what rides a DATASET destroy. The confirm names EVERY
+// reference to the dataset or to anything its destroy takes with it (a
+// non-recursive destroy of a dataset that has children does not run at all,
+// so the descendant scope is right in both modes). The SAME reader as the
+// pools, scoped by the dataset's full name; the sentences say "this dataset"
+// instead of "this pool" — one word, one parameter, the pool door unchanged.
+// ---------------------------------------------------------------------------
+
+/**
+ * The kinds that can reference a ZFS dataset or its descendants. The scrub
+ * schedule lists POOLS — destroying one dataset never dangles it, so its
+ * store is not read (and its unreadable is not disclosed) for a dataset.
+ */
+export const DATASET_REFERENCE_KINDS: ReadonlySet<PoolReferenceKind> = new Set<PoolReferenceKind>(
+  ['smb', 'nfs', 'backup', 'replication', 'cloud', 'snapshot-schedule', 'mount'],
+)
+
+/** Where the reference sources live — the same paths the share/task/mount routes edit. */
+export interface DatasetReferenceContext {
+  executor: CommandExecutor
+  /** The dataset's full name (`tank/a`) — the namespace the name-matched kinds compare against. */
+  dataset: string
+  /** The paths the dataset and its descendants own ({@link readZfsScopePaths}). */
+  paths: string[]
+  /** The caller could not read the whole path list — disclosed as `pool-paths`, never read as "no paths". */
+  pathsUnreadable?: boolean
+  smbConfPath?: string
+  exportsPath?: string
+  systemdDir?: string
+  fstabPath?: string
+}
+
+/**
+ * Everything that references the dataset or anything below it, and every
+ * source that could not be read. The scope's OWN fstab lines (the dataset and
+ * its descendants mounted through fstab, cr.31 D3's rule on the dataset
+ * namespace) are not references to themselves; a foreign mount beneath one of
+ * the scope's mountpoints is. Never throws.
+ */
+export async function readDatasetReferences(ctx: DatasetReferenceContext): Promise<PoolReferenceRead> {
+  return readPoolReferences({
+    executor: ctx.executor,
+    // The dataset's full name is its own namespace: every name-based match
+    // asks "at or under the dataset" (nameAtOrUnder), and the pool-shaped
+    // matches (AHR snapshot target, scrub pool list) can never name a dataset.
+    pool: ctx.dataset,
+    paths: ctx.paths,
+    ...(ctx.pathsUnreadable ? { pathsUnreadable: true } : {}),
+    ownMounts: { zfsDatasets: true },
+    kinds: DATASET_REFERENCE_KINDS,
+    ...(ctx.smbConfPath ? { smbConfPath: ctx.smbConfPath } : {}),
+    ...(ctx.exportsPath ? { exportsPath: ctx.exportsPath } : {}),
+    ...(ctx.systemdDir ? { systemdDir: ctx.systemdDir } : {}),
+    ...(ctx.fstabPath ? { fstabPath: ctx.fstabPath } : {}),
+  })
 }

@@ -513,7 +513,10 @@ export function createServer(opts?: ServerOptions) {
     // Local OpenZFS version (story 3.31 — gates raidz expansion at ≥ 2.3.0).
     mock.addFixture({ command: '/usr/sbin/zfs', args: ['version'], result: { stdout: 'zfs-2.3.1-1\nzfs-kmod-2.3.1-1\n', stderr: '', exitCode: 0 } })
     // Pool root mountpoint + mounted flag (story 3.27 — the grid's Mount column).
-    mock.addFixture({ command: '/usr/sbin/zfs', args: ['list', '-H', '-o', 'name,mountpoint,mounted'], result: { stdout: 'testpool\t/testpool\tyes\n', stderr: '', exitCode: 0 } })
+    // cr5.dr: the dataset row too — the same read answers "what paths does a
+    // dataset scope own" for the destroy confirm, and the mock's own dataset
+    // listing already attests media is mounted at /testpool/media.
+    mock.addFixture({ command: '/usr/sbin/zfs', args: ['list', '-H', '-o', 'name,mountpoint,mounted'], result: { stdout: 'testpool\t/testpool\tyes\ntestpool/media\t/testpool/media\tyes\n', stderr: '', exitCode: 0 } })
     // cr3 (handed by the area builders): the reads this wave adds, so the dev
     // `--mock` server keeps answering them. The two-column mountpoint read
     // (parsers/pve-storage.ts) and the discard-granularity read (routes/pools.ts
@@ -977,8 +980,9 @@ export function createServer(opts?: ServerOptions) {
   // the share lists and the Mounts view read.
   const accessService = createAccessService({ executor, iscsiPaths, pveStorageCfg: mountsStoragePath, mdadmConfPath, fstabPath })
   // datasetRoutes also reads the share configs to report associated shares
-  // (Epic 4.4) and warn on destroy — same paths the share routes edit.
-  server.register(datasetRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, smbConfPath, exportsPath, transport, iscsiPaths, accessService, systemdDir, membersFile })
+  // (Epic 4.4) and the reference sources to warn on destroy (cr5.dr) — same
+  // paths the share routes edit, fstab included.
+  server.register(datasetRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, smbConfPath, exportsPath, fstabPath, transport, iscsiPaths, accessService, systemdDir, membersFile })
   server.register(smbShareRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, smbConfPath, fstabPath, systemdDir, accessService, mdadmConfPath })
   server.register(nfsExportRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, exportsPath, fstabPath, accessService })
   server.register(shareIdentityRoutes, {

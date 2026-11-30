@@ -22,3 +22,5 @@
 | `PUT` | `/v1/pools/:name/datasets/*path/snapshots/:snap` | Rename a snapshot | `202` with job |
 | `DELETE` | `/v1/pools/:name/datasets/*path/snapshots/:snap` | Destroy a snapshot | `202` with job |
 | `POST` | `/v1/pools/:name/datasets/*path/snapshots/:snap/rollback` | Rollback to snapshot | `202`/`409` |
+
+**Destroy names what references the dataset (cr5.dr).** The destroy confirm lists every SMB share, NFS export, backup, replication and cloud-sync task, snapshot schedule and mount on the dataset or on anything beneath it. One owner reads the list for the pool door and for this one: `readPoolReferences` in `services/pool-references.ts`, asked with the dataset as its scope. The door warns and never refuses; a source it could not read is said as unread, never as "nothing"; the job reads the list again when it starts and names what appeared after the confirm. A pool's scrub schedule is a pool fact and is not read here.

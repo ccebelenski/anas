@@ -1,4 +1,5 @@
 import type { BackupTask, CloudSyncTask, ReplicationTask, SnapshotSchedule } from '@anas/shared'
+import type { CommandExecutor } from '../../executor/types.js'
 import type { PoolReferenceKind } from '../pool-references.js'
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
@@ -14,8 +15,10 @@ import {
   poolReferenceWarning,
   poolReferenceWarnings,
   poolUnreadableWarning,
+  readDatasetReferences,
   readMountReferences,
   readPoolReferences,
+  readZfsScopePaths,
 } from '../pool-references.js'
 import { renderServiceUnit as renderReplicationService } from '../replication-units.js'
 import { renderScrubServiceUnit } from '../scrub-schedule-units.js'
@@ -527,5 +530,227 @@ describe('pool-references — an smb.conf that loads other configuration (own.5)
   it('the pool and the mount doors say the ONE sentence, verbatim', async () => {
     assert.equal(poolUnreadableWarning({ kind: 'smb-other-config', unreadable: true }, 'tank'), SMB_OTHER_CONFIG_WARNING)
     assert.equal(mountUnreadableWarning({ kind: 'smb-other-config', unreadable: true }, '/mnt/nas'), SMB_OTHER_CONFIG_WARNING)
+  })
+})
+
+// Story cr5.dr — the dataset door reuses this reader with the dataset's full
+// name as the scope. EVERY kind proves the same three answers: at the dataset,
+// below it (counts), the sibling `tank/ab` or the parent `tank` (never). The
+// pool scope keeps the answers the tests above pin — nothing here edits them.
+describe('pool-references — the DATASET scope (cr5.dr)', () => {
+  /** The dataset door reads the same sources; paths come from readZfsScopePaths in the route, handed in here. */
+  async function readForDataset(f: Fixtures, dataset = 'tank/a', paths = ['/tank/a']): Promise<ReturnType<typeof readDatasetReferences>> {
+    return readDatasetReferences({
+      executor: {} as never,
+      dataset,
+      paths,
+      smbConfPath: f.smbConfPath,
+      exportsPath: f.exportsPath,
+      systemdDir: f.systemdDir,
+      fstabPath: f.fstabPath,
+    })
+  }
+
+  it('every path kind matches at the dataset and below it, never the sibling, the parent or a look-alike', async () => {
+    const smb = [
+      '[global]',
+      '\tworkgroup = W',
+      '[at]',
+      '\tpath = /tank/a',
+      '[below]',
+      '\tpath = /tank/a/deep',
+      '[sibling]',
+      '\tpath = /tank/ab/x',
+      '[parent]',
+      '\tpath = /tank',
+      '[lookalike]',
+      '\tpath = /tank.abc',
+      '',
+    ].join('\n')
+    const exports = [
+      '/tank/a/ex       *(ro)',
+      '/tank/ab/ex      *(ro)',
+      '/tank            *(ro)',
+      '/tank-media      *(ro)',
+      '',
+    ].join('\n')
+    // A cifs line beneath the dataset's mountpoint is a reference; the zfs
+    // line for the dataset itself (a `legacy` dataset mounted through fstab)
+    // is the scope's OWN filesystem (cr.31 D3's rule, dataset namespace).
+    const fstab = [
+      'PARTUUID=abcd / ext4 rw 0 1',
+      'tank/a /tank/a zfs defaults,nofail 0 0',
+      '//127.0.0.1/x /tank/a/nas cifs credentials=/etc/anas/creds/x.cred,nofail 0 0',
+      '//127.0.0.1/y /tank/ab/nas cifs credentials=/etc/anas/creds/y.cred,nofail 0 0',
+      '',
+    ].join('\n')
+    const f = await track(await makeFixtures({ smb, exports, fstab }))
+    const { refs, unreadableSources } = await readForDataset(f)
+    assert.deepEqual(unreadableSources, [])
+    assert.deepEqual(refs.map(r => [r.kind, r.name, r.path]), [
+      ['smb', 'at', '/tank/a'],
+      ['smb', 'below', '/tank/a/deep'],
+      ['nfs', '/tank/a/ex', '/tank/a/ex'],
+      ['mount', '/tank/a/nas', '/tank/a/nas'],
+    ])
+  })
+
+  it('a backup img zvol matches by its dataset name at or under the dataset', async () => {
+    const f = await track(await makeFixtures({ smb: '# empty', exports: '# empty', fstab: '# empty' }))
+    for (const [name, path] of [
+      ['at', '/dev/zvol/tank/a'],
+      ['below', '/dev/zvol/tank/a/vol'],
+      ['sibling', '/dev/zvol/tank/ab'],
+      ['parent', '/dev/zvol/tank'],
+    ] as const)
+      await writeFile(join(f.systemdDir, `anas-backup-${name}.service`), renderBackupService({ ...BACKUP_TASK, name, backupId: name, archives: [{ name, path, kind: 'img', excludes: [] }] }), 'utf-8')
+
+    const { refs } = await readForDataset(f)
+    assert.deepEqual(refs.filter(r => r.kind === 'backup').map(r => [r.name, r.path]).sort(), [
+      ['at', '/dev/zvol/tank/a'],
+      ['below', '/dev/zvol/tank/a/vol'],
+    ])
+  })
+
+  it('replication: the SOURCE and the LOCAL TARGET at or under the dataset match; a remote target and the pool-wide source do not', async () => {
+    const f = await track(await makeFixtures({ smb: '# empty', exports: '# empty', fstab: '# empty' }))
+    const tasks: { name: string, task: ReplicationTask }[] = [
+      { name: 'src-at', task: { name: 'src-at', source: { pool: 'tank', dataset: 'a' }, target: { pool: 'other', dataset: 'x' }, schedule: 'daily', snapshotFirst: true, enabled: true, notify: 'on-failure' } },
+      { name: 'src-below', task: { name: 'src-below', source: { pool: 'tank', dataset: 'a/child' }, target: { pool: 'other', dataset: 'x' }, schedule: 'daily', snapshotFirst: true, enabled: true, notify: 'on-failure' } },
+      { name: 'src-sibling', task: { name: 'src-sibling', source: { pool: 'tank', dataset: 'ab' }, target: { pool: 'other', dataset: 'x' }, schedule: 'daily', snapshotFirst: true, enabled: true, notify: 'on-failure' } },
+      // A whole-pool source is ABOVE the dataset — destroying `tank/a` does not break it.
+      { name: 'src-pool', task: { name: 'src-pool', source: { pool: 'tank', dataset: '' }, target: { pool: 'other', dataset: 'x' }, schedule: 'daily', snapshotFirst: true, enabled: true, notify: 'on-failure' } },
+      { name: 'tgt-at', task: { name: 'tgt-at', source: { pool: 'somewhere', dataset: 'x' }, target: { pool: 'tank', dataset: 'a', location: { kind: 'local' } }, schedule: 'daily', snapshotFirst: true, enabled: true, notify: 'on-failure' } },
+      { name: 'tgt-below', task: { name: 'tgt-below', source: { pool: 'somewhere', dataset: 'x' }, target: { pool: 'tank', dataset: 'a/into', location: { kind: 'local' } }, schedule: 'daily', snapshotFirst: true, enabled: true, notify: 'on-failure' } },
+      // A REMOTE recv runs on the other node — even onto this dataset it is not a reference HERE.
+      { name: 'tgt-remote', task: { name: 'tgt-remote', source: { pool: 'somewhere', dataset: 'x' }, target: { pool: 'tank', dataset: 'a', location: { kind: 'remote', name: 'other-node' } }, schedule: 'daily', snapshotFirst: true, enabled: true, notify: 'on-failure' } },
+      { name: 'tgt-sibling', task: { name: 'tgt-sibling', source: { pool: 'somewhere', dataset: 'x' }, target: { pool: 'tank', dataset: 'ab', location: { kind: 'local' } }, schedule: 'daily', snapshotFirst: true, enabled: true, notify: 'on-failure' } },
+    ]
+    for (const t of tasks)
+      await writeFile(join(f.systemdDir, `anas-repl-${t.name}.service`), renderReplicationService(t.task), 'utf-8')
+
+    const { refs } = await readForDataset(f)
+    assert.deepEqual(refs.filter(r => r.kind === 'replication').map(r => [r.name, r.path]).sort(), [
+      ['src-at', 'tank/a'],
+      ['src-below', 'tank/a/child'],
+      ['tgt-at', 'tank/a'],
+      ['tgt-below', 'tank/a/into'],
+    ])
+  })
+
+  it('snapshot schedules at or under the dataset match; the parent, the sibling and an AHR target never do', async () => {
+    const f = await track(await makeFixtures({ smb: '# empty', exports: '# empty', fstab: '# empty' }))
+    const schedules: SnapshotSchedule[] = [
+      { id: 'at', name: 'at', target: { kind: 'zfs', dataset: 'tank/a' }, cadence: 'hourly', retention: { hourly: 24 }, enabled: true, notify: 'on-failure' },
+      { id: 'below', name: 'below', target: { kind: 'zfs', dataset: 'tank/a/child' }, cadence: 'hourly', retention: { hourly: 24 }, enabled: true, notify: 'on-failure' },
+      { id: 'sibling', name: 'sibling', target: { kind: 'zfs', dataset: 'tank/ab' }, cadence: 'hourly', retention: { hourly: 24 }, enabled: true, notify: 'on-failure' },
+      { id: 'parent', name: 'parent', target: { kind: 'zfs', dataset: 'tank' }, cadence: 'hourly', retention: { hourly: 24 }, enabled: true, notify: 'on-failure' },
+      { id: 'ahr', name: 'ahr', target: { kind: 'ahr', pool: 'tank' }, cadence: 'hourly', retention: { hourly: 24 }, enabled: true, notify: 'on-failure' },
+    ]
+    for (const s of schedules)
+      await writeFile(join(f.systemdDir, `anas-snap-${s.id}.service`), renderSnapshotService(s), 'utf-8')
+
+    const { refs } = await readForDataset(f)
+    assert.deepEqual(refs.filter(r => r.kind === 'snapshot-schedule').map(r => [r.name, r.path]).sort(), [
+      ['at', 'tank/a'],
+      ['below', 'tank/a/child'],
+    ])
+  })
+
+  it('the scrub-schedule kind is NOT read for a dataset: no ref, and no unreadable disclosure either', async () => {
+    const f = await track(await makeFixtures({ smb: '# empty', exports: '# empty', fstab: '# empty' }))
+    // The scrub timer NAMES the pool — still none of a dataset destroy's business.
+    await writeFile(join(f.systemdDir, 'anas-scrub.service'), renderScrubServiceUnit({ kind: 'ahr-scrub', cadence: 'monthly', pools: ['tank', 'tank/a'] }), 'utf-8')
+    const { refs } = await readForDataset(f)
+    assert.deepEqual(refs.filter(r => r.kind === 'scrub-schedule'), [])
+    // An unreadable unit store discloses every wanted kind — never scrub-schedule.
+    await rm(f.systemdDir, { recursive: true, force: true })
+    await writeFile(f.systemdDir, 'not a directory', 'utf-8')
+    const { unreadableSources } = await readForDataset(f)
+    assert.deepEqual(unreadableSources.map(s => s.kind).sort(), ['backup', 'cloud', 'replication', 'snapshot-schedule'])
+  })
+
+  it('the unreadable sentences carry the dataset name', async () => {
+    const { unreadableSources } = await readPoolReferences({
+      executor: {} as never,
+      pool: 'tank/a',
+      paths: [],
+      pathsUnreadable: true,
+    })
+    assert.deepEqual(unreadableSources, [{ kind: 'pool-paths', unreadable: true }])
+    assert.match(poolUnreadableWarning(unreadableSources[0], 'tank/a'), /^ANAS could not read every path on 'tank\/a'/)
+  })
+
+  it('dataset sentences are the pool sentences with ONE word changed', () => {
+    const kinds = ['smb', 'nfs', 'backup', 'replication', 'cloud', 'snapshot-schedule', 'scrub-schedule', 'mount'] as const
+    for (const kind of kinds) {
+      const ref = { kind, name: 'media', path: '/tank/a/films' }
+      const pool = poolReferenceWarning(ref)
+      assert.equal(poolReferenceWarning(ref, 'dataset'), pool.replace('this pool', 'this dataset'), `${kind}: one word`)
+    }
+    // The brief's two pinned examples, verbatim.
+    assert.equal(poolReferenceWarning({ kind: 'smb', name: 'media', path: '/tank/a/films' }, 'dataset'), `SMB share 'media' serves '/tank/a/films', which is a path on this dataset, and will stop working`)
+    assert.equal(poolReferenceWarning({ kind: 'mount', name: '/tank/a/nas', path: '/tank/a/nas' }, 'dataset'), `Mount '/tank/a/nas' is mounted beneath this dataset and will stop working`)
+  })
+})
+
+// Story cr5.dr — the ONE derivation of "the paths a ZFS scope owns", lifted
+// out of the pool routes' closure. A pool scope answers exactly what
+// `poolOwnedPaths` did (pools-export.test.ts pins that shape end to end); a
+// dataset scope answers "the dataset and its descendants" — never the sibling.
+describe('readZfsScopePaths — the paths a pool OR dataset scope owns (cr5.dr)', () => {
+  const ZFS_ROWS = [
+    'tank\t/tank\tyes',
+    'tank/a\t/tank/a\tyes',
+    'tank/a/b\t/tank/a/b\tyes',
+    'tank/a/legacy\tlegacy\tyes',
+    'tank/ab\t/tank/ab\tyes',
+    'tanky\t/tanky\tyes',
+    'other\t/other\tyes',
+    '',
+  ].join('\n')
+
+  const zfs = (stdout: string, exitCode = 0) => ({ stdout, stderr: '', exitCode })
+
+  /** Only the two reads the scope reader runs; the executor's stream members go unused. */
+  function fakeExecutor(rows: ReturnType<typeof zfs> | null, findmnt: unknown | null): CommandExecutor {
+    return {
+      exec: async (command: string) => {
+        if (command === '/usr/sbin/zfs')
+          return rows ?? zfs('', 1)
+        if (command === '/usr/bin/findmnt')
+          return findmnt === null ? zfs('', 1) : zfs(JSON.stringify(findmnt))
+        throw new Error(`unexpected command ${command}`)
+      },
+    } as unknown as CommandExecutor
+  }
+
+  /** findmnt mounts for the given zfs sources — plus one non-zfs row that must never count. */
+  const mountTable = (sources: Record<string, string>) => ({
+    filesystems: [
+      ...Object.entries(sources).map(([source, target]) => ({ target, source, fstype: 'zfs', options: 'rw' })),
+      { target: '/srv/nfs-lookalike', source: '10.0.0.1:/tank/a', fstype: 'nfs4', options: 'rw' },
+    ],
+  })
+
+  it('a pool scope owns every dataset mountpoint of the pool and the live zfs mounts (the unchanged answer)', async () => {
+    const read = await readZfsScopePaths(fakeExecutor(zfs(ZFS_ROWS), mountTable({ 'tank/a/legacy': '/srv/legacy', 'tank[/home]': '/tank/home' })), 'tank')
+    assert.deepEqual(read.paths.sort(), ['/srv/legacy', '/tank', '/tank/a', '/tank/a/b', '/tank/ab', '/tank/home'])
+    assert.equal(read.unreadable, false, 'a `legacy` row adds nothing; its LIVE mount does; look-alike pools never do')
+  })
+
+  it('a dataset scope owns the dataset and its descendants — a bind mount source counts, the sibling never does', async () => {
+    const read = await readZfsScopePaths(fakeExecutor(zfs(ZFS_ROWS), mountTable({ 'tank/a[/sub]': '/srv/legacy-a', 'tank/ab[/x]': '/srv/ab', 'tank': '/tank' })), 'tank/a')
+    assert.deepEqual(read.paths.sort(), ['/srv/legacy-a', '/tank/a', '/tank/a/b'])
+    assert.equal(read.unreadable, false)
+  })
+
+  it('a failed read is UNREADABLE, never "the scope owns no paths"', async () => {
+    const listFailed = await readZfsScopePaths(fakeExecutor(null, mountTable({ 'tank/a': '/tank/a' })), 'tank/a')
+    assert.deepEqual(listFailed.paths, ['/tank/a'], 'what the findmnt side named is still returned')
+    assert.equal(listFailed.unreadable, true)
+    const mountsFailed = await readZfsScopePaths(fakeExecutor(zfs(ZFS_ROWS), null), 'tank/a')
+    assert.deepEqual(mountsFailed.paths, ['/tank/a', '/tank/a/b'])
+    assert.equal(mountsFailed.unreadable, true)
   })
 })

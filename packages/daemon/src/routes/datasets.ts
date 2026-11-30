@@ -26,6 +26,7 @@ import { readIscsiState, withIscsiLock } from '../services/iscsi-mutate.js'
 import { checkServedDevice, reverifyServedLun, servedLunIdentity, statDeviceFrom } from '../services/iscsi-served.js'
 import { targetTpgs } from '../services/iscsi.js'
 import { mountTargetGate, swapStageGate } from '../services/mounts.js'
+import { poolReferenceKey, poolReferenceWarning, poolUnreadableWarning, readDatasetReferences, readZfsScopePaths } from '../services/pool-references.js'
 import { loadPveFootprint, ownershipRefusal, pveDescendantsUnlistedMessage, pveManagedRefusal, pveNamingGuardMessage, pveRecursiveRefusalMessage } from '../services/pve-footprint.js'
 import { describeHolds, isReplicationHoldTag, readLocalHoldsChecked, readReplicaTarget } from '../services/replication-holds.js'
 import { defaultMembersFile, readMembers } from '../services/replication-transport.js'
@@ -416,6 +417,12 @@ export async function datasetRoutes(
     smbConfPath?: string
     /** /etc/exports path — for reporting NFS exports of a dataset (Epic 4.4). */
     exportsPath?: string
+    /**
+     * /etc/fstab path (config IS the API): the destroy confirm names a mount
+     * beneath the dataset's mountpoints — the SAME file the mount and share
+     * routes edit (cr5.dr).
+     */
+    fstabPath?: string
     /** Stage-3 remote/peer SSH transport for replication (Epic 5.5.2). */
     transport: Transport
     /**
@@ -944,6 +951,34 @@ export async function datasetRoutes(
   }
 
   /**
+   * What still references the dataset or anything its destroy takes with it
+   * (cr5.dr): the pool door's shape (routes/pools.ts `poolAdvisories`) — one
+   * advisory per reference and per unreadable source, then the LIO-unreadable
+   * disclosure (D3). The scope covers the dataset AND its descendants: a
+   * non-recursive destroy of a dataset that has children does not run at all.
+   * Warn, never refuse; the job re-reads the list and reports what the
+   * confirm did not name.
+   */
+  async function destroyAdvisories(fullName: string, reads: GuardReads): Promise<Advisory[]> {
+    const owned = await readZfsScopePaths(executor, fullName)
+    const read = await readDatasetReferences({
+      executor,
+      dataset: fullName,
+      paths: owned.paths,
+      ...(owned.unreadable ? { pathsUnreadable: true } : {}),
+      ...(opts.smbConfPath ? { smbConfPath: opts.smbConfPath } : {}),
+      ...(opts.exportsPath ? { exportsPath: opts.exportsPath } : {}),
+      ...(opts.systemdDir ? { systemdDir: opts.systemdDir } : {}),
+      ...(opts.fstabPath ? { fstabPath: opts.fstabPath } : {}),
+    })
+    return [
+      ...read.refs.map(ref => ({ key: `ref:${poolReferenceKey(ref)}`, warning: poolReferenceWarning(ref, 'dataset') })),
+      ...read.unreadableSources.map(src => ({ key: `unreadable:${src.kind}`, warning: poolUnreadableWarning(src, fullName) })),
+      ...(await lioUnreadableDisclosure(reads)),
+    ]
+  }
+
+  /**
    * The dataset DESTROY spec. A recursive destroy binds its blast radius as
    * the scope (WAVE3-DESIGN §5.2 rule 2): every child dataset by name and
    * createtxg, so a child created after the challenge makes the resend 409
@@ -983,7 +1018,7 @@ export async function datasetRoutes(
         ...(recursive ? [ownedDescendantGate('Destroy'), destroyHoldGate] : []),
         destroyLunGate(recursive),
       ],
-      advisories: (_o, reads) => lioUnreadableDisclosure(reads),
+      advisories: (_o, reads) => destroyAdvisories(fullName, reads),
       // §4.2: exclusive on the dataset, which excludes every verb on a
       // descendant (each holds this key shared, as an ancestor).
       locks: (o, _bound, reads) => datasetClaims(reads, [[o.name, 'exclusive']]),
@@ -2307,12 +2342,6 @@ export async function datasetRoutes(
         },
       }
     }
-    // Shares serving this dataset's mountpoint will break when it's destroyed
-    // (Epic 4.4) — warn, but do not block (like the children/snapshots warnings).
-    const shares = targetDataset.type === 'filesystem' && targetDataset.mountpoint
-      ? await associatedShares(targetDataset.mountpoint)
-      : []
-
     const warnings = [
       `Destroying '${fullName}' is irreversible — all data in the dataset is permanently lost.`,
     ]
@@ -2328,8 +2357,6 @@ export async function datasetRoutes(
     // destroy names every child dataset its code is bound to.
     if (recursive && children.length > 0)
       warnings.push(`Child datasets destroyed with it: ${children.map(c => c.name).sort().join(', ')}.`)
-    if (shares.length > 0)
-      warnings.push(`${shares.length} share(s) serve this dataset (${shares.map(s => `'${s.protocol}:${s.name}'`).join(', ')}) and will stop working.`)
     // Live-proof F15: without this, confirming a non-recursive destroy of a
     // volume that has snapshots produced a FAILED job carrying nothing but the
     // raw `zfs` text ("volume has children / use '-r' to destroy the following
@@ -2339,7 +2366,8 @@ export async function datasetRoutes(
     if (!recursive && (children.length > 0 || snapshots.length > 0)) {
       warnings.push(destroyNeedsRecursive(fullName, targetDataset.type, children.map(c => c.name), snapshots))
     }
-    // The LIO-unreadable disclosure (D3) — an advisory, re-read by the job.
+    // What still references the dataset or a descendant (cr5.dr) and the
+    // LIO-unreadable disclosure (D3) — advisories, re-read by the job.
     warnings.push(...pre.advisories.map(a => a.warning))
 
     // Story cr.37 (M3): the code signs the whole validated request —

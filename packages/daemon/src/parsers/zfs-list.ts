@@ -20,6 +20,39 @@ import { parseDedupRatio, parseHumanSize, parseZfsBool, parseZfsDate, parseZfsJs
  */
 export const ZFS_DATASET_ABSENT_RE = /dataset does not exist/i
 
+const TRAILING_CR_RE = /\r$/
+
+/** The pool root dataset's mountpoint + mounted flag (story 3.27). */
+export interface PoolMount {
+  /** The `mountpoint` property value: a path, or `legacy`/`none`/`-`. */
+  mountpoint: string
+  /** Whether the `mounted` property reports `yes`. */
+  mounted: boolean
+}
+
+/**
+ * Parse `zfs list -H -o name,mountpoint,mounted` into a dataset-name →
+ * {mountpoint, mounted} map. Tab-separated, header-less rows. Pure and total:
+ * malformed rows are skipped, never throws. Keyed by full dataset name so the
+ * caller looks up a pool root by its bare name.
+ */
+export function parsePoolMountpoints(text: string): Map<string, PoolMount> {
+  const out = new Map<string, PoolMount>()
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.replace(TRAILING_CR_RE, '')
+    if (line.trim() === '')
+      continue
+    const parts = line.split('\t')
+    if (parts.length < 3)
+      continue
+    const name = parts[0].trim()
+    if (!name)
+      continue
+    out.set(name, { mountpoint: parts[1].trim(), mounted: parts[2].trim() === 'yes' })
+  }
+  return out
+}
+
 interface ZfsPropertyRaw {
   /**
    * libzfs prints every property value as a JSON STRING, `-p` included — so a

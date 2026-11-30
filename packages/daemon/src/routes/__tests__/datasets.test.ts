@@ -553,7 +553,7 @@ describe('datasets routes', () => {
       assert.equal(res.statusCode, 404)
     })
 
-    it('warns that associated shares will break (Epic 4.4)', async () => {
+    it('warns that associated shares will break (Epic 4.4) — as reference advisories since cr5.dr', async () => {
       server = startServerWithShares()
       const res = await server.inject({
         method: 'DELETE',
@@ -562,10 +562,12 @@ describe('datasets routes', () => {
       })
       assert.equal(res.statusCode, 409)
       const warnings = res.json().error.warnings as string[]
-      const shareWarning = warnings.find(w => w.includes('serve this dataset'))
-      assert.ok(shareWarning, 'expected a share warning')
-      assert.ok(shareWarning!.includes(`'smb:media'`))
-      assert.ok(shareWarning!.includes(`'nfs:${MEDIA_MOUNTPOINT}'`))
+      // The old line (`2 share(s) serve this dataset ('smb:media', ...)`)
+      // is gone: the share and the export now arrive as the SAME reference
+      // advisories the pool door says, with "this dataset".
+      assert.ok(warnings.includes(`SMB share 'media' serves '${MEDIA_MOUNTPOINT}', which is a path on this dataset, and will stop working`), warnings.join(' | '))
+      assert.ok(warnings.includes(`NFS export '${MEDIA_MOUNTPOINT}' serves a path on this dataset and will stop working`), warnings.join(' | '))
+      assert.ok(!warnings.some(w => w.includes('serve this dataset')), `the old sentence is gone: ${warnings.join(' | ')}`)
     })
   })
 
