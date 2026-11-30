@@ -1294,8 +1294,13 @@ export async function pathKind(
   return 'kind' in probe ? probe.kind : null
 }
 
-/** GNU stat's own sentence for a missing path, in the C locale the probe forces. */
-const STAT_ENOENT_RE = /No such file or directory/
+/**
+ * GNU stat's own sentence for a missing path, in the C locale the probe forces.
+ * Anchored to the END of the line: stat quotes the path before the reason, so
+ * a path whose own name holds these words must not read as absent (cr5.sl
+ * review: ENOTDIR under a file so named was "absent").
+ */
+const STAT_ENOENT_RE = /(?:^|: )No such file or directory$/
 
 /** What {@link probePathKind} found: a kind, provably nothing, or no answer. */
 export type PathKindProbe = { kind: string } | { absent: true } | { unknown: string }
@@ -1319,8 +1324,10 @@ export async function probePathKind(executor: CommandExecutor, path: string): Pr
     const kind = r.stdout.trim()
     return kind ? { kind } : { unknown: 'stat printed no file type' }
   }
-  if (r.exitCode === 1 && STAT_ENOENT_RE.test(r.stderr))
+  if (r.exitCode === 1 && STAT_ENOENT_RE.test(r.stderr.trimEnd()))
     return { absent: true }
+  if (r.exitCode === TIMEOUT_EXIT)
+    return { unknown: `stat of '${path}' did not answer within ${SPACE_PROBE_TIMEOUT_S} s` }
   return { unknown: r.stderr.trim() || `stat exited with code ${r.exitCode}` }
 }
 

@@ -2280,36 +2280,53 @@ export function lexicalMountTargetReason(mp: string): string | null {
   return null
 }
 
-/** The filesystem answers {@link mountTargetRefusal} needs: real fs in production, injected in tests. */
-export interface MountTargetRefusalDeps {
+/**
+ * The filesystem answers {@link findPathLink} needs. `U` is what a read
+ * answers when it could NOT answer (a component that cannot be lstat'ed for a
+ * reason other than "absent", a probe that hung): `never` for the mount door,
+ * whose in-process reads fold every failure into "absent" / "not a link" as
+ * they always have; the share doors' bounded probes answer one (cr5.sl).
+ */
+export interface PathLinkDeps<U = never> {
   /**
    * The LONGEST ancestor of `path` that exists (lstat-based walk up, never
    * skipping on an intermediate ENOENT — cr.52r D2). `/` when nothing below
    * it exists.
    */
-  longestExistingAncestor: (path: string) => Promise<string>
+  longestExistingAncestor: (path: string) => Promise<string | U>
   /** Is `path` a symlink (lstat — intermediates followed, the leaf not)? false when it does not exist. */
-  pathIsSymlink: (path: string) => Promise<boolean>
+  pathIsSymlink: (path: string) => Promise<boolean | U>
   /** The real path of `path`, resolved through symlinks; null when any component is missing. */
-  realpath: (path: string) => Promise<string | null>
+  realpath: (path: string) => Promise<string | null | U>
 }
 
-/** The real `longestExistingAncestor` — a plain lstat walk to `/` (cr.52r D2). */
-async function realLongestExistingAncestor(path: string): Promise<string> {
+/** The filesystem answers {@link mountTargetRefusal} needs: real fs in production, injected in tests. */
+export type MountTargetRefusalDeps = PathLinkDeps
+
+/**
+ * The longest existing ancestor of `path`, asking `exists` of each step up:
+ * true stops, false walks to the parent, anything else (`U`, a read that
+ * could not answer) stops the walk and is the answer. `/` when nothing below
+ * it exists.
+ */
+export async function longestExistingAncestorBy<U>(path: string, exists: (path: string) => Promise<boolean | U>): Promise<string | U> {
   let p = path
   for (;;) {
-    try {
-      await lstat(p)
+    const answer = await exists(p)
+    if (answer === true)
       return p
-    }
-    catch {
-      /* fall through to the parent */
-    }
+    if (answer !== false)
+      return answer
     const parent = dirname(p)
     if (parent === p)
       return '/' // reached the root
     p = parent
   }
+}
+
+/** The real `longestExistingAncestor` — a plain lstat walk to `/` (cr.52r D2); any lstat failure walks up. */
+async function realLongestExistingAncestor(path: string): Promise<string> {
+  return longestExistingAncestorBy<never>(path, async p => lstat(p).then(() => true, () => false))
 }
 
 const REAL_FS_DEPS: MountTargetRefusalDeps = {
@@ -2341,6 +2358,63 @@ function descendantPrefixes(path: string): string[] {
     out.push(cur)
   }
   return out
+}
+
+/** What {@link findPathLink} found in the part of a path that exists. */
+export interface PathLinkWalk {
+  /** The longest existing ancestor: the path itself when the whole path exists. */
+  ancestor: string
+  /** The first existing component, from the root down, that is a symbolic link; null when none is. */
+  link: string | null
+  /** The link is the path's own final component. */
+  leaf: boolean
+}
+
+/**
+ * THE walk (cr.52r D2, lifted for cr5.sl): which existing component of `path`
+ * (normalised) is a symbolic link. Walk up to the longest EXISTING ancestor —
+ * an ENOENT on an intermediate never skips a step — then lstat every existing
+ * component from the root down, the parents first and the final component
+ * last (the leaf only when the whole path exists). A read that could not
+ * answer stops the walk and is the answer (`U`). The mount doors and the
+ * share doors (services/share-path.ts) ask this; nothing else walks.
+ */
+export async function findPathLink<U>(path: string, deps: PathLinkDeps<U>): Promise<PathLinkWalk | U> {
+  const ancestor = await deps.longestExistingAncestor(path)
+  if (typeof ancestor !== 'string')
+    return ancestor
+  // The leaf has its own answer; the walk here covers everything above it
+  // (when the whole path exists, that is exactly its parents).
+  const existingParents = ancestor === path ? dirname(ancestor) : ancestor
+  for (const comp of descendantPrefixes(existingParents)) {
+    const isLink = await deps.pathIsSymlink(comp)
+    if (typeof isLink !== 'boolean')
+      return isLink
+    if (isLink)
+      return { ancestor, link: comp, leaf: false }
+  }
+  // The FINAL component (lstat: the component itself is not followed).
+  if (ancestor === path) {
+    const isLink = await deps.pathIsSymlink(path)
+    if (typeof isLink !== 'boolean')
+      return isLink
+    if (isLink)
+      return { ancestor, link: path, leaf: true }
+  }
+  return { ancestor, link: null, leaf: false }
+}
+
+/**
+ * The real path of `path` through its existing `ancestor` (from
+ * {@link findPathLink}): the ancestor realpath'd, the missing tail appended
+ * as written, normalised. null when the ancestor does not resolve (a dangling
+ * link, a loop); `U` when the read could not answer.
+ */
+export async function realPathThrough<U>(path: string, ancestor: string, deps: PathLinkDeps<U>): Promise<{ resolvedAncestor: string, resolved: string } | null | U> {
+  const resolvedAncestor = await deps.realpath(ancestor)
+  if (resolvedAncestor === null || typeof resolvedAncestor !== 'string')
+    return resolvedAncestor
+  return { resolvedAncestor, resolved: normalizeMountpointPath(resolvedAncestor + path.slice(ancestor.length)) }
 }
 
 /**
@@ -2397,18 +2471,13 @@ export async function mountTargetRefusal(
   // fd-pin enforces, cr.52r D3) — a symlinked parent `l -> /etc` is refused
   // whether or not `l/newdir` exists yet. Then the existing ancestor is
   // realpath'd and the resolved mountpoint gets the lexical list again.
-  const ancestor = await deps.longestExistingAncestor(mp)
-  // The leaf check has its own sentence; the walk here covers everything above
-  // it (when the whole path exists, that is exactly its parents).
-  const existingParents = ancestor === mp ? dirname(ancestor) : ancestor
-  for (const comp of descendantPrefixes(existingParents)) {
-    if (await deps.pathIsSymlink(comp))
-      return say(`Mountpoint '${mp}' is refused — '${comp}' in its parent path is a symlink (a planted symlink must not redirect the mount)`)
-  }
+  const walk = await findPathLink(mp, deps)
+  if (walk.link !== null && !walk.leaf)
+    return say(`Mountpoint '${mp}' is refused — '${walk.link}' in its parent path is a symlink (a planted symlink must not redirect the mount)`)
   // The FINAL component: a symlink is refused outright, whether or not it
   // resolves somewhere protected — the mount would land at the link's target,
-  // not where the operator typed (lstat: the component itself is not followed).
-  if (ancestor === mp && await deps.pathIsSymlink(mp))
+  // not where the operator typed.
+  if (walk.link !== null)
     return say(`Mountpoint '${mp}' ends in a symlink — a mount over a symlinked directory is refused`)
 
   // The compare: an existing ancestor that RESOLVES somewhere different must
@@ -2416,12 +2485,11 @@ export async function mountTargetRefusal(
   // already refused above this only ever confirms, but an ENOENT intermediate
   // can no longer skip it — the no-symlink check and the resolve share the
   // walk to the same ancestor).
-  const resolvedAncestor = await deps.realpath(ancestor)
-  if (resolvedAncestor !== null && resolvedAncestor !== ancestor) {
-    const resolved = normalizeMountpointPath(resolvedAncestor + mp.slice(ancestor.length))
-    const laundered = lexicalMountTargetReason(resolved)
+  const real = await realPathThrough(mp, walk.ancestor, deps)
+  if (real !== null && real.resolvedAncestor !== walk.ancestor) {
+    const laundered = lexicalMountTargetReason(real.resolved)
     if (laundered)
-      return say(`Mountpoint '${mp}' resolves via '${ancestor}' to '${resolved}', ${laundered} — a mount there is refused`)
+      return say(`Mountpoint '${mp}' resolves via '${walk.ancestor}' to '${real.resolved}', ${laundered} — a mount there is refused`)
   }
 
   return null
@@ -2602,13 +2670,10 @@ export async function openMountTarget(mountpoint: string): Promise<OpenedMountTa
   // The symlink walk mirrors the refusal's step (2), run again HERE — the
   // instant of the mount — so a link planted between the gate and the argv
   // cannot launder the target past the check that just passed.
-  const ancestor = await realLongestExistingAncestor(mp)
-  const existingParents = ancestor === mp ? dirname(ancestor) : ancestor
-  for (const comp of descendantPrefixes(existingParents)) {
-    const st = await lstat(comp).catch(() => null)
-    if (st?.isSymbolicLink())
-      throw new Error(`Mountpoint '${mp}' is refused — '${comp}' in its parent path is a symlink (a planted symlink must not redirect the mount)`)
-  }
+  // The leaf is the open's own (O_NOFOLLOW below names a symlinked leaf).
+  const walk = await findPathLink(mp, REAL_FS_DEPS)
+  if (walk.link !== null && !walk.leaf)
+    throw new Error(`Mountpoint '${mp}' is refused — '${walk.link}' in its parent path is a symlink (a planted symlink must not redirect the mount)`)
   let handle: Awaited<ReturnType<typeof open>>
   try {
     // O_PATH|O_DIRECTORY|O_NOFOLLOW as written. cr.52s-f F4 (node probe

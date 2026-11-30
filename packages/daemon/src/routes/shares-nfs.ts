@@ -15,7 +15,7 @@ import { ConfigBackupError, ConfigConflictError } from '../services/config-write
 import { nfsExports } from '../services/exports-owner.js'
 import { normalizeMountpointPath } from '../services/mounts.js'
 import { loadPveFootprint } from '../services/pve-footprint.js'
-import { checkSharePaths, sharePathFields, sharePathVerdictRefusal } from '../services/share-path.js'
+import { checkSharePaths, sharePathFields, sharePathLinkRefusal, sharePathVerdictRefusal } from '../services/share-path.js'
 import { requireIdentity } from './identity.js'
 import { shareAccessHandlers } from './share-access.js'
 
@@ -168,6 +168,18 @@ export async function nfsExportRoutes(
   const exportExists = (path: string): Refusal =>
     ({ status: 409, code: 'CONFLICT', message: `Export '${path}' already exists` })
 
+  /**
+   * Why an export path is refused, or null: first a path reached through a
+   * symbolic link, or one where that could not be checked (cr5.sl: the
+   * footprint judges the path as typed, so a link would carry the export
+   * past it); then the PVE claim (cr3.shares M4: only a positive "no claim"
+   * passes). The route and the job ask this one gate.
+   */
+  async function exportPathRefusal(path: string): Promise<Refusal | null> {
+    return (await sharePathLinkRefusal(executor, path, 'nfs-create'))
+      ?? sharePathVerdictRefusal((await loadPveFootprint(executor)).sharePathVerdict(path), 'Export path', path, 'exports')
+  }
+
   function nfsCreateGuardSpec(path: string): GuardSpec<NfsExportObject> {
     return {
       operation: 'nfs.export.add',
@@ -179,8 +191,9 @@ export async function nfsExportRoutes(
       object: nfsExportView(path),
       gates: [
         async o => (o.item !== null ? exportExists(path) : null),
-        // cr3.shares L7 (ruling (j)): the PVE claim re-asked in the job too.
-        async () => sharePathVerdictRefusal((await loadPveFootprint(executor)).sharePathVerdict(path), 'Export path', path, 'exports'),
+        // cr3.shares L7 (ruling (j)): the PVE claim re-asked in the job too,
+        // and the symbolic-link refusal before it (cr5.sl).
+        async () => exportPathRefusal(path),
       ],
       locks: async () => [nfsShareClaim(normalizeMountpointPath(path))],
     }
@@ -329,7 +342,8 @@ export async function nfsExportRoutes(
     // is replaced), so create is the one door to guard.
     // cr3.shares M4: only a positive "no claim" opens the door — a
     // footprint that could not see refuses (sharePathVerdictRefusal).
-    const pathRefusal = sharePathVerdictRefusal((await loadPveFootprint(executor)).sharePathVerdict(exp.path), 'Export path', exp.path, 'exports')
+    // cr5.sl: a path reached through a symbolic link is refused first.
+    const pathRefusal = await exportPathRefusal(exp.path)
     if (pathRefusal)
       return sendRefusal(reply, pathRefusal)
 

@@ -6,6 +6,7 @@ import type { SelfServiceKeys, SmbSection } from '../parsers/smb-conf.js'
 import type { ConfirmStore } from '../safety/confirm.js'
 import type { GuardPass, GuardSpec, ObjectView, Refusal } from '../safety/guard.js'
 import type { AccessObject, AccessService, GrantShare } from '../services/access.js'
+import type { SharePathDoor } from '../services/share-path.js'
 import type { Decision, GlobalChange, ShareChange } from '../services/smb-conf-owner.js'
 import { CreateSmbShareRequest, isSmbSharePath, ShareName, SMB_SHARE_PATH_MSG, UpdateSmbGlobalConfigRequest, UpdateSmbShareRequest } from '@anas/shared'
 import { addMissingGrantParams, addShare, customVfsRefusal, getShare, hasCustomVfsObjects, parseSmbConf, quotedValidUsersEditRefused, quotedValidUsersMessage, smbOtherConfiguration, smbSection, smbSectionKey, smbSectionNameTakenMessage, smbSectionNoPathMessage, updateGlobal, updateShare } from '../parsers/smb-conf.js'
@@ -15,7 +16,7 @@ import { createAccessService, SET_ACCESS_PRESENTATION_ONLY, signedAccessRequest 
 import { ConfigFileUnreadableError } from '../services/config-file-owner.js'
 import { ConfigBackupError } from '../services/config-writer.js'
 import { loadPveFootprint } from '../services/pve-footprint.js'
-import { checkSharePaths, isSambaTemplatedPath, sharePathFields, sharePathVerdictRefusal } from '../services/share-path.js'
+import { checkSharePaths, isSambaTemplatedPath, sharePathFields, sharePathLinkRefusal, sharePathVerdictRefusal } from '../services/share-path.js'
 import { enablingSelfService, ensureAhrSnapshotsMount, resolveSelfService, shareAvailableBytes, touchesSelfService } from '../services/share-selfservice.js'
 import { smbConfFile } from '../services/smb-conf-file.js'
 import { smbShares } from '../services/smb-conf-owner.js'
@@ -221,7 +222,7 @@ export async function smbShareRoutes(
    * the job asks it again before it writes — a storage that came to claim
    * the path while the job waited refuses there, not only at the route.
    */
-  const sharePathGate = (path: string) => async (): Promise<Refusal | null> => sharePathRefusal(path)
+  const sharePathGate = (path: string) => async (): Promise<Refusal | null> => sharePathRefusal(path, 'smb-create')
 
   /** The quoted-account-list refusal, one shape for the gate and the job's last-moment check. */
   const quotedListRefusal = (name: string): Refusal =>
@@ -251,7 +252,7 @@ export async function smbShareRoutes(
         // An edit that MOVES the path re-asks the claim on the new one; the
         // stanza's own path sent back unchanged is no move (cr3.shares L6).
         ...(movedPath !== undefined
-          ? [async (o: SmbShareObject) => (getShare(o.text, name)?.path === movedPath ? null : sharePathRefusal(movedPath))]
+          ? [async (o: SmbShareObject) => (getShare(o.text, name)?.path === movedPath ? null : sharePathRefusal(movedPath, 'smb-path'))]
           : []),
       ],
       locks: async () => [smbShareClaim(name)],
@@ -603,8 +604,8 @@ export async function smbShareRoutes(
    * SIBLING dataset's mountpoint (or a subdirectory of one) is ordinary ANAS
    * storage and passes untouched.
    */
-  async function refuseOwnedSharePath(path: string, reply: FastifyReply): Promise<boolean> {
-    const refusal = await sharePathRefusal(path)
+  async function refuseOwnedSharePath(path: string, door: SharePathDoor, reply: FastifyReply): Promise<boolean> {
+    const refusal = await sharePathRefusal(path, door)
     if (!refusal)
       return false
     reply.send(sendRefusal(reply, refusal))
@@ -612,12 +613,22 @@ export async function smbShareRoutes(
   }
 
   /**
-   * The footprint's answer for a share path as a refusal, or null for a
-   * positive "no claim" only (cr.47b: the ownership fact is 409
-   * PVE_MANAGED, the config-unreadable verdict keeps its 400; cr3.shares
-   * M4: a footprint that could not see refuses, never reads as no claim).
+   * Why a share path is refused at `door`, or null: first a path reached
+   * through a symbolic link, or one where that could not be checked (cr5.sl,
+   * `sharePathLinkRefusal`: the footprint judges the path as typed, so a link
+   * would carry the share past it); then the footprint's answer, null for a
+   * positive "no claim" only (cr.47b: the ownership fact is 409 PVE_MANAGED,
+   * the config-unreadable verdict keeps its 400; cr3.shares M4: a footprint
+   * that could not see refuses, never reads as no claim). A templated path
+   * (`%U`) names no directory and is never called a link: the edit's guard
+   * check runs this gate BEFORE the route's own 400 for such a path
+   * (SMB_SHARE_PATH_MSG), which then answers it; a create never gets one past
+   * its schema.
    */
-  async function sharePathRefusal(path: string): Promise<Refusal | null> {
+  async function sharePathRefusal(path: string, door: SharePathDoor): Promise<Refusal | null> {
+    const link = isSambaTemplatedPath(path) ? null : await sharePathLinkRefusal(executor, path, door)
+    if (link)
+      return link
     const pve = await loadPveFootprint(executor)
     return sharePathVerdictRefusal(pve.sharePathVerdict(path), 'Share path', path)
   }
@@ -825,7 +836,7 @@ export async function smbShareRoutes(
     if (!identity)
       return
 
-    if (await refuseOwnedSharePath(req.path, reply))
+    if (await refuseOwnedSharePath(req.path, 'smb-create', reply))
       return reply
 
     // The self-service fast path (smbsvc.1): 400 with the sentence when the
@@ -947,7 +958,7 @@ export async function smbShareRoutes(
       reply.code(400)
       return { error: { code: 'VALIDATION_ERROR', message: `Invalid update share request: ${SMB_SHARE_PATH_MSG}` } }
     }
-    if (pathMoves && await refuseOwnedSharePath(req.path!, reply))
+    if (pathMoves && await refuseOwnedSharePath(req.path!, 'smb-path', reply))
       return reply
 
     // The self-service fast path (smbsvc.1) judges the EFFECTIVE path — the
