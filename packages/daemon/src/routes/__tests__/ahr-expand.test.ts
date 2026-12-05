@@ -755,6 +755,23 @@ describe('AHR expansion routes (Epic 11.6)', () => {
       assert.deepEqual(mutatingCalls(executor), [])
       assert.equal((await readIntent('tank', dir))?.state, 'halted')
     })
+
+    it('cr5.rm: md lists a band member the expansion does not know: 409 before any confirm, naming the way out; nothing driven', async () => {
+      await build()
+      // The halted expansion approved Y, Z and S; md lists X in tank-r1 (a disk
+      // md took into a member's place after the expansion started).
+      await writeIntent('tank', { ...mkIntent('halted'), approvedDisks: [Y, Z, S] }, { dir })
+      const res = await server.inject({ method: 'POST', url: '/v1/ahr/tank/expand/resume', headers: IDENTITY_HEADERS })
+      assert.equal(res.statusCode, 409, res.body)
+      assert.equal(res.json().error.code, 'CONFLICT')
+      assert.equal(res.json().error.message, `Cannot resume the expansion of pool 'tank': md lists ${X} in tank-r1, a disk this expansion does not know. `
+      + `md took it into a member's place after the expansion started (a hot spare or a replacement disk), and ANAS cannot resume an expansion whose bands changed. `
+      + `Abandon the expansion, then start a new Expand. Abandon leaves any slice this expansion made on ${S}, which md lists in no band of this pool: `
+      + `once you have checked that nothing else uses it, wipe each one the node's Disks view shows partitioned (Wipe Disk) before you choose it for a pool again. This refusal has no confirm bypass.`)
+      assert.equal(res.headers['x-anas-confirm-code'], undefined)
+      assert.deepEqual(mutatingCalls(executor), [])
+      assert.equal((await readIntent('tank', dir))?.state, 'halted')
+    })
   })
 
   describe('POST /v1/ahr/:name/expand/abandon', () => {

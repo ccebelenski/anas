@@ -11,7 +11,7 @@ import { guarded } from '../safety/guard.js'
 import { inventoryUnreadableMessage, isDiskStatusUnknown } from './ahr-disk-recheck.js'
 import { executeExpansion, executeReplace, expansionHotSpares, haltWithFailure, owedLvmSteps, projectExistingBands, pvCatchUpSteps, readDiskTree, readPoolBandPvs, syncCompletionSteps, syncingAhrBands } from './ahr-expand-exec.js'
 import { matchPartitionLabel } from './ahr-geometry.js'
-import { ahrGuard, bandLostRefusal, expansionStateRefusal, poolArrayUuids, replaceShortBandRefusal } from './ahr-guard.js'
+import { ahrGuard, bandLostRefusal, expansionMembershipRefusal, expansionStateRefusal, poolArrayUuids, replaceShortBandRefusal } from './ahr-guard.js'
 import { classifyPartition, readAhrPoolIdentity } from './ahr-identity.js'
 import { AhrIntentConflictError, readIntent, writeIntent } from './ahr-intent.js'
 import { AhrPlanError, existingLayoutUsableBytes, planExpansion } from './ahr-layout.js'
@@ -461,7 +461,7 @@ export function submitExpansion(
 }
 
 /** Why an auto-/operator resume could not proceed (all fail closed). */
-export type ResumeFailure = 'not-halted' | 'missing-disk' | 'plan-error' | 'conflict'
+export type ResumeFailure = 'not-halted' | 'membership-changed' | 'missing-disk' | 'plan-error' | 'conflict'
 
 /** Discriminated result of {@link resumeExpansion}. */
 export type ResumeResult
@@ -494,6 +494,12 @@ export async function resumeExpansion(input: ResumeExpansionInput): Promise<Resu
 
   if (intent.state !== 'halted')
     return { ok: false, reason: 'not-halted', message: `expansion intent for pool '${pool.name}' is in state '${intent.state}', not halted` }
+
+  // cr5.rm: md took a disk this expansion does not know into a band. Asked
+  // before the missing-disk check: when both hold, this one is the true one.
+  const changed = expansionMembershipRefusal(pool, intent)
+  if (changed)
+    return { ok: false, reason: 'membership-changed', message: changed.message }
 
   // §5.3: resume = recompute-and-continue. Plan is recomputed from the CURRENT
   // topology + the intent's approved disk set; realized steps are executor no-ops.

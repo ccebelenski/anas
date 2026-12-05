@@ -1,4 +1,4 @@
-import type { AhrPool, AhrPoolState, AhrReplacePair, IscsiHeldByLun } from '@anas/shared'
+import type { AhrExpansionIntent, AhrPool, AhrPoolState, AhrReplacePair, IscsiHeldByLun } from '@anas/shared'
 import type { CommandExecutor, ExecResult } from '../executor/types.js'
 import type { JobQueue, LockClaim, LockMode } from '../jobs/queue.js'
 import type { Gate, GuardBound, GuardReads, ObjectView, Refusal } from '../safety/guard.js'
@@ -11,7 +11,7 @@ import { ahrPoolClaims, diskClaim } from '../safety/guard.js'
 import { bandLostRefusalMessage } from './ahr-band-lost.js'
 import { ahrConfChangeRefusal } from './ahr-conf-unreadable.js'
 import { readPoolIntent } from './ahr-intent.js'
-import { AHR_FINDMNT_ARGS, readAhrPools } from './ahr-topology.js'
+import { AHR_FINDMNT_ARGS, bandSlotMembers, readAhrPools } from './ahr-topology.js'
 import { createIscsiClaimCache, heldByLun, heldByLunRefusal } from './iscsi-held.js'
 import { mdadmFile } from './mdadm-conf-file.js'
 import { mdadmConf } from './mdadm-conf-owner.js'
@@ -144,6 +144,48 @@ export function replaceShortBandRefusal(pool: Pick<AhrPool, 'name' | 'arrays'>, 
     return { status: 409, code: 'CONFLICT', message }
   }
   return null
+}
+
+/**
+ * The Resume of an expansion or replace whose bands md changed under it
+ * (cr5.rm), or null. A disk md lists in a band slot ({@link bandSlotMembers})
+ * that is neither in the intent's approved set nor its replaced or
+ * replacement disk got there after the expansion started (a hot spare or a
+ * replacement disk), and the planner never treats it as intent: ANAS does not
+ * resume such an expansion (ruling 2026-12-04). Decided from the topology and
+ * the intent alone, before the missing-disk check and the confirm, at the
+ * route and again in `resumeExpansion` (the boot re-attach). The approved
+ * disks md lists in no band are the ones Abandon leaves with whatever slices
+ * the expansion made; an offline pool (a band md could not start) names none.
+ */
+export function expansionMembershipRefusal(pool: Pick<AhrPool, 'name' | 'state' | 'arrays'>, intent: Pick<AhrExpansionIntent, 'approvedDisks' | 'replacedDisk' | 'replacementDisk' | 'trigger'>): Refusal | null {
+  const known = new Set([...intent.approvedDisks, intent.replacedDisk, intent.replacementDisk])
+  const outside = new Map<string, string[]>()
+  for (const a of pool.arrays) {
+    for (const m of bandSlotMembers(a).filter(m => !known.has(m.disk)))
+      outside.set(m.disk, [...(outside.get(m.disk) ?? []), `${pool.name}-r${a.band}`])
+  }
+  if (outside.size === 0)
+    return null
+  const one = outside.size === 1
+  const listed = new Set(pool.arrays.flatMap(a => a.members.map(m => m.disk)))
+  const unlisted = intent.approvedDisks.filter(d => !listed.has(d))
+  // A replace intent reads as a replace: its way out is Abandon alone (review
+  // F1: "start a new Expand" is the wrong verb for it).
+  const replace = intent.trigger === 'replace-disk'
+  const noun = replace ? 'replace' : 'expansion'
+  const left = pool.state === 'offline'
+    ? ` Pool '${pool.name}' is offline, so ANAS cannot tell which disks of this ${noun} md lists in no band; Resume again once the pool is online and this refusal names them.`
+    : unlisted.length > 0
+      ? ` Abandon leaves any slice this ${noun} made on ${unlisted.join(' and ')}, which md lists in no band of this pool: once you have checked that nothing else uses it, wipe each one the node's Disks view shows partitioned (Wipe Disk) before you choose it for a pool again.`
+      : ''
+  return {
+    status: 409,
+    code: 'CONFLICT',
+    message: `Cannot resume the ${replace ? `replace of ${intent.replacedDisk} by ${intent.replacementDisk} in pool '${pool.name}'` : `expansion of pool '${pool.name}'`}: md lists ${Array.from(outside, ([d, bands]) => `${d} in ${bands.join(' and ')}`).join(', ')}, ${one ? 'a disk' : 'disks'} this ${noun} does not know. `
+      + `md took ${one ? 'it' : 'them'} into a member's place after the ${noun} started (${replace ? 'a hot spare or another disk' : 'a hot spare or a replacement disk'}), and ANAS cannot resume ${replace ? 'a replace' : 'an expansion'} whose bands changed. `
+      + `${replace ? 'Abandon the replace; the Hybrid RAID view then shows what the pool still needs.' : 'Abandon the expansion, then start a new Expand.'}${left} This refusal has no confirm bypass.`,
+  }
 }
 
 /** The pool's array UUIDs, sorted — part of every AHR verb's bound identity. */

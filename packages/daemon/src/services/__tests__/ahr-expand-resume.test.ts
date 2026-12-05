@@ -157,6 +157,33 @@ function stubJobQueue(): { submitted: string[], queue: JobQueue } {
 
 const IDENTITY = { user: 'root@pam', uid: 0 }
 
+const S = 'ata-TANK_S' // a disk the expansion never approved (the pool's hot spare)
+
+/**
+ * cr5.rm, the real pool's shape (2026-11-30): X failed in tank-r1 in the
+ * middle of an expansion and md rebuilt the band onto S. md still lists X's
+ * slice as faulty; S holds X's slot in sync.
+ */
+function spareTookXSlot(): AhrPool {
+  const pool = mkPool()
+  pool.disks.push({ id: S, sizeBytes: SIZE_3G, usableBytes: 3 * GIB, model: null, serial: null, role: 'member', partitions: [{ device: `/dev/disk/by-id/${S}-part1`, band: 1, sizeBytes: B1_INTERIOR }] })
+  const r1 = pool.arrays[0]
+  r1.members = [{ ...r1.members[0], memberState: 'faulty' }, { disk: S, partition: `/dev/disk/by-id/${S}-part1`, memberState: 'in_sync' }, ...r1.members.slice(1)]
+  return pool
+}
+
+/** The cr5.rm refusal, as the operator reads it. */
+function membershipRefusal(listed: string, pronoun: string, unlisted?: string): string {
+  return `Cannot resume the expansion of pool 'tank': md lists ${listed} this expansion does not know. `
+    + `md took ${pronoun} into a member's place after the expansion started (a hot spare or a replacement disk), `
+    + `and ANAS cannot resume an expansion whose bands changed. Abandon the expansion, then start a new Expand.${
+      unlisted
+        ? ` Abandon leaves any slice this expansion made on ${unlisted}, which md lists in no band of this pool: `
+        + `once you have checked that nothing else uses it, wipe each one the node's Disks view shows partitioned (Wipe Disk) before you choose it for a pool again.`
+        : ''
+    } This refusal has no confirm bypass.`
+}
+
 describe('resumeExpansion — the shared §5.3 recompute-and-continue core', () => {
   let dir: string
   beforeEach(async () => {
@@ -462,6 +489,20 @@ describe('resumeExpansion — the shared §5.3 recompute-and-continue core', () 
       assert.equal((await readIntent('tank', dir))?.state, 'halted')
     })
 
+    it('cr5.rm order: md lists a disk outside the expansion AND W is foreign: the membership sentence answers, not the missing-disk one', async () => {
+      const { submitted, queue } = stubJobQueue()
+      const intent = { ...mkIntent(), approvedDisks: [X, Y, Z, W] }
+      await writeIntent('tank', intent, { dir })
+      const executor = halfJoinedWorld(capture('blkid-p-zfs-member-partition.txt'))
+      const result = await resumeExpansion({ pool: spareTookXSlot(), intent, executor, jobQueue: queue, diskCache: new DiskIdentityCache(executor), intentDir: dir, identity: IDENTITY })
+      assert.equal(result.ok, false)
+      if (result.ok)
+        return
+      assert.equal(result.reason, 'membership-changed')
+      assert.equal(result.message, membershipRefusal(`${S} in tank-r1, a disk`, 'it', W))
+      assert.deepEqual(submitted, [])
+    })
+
     it('the same slices still BLANK (captured blank line on both) resume as before', async () => {
       const { result, submitted } = await resumeWithW(halfJoinedWorld(capture('blkid-p-blank-partition.txt')))
       assert.equal(result.ok, true, result.ok ? '' : result.message)
@@ -589,6 +630,89 @@ describe('resumeExpansion — the shared §5.3 recompute-and-continue core', () 
       + `ANAS could not read LVM's physical volumes: 'pvs' answered with no report ANAS can read. `
       + `Without that report ANAS cannot tell which LVM steps the expansion of pool 'tank' still owes, so it planned and ran nothing. `
       + `Run 'pvs' on the node to see why, fix it, then Resume the expansion.`)
+    })
+  })
+
+  /**
+   * cr5.rm (found on a real pool 2026-11-30): md took a disk the expansion
+   * never approved into a band after the expansion started. Every Resume
+   * answered the planner's "approve the disk or declare a replacement", which
+   * no surface offers for a halted expansion (ruling 2026-12-04: ANAS does not
+   * learn to resume it; the refusal says so and names the way out).
+   */
+  describe('cr5.rm: md lists a band member the expansion does not know', () => {
+    const W = 'ata-TANK_W' // the disk the halted expansion was adding (md lists it in no band)
+
+    const resumeOn = async (pool: AhrPool, intent: AhrExpansionIntent) => {
+      const { submitted, queue } = stubJobQueue()
+      await writeIntent('tank', intent, { dir })
+      const executor = buildExecutor(MDSTAT_IDLE)
+      const result = await resumeExpansion({ pool, intent, executor, jobQueue: queue, diskCache: new DiskIdentityCache(executor), intentDir: dir, identity: IDENTITY })
+      return { result, submitted, executor }
+    }
+
+    it('the real pool\'s shape: S in X\'s slot of tank-r1 is refused before any read, naming W that Abandon leaves; nothing submitted, the intent stays halted', async () => {
+      const { result, submitted, executor } = await resumeOn(spareTookXSlot(), { ...mkIntent(), approvedDisks: [X, Y, Z, W] })
+      assert.equal(result.ok, false)
+      if (result.ok)
+        return
+      assert.equal(result.reason, 'membership-changed')
+      assert.equal(result.message, membershipRefusal(`${S} in tank-r1, a disk`, 'it', W))
+      assert.deepEqual(submitted, [])
+      assert.deepEqual(executor.calls, [], 'decided from the topology and the intent: no command runs')
+      assert.equal((await readIntent('tank', dir))?.state, 'halted')
+    })
+
+    it('a disk of the expansion that md lists in a band is never named for wiping; with none unlisted the clause is absent', async () => {
+      const pool = spareTookXSlot()
+      pool.arrays[0].members.push({ disk: W, partition: `/dev/disk/by-id/${W}-part1`, memberState: 'in_sync' })
+      const { result } = await resumeOn(pool, { ...mkIntent(), approvedDisks: [X, Y, Z, W] })
+      assert.equal(result.ok ? '' : result.message, membershipRefusal(`${S} in tank-r1, a disk`, 'it'))
+    })
+
+    it('two outside disks, one in two bands: each named once with its bands', async () => {
+      const pool = spareTookXSlot()
+      const T = 'ata-TANK_T'
+      pool.arrays[1].members = [{ disk: S, partition: `/dev/disk/by-id/${S}-part2`, memberState: 'in_sync' }, { disk: T, partition: `/dev/disk/by-id/${T}-part2`, memberState: 'in_sync' }]
+      const { result } = await resumeOn(pool, { ...mkIntent(), approvedDisks: [X, Y, Z, W] })
+      assert.equal(result.ok ? '' : result.message, membershipRefusal(`${S} in tank-r1 and tank-r2, ${T} in tank-r2, disks`, 'them', W))
+    })
+
+    it('fail closed: an offline pool names no disk for wiping', async () => {
+      const pool = { ...spareTookXSlot(), state: 'offline' as const }
+      const { result } = await resumeOn(pool, { ...mkIntent(), approvedDisks: [X, Y, Z, W] })
+      assert.equal(result.ok ? '' : result.message, membershipRefusal(`${S} in tank-r1, a disk`, 'it').replace(' This refusal', ` Pool 'tank' is offline, so ANAS cannot tell which disks of this expansion md lists in no band; Resume again once the pool is online and this refusal names them. This refusal`))
+    })
+
+    it('a hot spare md has NOT taken into a slot (mdstat (S)) is not a band member: the Resume goes on', async () => {
+      const pool = mkPool()
+      pool.arrays[0].members.push({ disk: S, partition: `/dev/disk/by-id/${S}-part1`, memberState: 'spare' })
+      const { result, submitted } = await resumeOn(pool, mkIntent())
+      assert.equal(result.ok, true, result.ok ? '' : result.message)
+      assert.deepEqual(submitted, ['ahr.expand.resume'])
+    })
+
+    it('a replace: the replaced disk and the declared replacement (copying (R), then in sync) never trip it', async () => {
+      const N = 'ata-TANK_N'
+      const replaceIntent = { ...mkIntent(), trigger: 'replace-disk' as const, approvedDisks: [Y, Z, N], replacedDisk: X, replacementDisk: N }
+      for (const [xState, nState] of [['in_sync', 'rebuilding'], ['faulty', 'in_sync']] as const) {
+        const pool = mkPool()
+        pool.arrays[0].members[0] = { ...pool.arrays[0].members[0], memberState: xState }
+        pool.arrays[0].members.push({ disk: N, partition: `/dev/disk/by-id/${N}-part1`, memberState: nState })
+        pool.disks.push({ id: N, sizeBytes: SIZE_3G, usableBytes: 3 * GIB, model: null, serial: null, role: 'member', partitions: [{ device: `/dev/disk/by-id/${N}-part1`, band: 1, sizeBytes: B1_INTERIOR }] })
+        const { result } = await resumeOn(pool, { ...replaceIntent, id: randomUUID() })
+        assert.notEqual(result.ok ? 'ok' : result.reason, 'membership-changed', `${xState}/${nState}`)
+      }
+    })
+
+    it('a replace whose hot-spare takeover landed (S in X\'s slot) reads as a replace and ends at Abandon (review F1)', async () => {
+      const N = 'ata-TANK_N'
+      const { result } = await resumeOn(spareTookXSlot(), { ...mkIntent(), trigger: 'replace-disk', approvedDisks: [Y, Z, N], replacedDisk: X, replacementDisk: N })
+      assert.equal(result.ok ? '' : result.message, `Cannot resume the replace of ${X} by ${N} in pool 'tank': md lists ${S} in tank-r1, a disk this replace does not know. `
+      + `md took it into a member's place after the replace started (a hot spare or another disk), and ANAS cannot resume a replace whose bands changed. `
+      + `Abandon the replace; the Hybrid RAID view then shows what the pool still needs. `
+      + `Abandon leaves any slice this replace made on ${N}, which md lists in no band of this pool: once you have checked that nothing else uses it, `
+      + `wipe each one the node's Disks view shows partitioned (Wipe Disk) before you choose it for a pool again. This refusal has no confirm bypass.`)
     })
   })
 

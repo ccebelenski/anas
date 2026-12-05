@@ -24,7 +24,7 @@ import { classifyRetiredPartitionWithReason, examineMember, mayZapRetiredDisk, r
 import { clearIntent, defaultAhrIntentDir, writeIntent } from './ahr-intent.js'
 import { AHR_SIZE_GRANULARITY_BYTES, floorToGranularity, fmtBytes, fmtKnownBytes, isPvUnderSized } from './ahr-layout.js'
 import { mdadmChangeRefusal } from './ahr-mdadm-conf.js'
-import { AHR_FINDMNT_ARGS, arrayState, stripSubvolSuffix } from './ahr-topology.js'
+import { AHR_FINDMNT_ARGS, arrayState, bandSlotMembers, stripSubvolSuffix } from './ahr-topology.js'
 import { mdadmFile } from './mdadm-conf-file.js'
 import { mdadmConf } from './mdadm-conf-owner.js'
 import { pveNotify } from './pve-notify.js'
@@ -236,11 +236,10 @@ export function projectExistingBands(pool: AhrPool): ExistingBand[] {
       // Spare slices (mdstat `(S)`, §11) are NOT band members: the planner
       // must never require the spare disk in the approved set, count it
       // toward member totals, or treat it as growable membership. Nor is a
-      // replacement md is copying onto (`(R)`, memberState `rebuilding`): it
-      // shares the slot of the member it replaces (cr5.rp, node proof item b:
-      // a Resume during a running replace counted it and read the band as
-      // shrinking from 3 members to 2).
-      members: arr.members.filter(m => m.memberState !== 'spare' && m.memberState !== 'rebuilding').map(m => m.disk),
+      // replacement md is copying onto (`(R)`): cr5.rp, node proof item b, a
+      // Resume during a running replace counted it and read the band as
+      // shrinking from 3 members to 2.
+      members: bandSlotMembers(arr).map(m => m.disk),
     })
     start = end
   }
@@ -1232,7 +1231,7 @@ function bandActRefusal(label: string, md: MdstatArray, verb: 'grow' | 'convert'
   if (md.syncDelayed || md.syncPending)
     return `${head}: md has a sync queued on it${inSync ? ` with ${inSync}` : ''}. ${why} Wait for md to run it and finish (/proc/mdstat shows it), then Resume the expansion.`
   if (short)
-    return `${head}: the band is degraded${inSync ? `, with ${inSync},` : ''} and md is not rebuilding it. ${why} Replace the missing disk (the Hybrid RAID view shows which) and let md rebuild the band, then Resume the expansion.`
+    return `${head}: the band is degraded${inSync ? `, with ${inSync},` : ''} and md is not rebuilding it. ${why} ANAS refuses Replace and Add spare while this expansion exists, and cannot resume it once another disk takes the missing member's place: Abandon the expansion, replace the missing disk the way the Hybrid RAID view says, then Expand again once md has rebuilt the band.`
   return null
 }
 

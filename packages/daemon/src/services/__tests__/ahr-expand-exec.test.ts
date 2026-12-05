@@ -689,7 +689,7 @@ unused devices: <none>
       const outcome = await runOn(executor, GROW_R1)
       assert.equal(outcome.ok, false)
       assert.deepEqual(mdActs(executor), [])
-      assert.equal(outcome.error, 'ANAS did not grow band tank-r1: the band is degraded, with 2 of 3 members in sync, and md is not rebuilding it. Reshaping a band short of a member enters the double-failure window, and mdadm does not refuse it. Replace the missing disk (the Hybrid RAID view shows which) and let md rebuild the band, then Resume the expansion.')
+      assert.equal(outcome.error, 'ANAS did not grow band tank-r1: the band is degraded, with 2 of 3 members in sync, and md is not rebuilding it. Reshaping a band short of a member enters the double-failure window, and mdadm does not refuse it. ANAS refuses Replace and Add spare while this expansion exists, and cannot resume it once another disk takes the missing member\'s place: Abandon the expansion, replace the missing disk the way the Hybrid RAID view says, then Expand again once md has rebuilt the band.')
     })
 
     it('review F4: a band whose member counts could not be read gets nothing, and the sentence says the read failed', async () => {

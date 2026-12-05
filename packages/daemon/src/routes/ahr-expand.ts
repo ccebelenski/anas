@@ -14,7 +14,7 @@ import { clearReplaceLeftovers, executeReadd } from '../services/ahr-expand-exec
 // The §5.3 recompute-and-continue core is shared with the daemon boot scan
 // (services/ahr-boot-scan.ts) — ONE implementation, no drift (single source).
 import { computePlan, resolveApproved, resumeExpansion, submitExpansion } from '../services/ahr-expand-resume.js'
-import { ahrConfUnreadableRefusal, ahrGuard, bandLostRefusal, expansionBusyRefusal, expansionStateRefusal, replaceShortBandRefusal } from '../services/ahr-guard.js'
+import { ahrConfUnreadableRefusal, ahrGuard, bandLostRefusal, expansionBusyRefusal, expansionMembershipRefusal, expansionStateRefusal, replaceShortBandRefusal } from '../services/ahr-guard.js'
 import { poolIntentIdentity } from '../services/ahr-identity.js'
 import { AhrIntentConflictError, clearIntent, readPoolIntent, writeIntent } from '../services/ahr-intent.js'
 import { AhrPlanError, expansionGain, fmtBytes, fmtKnownBytes } from '../services/ahr-layout.js'
@@ -466,6 +466,11 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
         ? `Pool '${pool.name}' has an expansion intent in state '${intent.state}' — only a halted expansion can be resumed.`
         : `Pool '${pool.name}' has no halted expansion to resume.` } }
     }
+
+    // cr5.rm: before the missing-disk check and before a confirm is minted.
+    const changed = expansionMembershipRefusal(pool, intent)
+    if (changed)
+      return sendRefusal(reply, changed)
 
     // Story ident.3 (d): resume drives disks the operator approved when the
     // expansion STARTED — possibly days ago. Every one of them is re-checked

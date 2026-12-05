@@ -1724,6 +1724,18 @@ export async function collectAhrWarnings(
 // --- Dashboard pool briefs (story 11.13, AHR-DESIGN §10 revision) ------------
 
 /**
+ * The rows of a band array that hold one of its data/parity slots: THE
+ * membership the planner projects, the briefs count and a Resume checks
+ * against its intent (cr5.rm). A hot spare rides as a member row (memberState
+ * 'spare') but holds no slot, and neither does an `mdadm --replace` target
+ * (`rebuilding`, mdstat `(R)`): it shares the slot of the member it replaces
+ * (cr3, cr5.rp). A faulty row still counts: md keeps the slot for it.
+ */
+export function bandSlotMembers(array: Pick<AhrArray, 'members'>): AhrArrayMember[] {
+  return array.members.filter(m => m.memberState !== 'spare' && m.memberState !== 'rebuilding')
+}
+
+/**
  * Derive the dashboard's per-pool briefs from the live topology — the §10
  * revision that puts healthy AHR pools in the headline Pools section with the
  * same structural presence ZFS pools get. Purely a projection of
@@ -1742,11 +1754,7 @@ export function buildAhrPoolBriefs(pools: AhrPool[]): AhrPoolBrief[] {
   return pools.map((pool) => {
     const sizeById = new Map(pool.disks.map(d => [d.id, d.sizeBytes]))
     const bands: AhrBandBrief[] = pool.arrays.map((array) => {
-      // Redundant members only — a hot spare rides as a member row (memberState
-      // 'spare') but is not one of the array's data/parity slots, and neither
-      // is an `mdadm --replace` target (`rebuilding`, mdstat `(R)`): the same
-      // rows the capacity math leaves out (cr3, handed by the AHR-panel review).
-      const members = array.members.filter(m => m.memberState !== 'spare' && m.memberState !== 'rebuilding')
+      const members = bandSlotMembers(array)
       return {
         band: array.band,
         level: array.level,
