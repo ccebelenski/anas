@@ -495,6 +495,9 @@ describe('cr3.mounts — remote-mount findings at the route', () => {
       const sibling = await send('POST', '/v1/mounts', { type: 'nfs', server: 'nas', remotePath: '/export', mountpoint: join(base, 'anas-ahr-other'), mountNow: false })
       assert.equal(sibling.statusCode, 202, sibling.body)
       assert.deepEqual(calls.filter(c => c.command === MOUNT), [])
+      // The create's job writes the fstab line into the directory the teardown
+      // removes (server.close does not wait for running jobs): let it finish.
+      await finished((sibling.json() as JobAccepted).job.id)
     })
 
     it('an edit of a hand-written remote line under the base is refused too', async () => {

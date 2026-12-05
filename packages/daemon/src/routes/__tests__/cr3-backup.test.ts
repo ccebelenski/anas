@@ -329,6 +329,13 @@ describe('cr3.backup routes', () => {
     // An edit that keeps the type still keeps the stored secret on a blank field.
     const same = await server.inject({ method: 'PUT', url: '/v1/backup/repos/pbs-main', headers: JSON_HEADERS, payload: { repo: { ...rest, tokenId: REPO.tokenId, authType: 'token' }, expectedVersion: version } })
     assert.notEqual(same.statusCode, 400, same.body)
+    // Both requests were issued before either job could commit, so what this
+    // test pins is the request-time answer. Their jobs write the registry and
+    // the creds secret into the directory the teardown removes (server.close
+    // does not wait for running jobs): let both finish before it runs.
+    await waitForJob(server, (accepted.json() as { job: { id: string } }).job.id)
+    if (same.statusCode === 202)
+      await waitForJob(server, (same.json() as { job: { id: string } }).job.id)
   })
 
   // --- BACKUP-M7 ------------------------------------------------------------

@@ -292,6 +292,9 @@ describe('cr3 review fold: create order, and an edit that newly excludes stamped
     mockOf(server).prependFixture({ command: ZFS, args: STAMP_ARGS('testpool/x'), result: { stdout: `testpool/x@${D1}\tnightly\tlocal\n`, stderr: '', exitCode: 0 } })
     const res2 = await put({ ...NIGHTLY, exclude: ['testpool/x/media', 'testpool/x/data'] })
     assert.equal(res2.statusCode, 202, res2.body)
+    // The job rewrites the unit files in the directory the teardown removes
+    // (server.close does not wait for running jobs): let it finish first.
+    await waitForJob(server, res2.json().job.id)
   })
 
   it('an edit that excludes nothing new reads no stamps and is not gated', async () => {
@@ -300,6 +303,9 @@ describe('cr3 review fold: create order, and an edit that newly excludes stamped
     const res = await put({ ...NIGHTLY, retention: { daily: 3 } })
     assert.equal(res.statusCode, 202, res.body)
     assert.equal(stampReads(), before)
+    // Let the update job write the unit files before the teardown removes the
+    // directory (server.close does not wait for running jobs).
+    await waitForJob(server, res.json().job.id)
   })
 
   it('turning recursion ON with no exclude list excludes nothing: no stamp read, no gate (second review (4))', async () => {
@@ -311,6 +317,10 @@ describe('cr3 review fold: create order, and an edit that newly excludes stamped
     const res = await put({ ...NIGHTLY, recursive: true, exclude: [] })
     assert.equal(res.statusCode, 202, res.body)
     assert.equal(stampReads(), before)
+    // The recursion edit's job rewrites the unit files in the teardown's
+    // directory: let it finish before the teardown (server.close waits for
+    // nothing).
+    await waitForJob(server, res.json().job.id)
   })
 
   it('a stamp read that fails refuses an edit that newly excludes (never "nothing to destroy")', async () => {
