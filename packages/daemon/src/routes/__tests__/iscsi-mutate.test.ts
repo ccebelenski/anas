@@ -524,8 +524,25 @@ describe('the iSCSI mutation routes — every gate before the job', () => {
   })
 
   afterEach(async () => {
-    await server?.close()
-    server = undefined
+    // server.close() waits for nothing, and a job still running then writes
+    // into the directory this teardown removes — the rm fails ENOTEMPTY. So
+    // the teardown waits ONCE, here, for every job this server accepted to
+    // settle: the jobs list route through the file's own call, on
+    // waitForJob's bound, and the test fails loudly if a job never does.
+    if (server) {
+      let pending: Job[] = []
+      for (let i = 0; i < 200; i++) {
+        const res = await call('GET', '/v1/jobs')
+        const data = (res.body as unknown as { data: Job[] }).data
+        pending = data.filter(j => j.status === 'queued' || j.status === 'running')
+        if (pending.length === 0)
+          break
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      await server.close()
+      server = undefined
+      assert.equal(pending.length, 0, `jobs still queued or running when the server closed: ${pending.map(j => `${j.operation} (${j.id}, ${j.status})`).join('; ')}`)
+    }
     await rm(dir, { recursive: true, force: true })
     for (const [key, saved] of [
       ['ANAS_ISCSI_CONFIGFS', savedEnv.configfs],
