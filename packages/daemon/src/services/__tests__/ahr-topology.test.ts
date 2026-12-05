@@ -867,6 +867,12 @@ unused devices: <none>
       assert.equal(pool.arrays.find(a => a.band === 2)!.state, 'degraded')
       assert.equal(pool.state, 'degraded')
       assert.ok(buildAhrWarnings([pool])[0]?.message.includes('is missing a member'))
+      // ahr-life 6: no failed member is listed, so Replace has nothing to pick;
+      // the advice names the door that works.
+      const advice = 'md lists no failed member, so the disk is gone: attach a new disk with Add spare before a second failure (md starts rebuilding onto it at once)'
+      assert.ok(buildAhrWarnings([pool])[0]?.message.endsWith(advice), buildAhrWarnings([pool])[0]?.message)
+      assert.ok(pool.advisories.some(a => a.includes('-r2 is degraded') && a.endsWith(advice)), pool.advisories.join(' | '))
+      assert.ok(!pool.advisories.some(a => a.includes('replace the failed disk')))
     })
   })
 

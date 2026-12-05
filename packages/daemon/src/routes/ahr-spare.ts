@@ -158,6 +158,7 @@ export async function ahrSpareRoutes(server: FastifyInstance, opts: AhrSpareRout
     // Confirm gate (Principle 14): the concrete consequence — THIS disk is
     // wiped — plus what the spare buys and any slot hygiene that runs first.
     const bandCount = pool.arrays.length
+    const degraded = pool.arrays.filter(x => x.state === 'degraded').map(x => `${pool.name}-r${x.band}`)
     const hasFaulty = pool.arrays.some(a => a.members.some(m => m.memberState === 'faulty'))
     if (!guardConfirm(confirmStore, request, reply, spec, pre, {
       validated: { pool: poolName, diskId },
@@ -166,7 +167,9 @@ export async function ahrSpareRoutes(server: FastifyInstance, opts: AhrSpareRout
       message: `Attaching '${diskId}' as a hot spare to pool '${pool.name}' WIPES the disk`,
       warnings: [
         `${diskId} (${disk.model ?? 'unknown model'}, ${fmtBytes(disk.size)}) will be completely erased and partitioned with the pool's band geometry`,
-        `The spare covers every band (${bandCount} array${bandCount === 1 ? '' : 's'}): when a member fails, md starts the rebuild onto it immediately — no operator action needed`,
+        degraded.length > 0
+          ? `${degraded.join(', ')} ${degraded.length === 1 ? 'is' : 'are'} missing a member: md starts rebuilding onto this disk as soon as ANAS attaches it, and there the disk becomes a member of the pool, not a spare`
+          : `The spare covers every band (${bandCount} array${bandCount === 1 ? '' : 's'}): when a member fails, md starts the rebuild onto it immediately — no operator action needed`,
         ...(hasFaulty
           ? ['Faulty slots whose device is gone are removed from the arrays first (slot hygiene); a faulty disk that is still attached is left for Re-add or Replace']
           : []),

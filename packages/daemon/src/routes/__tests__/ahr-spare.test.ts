@@ -327,6 +327,20 @@ describe('AHR hot-spare routes (story 11.11)', () => {
       ])
     })
 
+    it('ahr-life 6: on a band missing a member the confirm says md rebuilds onto the disk at once, never "when a member fails"', async () => {
+      // The degraded-idle shape of the node capture 2026-11-30 (case G3: the
+      // dead member gone from the list, `[3/2] [UU_]`), on this file's devices.
+      await build({ mdstat: MDSTAT_BASE
+        .replace('md127 : active raid5 sds1[2] sdr1[1] sdq1[0]', 'md127 : active raid5 sdr1[1] sdq1[0]')
+        .replace('[3/3] [UUU]', '[3/2] [UU_]') })
+      const first = await server.inject({ method: 'POST', url: '/v1/ahr/tank/spare', headers: IDENTITY_HEADERS, payload: { diskId: W } })
+      assert.equal(first.statusCode, 409, first.body)
+      const warnings: string[] = first.json().error.warnings
+      assert.ok(warnings.includes('tank-r1 is missing a member: md starts rebuilding onto this disk as soon as ANAS attaches it, and there the disk becomes a member of the pool, not a spare'), warnings.join(' | '))
+      assert.ok(!warnings.some(w => w.includes('when a member fails')))
+      assert.deepEqual(destructiveCalls(), [])
+    })
+
     it('409 (plain, no confirm bypass) while an expansion intent exists', async () => {
       await build()
       await writeIntent('tank', mkIntent('halted'), { dir })

@@ -1024,7 +1024,7 @@ async function buildAhrTopology(
         advisories.push(`array ${poolName}-r${entry.band}: syncing${onto} — no fault recorded`)
       }
       else if (state === 'degraded') {
-        advisories.push(`array ${poolName}-r${entry.band} is degraded — replace the failed disk before a second failure`)
+        advisories.push(`array ${poolName}-r${entry.band} is degraded — ${degradedAdvice(members.some(m => m.memberState === 'faulty'))}`)
       }
       else if (state === 'failed') {
         advisories.push(bandLostAdvisory(poolName, entry.band, { activeDevices: entry.mdstat.activeDevices ?? undefined, raidDevices: entry.mdstat.raidDevices ?? undefined }, mdMemberAddedOrRebuilding(entry.mdstat)))
@@ -1577,6 +1577,19 @@ export function withExpansionIntent(pool: AhrPool, intent: AhrExpansionIntent | 
 }
 
 /**
+ * What the operator does about a degraded band, one owner for the view's
+ * advisory and the dashboard card (review 2026-11-28, ahr-life 6). Replace
+ * needs the failed disk listed; when md lists none the disk is gone, and the
+ * door that works is Add spare: md rebuilds onto a spare at once (node capture
+ * 2026-11-30, case G3).
+ */
+export function degradedAdvice(failedMemberListed: boolean): string {
+  return failedMemberListed
+    ? 'replace the failed disk before a second failure'
+    : 'md lists no failed member, so the disk is gone: attach a new disk with Add spare before a second failure (md starts rebuilding onto it at once)'
+}
+
+/**
  * Which array/band + which member, for the degraded card. Every degraded
  * array in the pool is named (the card stays ONE per pool); a degraded array
  * with no faulty member listed (a member gone entirely) reads "missing a
@@ -1651,7 +1664,7 @@ export function buildAhrWarnings(pools: AhrPool[]): DashboardWarning[] {
       clauses.push('is in an unknown state — the kernel mount table could not be read, so whether its filesystem is read-only is not known; see the Hybrid RAID view')
     }
     else if (pool.state === 'degraded' && pool.arrays.some(a => a.state === 'degraded')) {
-      clauses.push(`is degraded — ${degradedDetail(pool)}; replace the failed disk before a second failure`)
+      clauses.push(`is degraded — ${degradedDetail(pool)}; ${degradedAdvice(pool.arrays.filter(x => x.state === 'degraded').every(x => x.members.some(m => m.memberState === 'faulty')))}`)
     }
     // A failed read cache (§13, ahrcache.1) cards on its own, whether or not a
     // band is also degraded. CRITICAL, unlike the degraded-band card, because
