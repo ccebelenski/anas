@@ -2150,7 +2150,8 @@ md127 : active raid5 sds1[2] sdr1[1] sdq1[0](F)
 unused devices: <none>
 `
     const executor = new MockExecutor()
-    executor.addFixture({ command: '/usr/bin/cat', args: [...MDSTAT_CAT_ARGS], results: [stale, MDSTAT_BASE].map(s => ({ stdout: s, stderr: '', exitCode: 0 })) })
+    // After the re-add md holds the returned slice under its NEW name (cr5.ra: the band is read for it).
+    executor.addFixture({ command: '/usr/bin/cat', args: [...MDSTAT_CAT_ARGS], results: [stale, MDSTAT_BASE.replace('sdq1[0]', 'sdw1[0]')].map(s => ({ stdout: s, stderr: '', exitCode: 0 })) })
     executor.addFixture({ command: MDADM, args: ['--detail', '--export', '/dev/md127'], result: { stdout: exportFor('tank-r1', 'raid5', 3, R1_UUID), stderr: '', exitCode: 0 } })
     executor.addFixture({ command: MDADM, args: ['--detail', '--export', '/dev/md126'], result: { stdout: exportFor('tank-r2', 'raid1', 2, R2_UUID), stderr: '', exitCode: 0 } })
     // X returns under a NEW kernel name (sdw), same by-id, same band label.
@@ -2193,7 +2194,8 @@ md127 : active raid5 sds1[2] sdr1[1] nvme0n1p1[0](F)
 unused devices: <none>
 `
     const executor = new MockExecutor()
-    executor.addFixture({ command: '/usr/bin/cat', args: [...MDSTAT_CAT_ARGS], results: [nvmeFaulty, MDSTAT_BASE].map(s => ({ stdout: s, stderr: '', exitCode: 0 })) })
+    // After the re-add md holds the returned nvme slice in sync (cr5.ra: the band is read for it).
+    executor.addFixture({ command: '/usr/bin/cat', args: [...MDSTAT_CAT_ARGS], results: [nvmeFaulty, MDSTAT_BASE.replace('sdq1[0]', 'nvme0n1p1[0]')].map(s => ({ stdout: s, stderr: '', exitCode: 0 })) })
     executor.addFixture({ command: MDADM, args: ['--detail', '--export', '/dev/md127'], result: { stdout: exportFor('tank-r1', 'raid5', 3, R1_UUID), stderr: '', exitCode: 0 } })
     executor.addFixture({ command: MDADM, args: ['--detail', '--export', '/dev/md126'], result: { stdout: exportFor('tank-r2', 'raid1', 2, R2_UUID), stderr: '', exitCode: 0 } })
     // The returned disk is nvme: whole disk `nvme0n1`, partition `nvme0n1p1`.

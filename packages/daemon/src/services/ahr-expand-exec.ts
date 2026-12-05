@@ -2274,9 +2274,16 @@ function memberSeen(md: MdstatArray, kernel: string, what: string): string {
 
 /** What md shows of a replace's band, for the sentence that stops on it. */
 function replaceBandSeen(md: MdstatArray, oldKernel: string | null, newKernel: string): string {
-  return [
+  return bandSeen(md, [
     memberSeen(md, newKernel, `the incoming slice ${newKernel}`),
     oldKernel === null ? 'ANAS found no slice of the outgoing disk' : memberSeen(md, oldKernel, `the outgoing slice ${oldKernel}`),
+  ])
+}
+
+/** What md shows of a band after a wait on it: the slices' clauses ({@link memberSeen}), then md's counts and sync. Replace and Re-add both say it. */
+function bandSeen(md: MdstatArray, slices: string[]): string {
+  return [
+    ...slices,
     md.activeDevices !== null && md.raidDevices !== null ? `${md.activeDevices} of ${md.raidDevices} members in sync` : `ANAS could not read md's member counts`,
     md.sync !== null ? `md is running a ${md.sync.action} at ${md.sync.percent.toFixed(1)}%` : md.syncDelayed || md.syncPending ? 'md has a sync queued' : 'md is idle',
   ].join('; ')
@@ -2625,6 +2632,8 @@ export interface ReplaceWaitContext {
  * as the replacement (case F); the band rebuilt without it (case I); or a copy
  * md never starts ({@link REPLACE_START_POLLS} idle polls). Every exit is a
  * code; nothing here sleeps for ever. Observation only — it issues no md command.
+ * The Re-add's rebuild onto its returned slice waits here too (cr5.ra), with no
+ * outgoing slice.
  */
 export async function waitForReplaceDone(executor: CommandExecutor, ctx: ReplaceWaitContext): Promise<ReplaceWaitEnd> {
   let idlePolls = 0
@@ -2633,9 +2642,9 @@ export async function waitForReplaceDone(executor: CommandExecutor, ctx: Replace
     const text = await execChecked(executor, CAT, MDSTAT_CAT_ARGS)
     const md = parseMdstat(text).find(a => a.kernelName === ctx.kernelName)
     if (!md)
-      throw new Error(`array ${ctx.label} (${ctx.kernelName}) disappeared from /proc/mdstat during the replace`)
+      throw new Error(`array ${ctx.label} (${ctx.kernelName}) disappeared from /proc/mdstat while ANAS waited on it`)
     if (!md.active)
-      throw new Error(`array ${ctx.label} went INACTIVE during the replace — daemon boot recovery (GT-8 ladder) is required before resuming`)
+      throw new Error(`array ${ctx.label} went INACTIVE while ANAS waited on it. The daemon's boot recovery (GT-8 ladder) brings it back; Resume the replace or run the Re-add again after that.`)
     if (mdCannotRebuild(md))
       throw new Error(bandLostDuringWaitMessage(ctx.label, mdCounts(md)))
     seen ||= md.members.some(m => m.device === ctx.newPartKernel)
@@ -2793,6 +2802,39 @@ export interface ReaddBandResult {
   mode: 'differential' | 'full'
 }
 
+/** The bands a Re-add took back, as its notice and its stop sentence name them. */
+function readdBandsSaid(results: ReaddBandResult[]): string {
+  return results.map(r => `band ${r.band} (${r.mode === 'differential' ? 'differential catch-up' : 'full rebuild'})`).join(', ')
+}
+
+/** A band read after the Re-add's wait: md's view of it, or why ANAS could not see it. */
+type ReaddBandRead = { code: 'read', md: MdstatArray } | { code: 'unread', why: string }
+
+/**
+ * The Re-add's stop at a band whose read after the wait does not show the
+ * re-added slice in sync on a whole band (cr5.ra): what md shows of the slice
+ * and of the band, each from that read, or that the read could not see (then
+ * it says neither "restored" nor "failed").
+ */
+function readdStoppedMessage(t: { diskId: string, label: string, slice: string, later: boolean }, read: ReaddBandRead, rejoined: ReaddBandResult[]): string {
+  const md = read.code === 'read' ? read.md : null
+  const seen = md === null
+    ? `ANAS waited on md's rebuild and then could not read ${t.label} (${read.code === 'unread' ? read.why : ''}), so it does not know whether md took the disk back`
+    : `${bandSeen(md, [memberSeen(md, t.slice, `the re-added slice ${t.slice}`)])}${md.activeDevices !== null && md.raidDevices !== null && md.activeDevices < md.raidDevices ? `, so ${t.label} is still short of a member` : ''}`
+  // Review folds: a read that could not see claims no "no band rejoined"; a
+  // slice md took back on a band short of ANOTHER member points at that member.
+  const earlier = rejoined.length > 0
+    ? ` In this run md took the disk back into ${readdBandsSaid(rejoined)} with every member in sync.`
+    : md === null ? '' : ' No band rejoined in this run.'
+  const sliceBack = md?.members.some(m => m.device === t.slice && !m.faulty && !m.spare && !m.replacement) ?? false
+  const next = md === null
+    ? `Check ${t.label} in 'cat /proc/mdstat': if md does not list the disk's slice there as a member with every slot in sync, Re-add the disk again.`
+    : sliceBack
+      ? `md took this disk back, and ${t.label} is short of another member: the Hybrid RAID view shows which disk, and what to do about it.`
+      : 'Check the disk (the node\'s Disks view shows its SMART data), then Re-add it again, or Replace it.'
+  return `ANAS stopped the re-add of ${t.diskId} at ${t.label}: ${seen}.${earlier}${t.later ? ` ANAS did not re-add the disk to the bands after ${t.label}.` : ''} ${next}`
+}
+
 /**
  * Guided re-add of a disk that fell offline and came back (11.9, §8). For
  * every partition on the disk whose label matches this pool AND whose md
@@ -2805,7 +2847,9 @@ export interface ReaddBandResult {
  *   (--zero-superblock + --add) → wait each recovery out sequentially.
  *
  * Throws when the device is absent or no slice qualifies — the route turns
- * that into a 400 naming the reason.
+ * that into a 400 naming the reason. After each band's wait the band is read
+ * again: it rejoined only when md lists the slice in sync on a whole band
+ * ({@link mdMemberInSync}); otherwise the job stops there (cr5.ra).
  */
 export async function executeReadd(
   executor: CommandExecutor,
@@ -2859,7 +2903,6 @@ export async function executeReadd(
     throw new Error(readdBandLost(pool.name, lostBand[0], lostBand[1].md))
 
   const results: ReaddBandResult[] = []
-  const degradedNotified = new Set<string>()
   for (const first of candidates) {
     let c = first
     const label = `${pool.name}-r${c.band}`
@@ -2913,31 +2956,48 @@ export async function executeReadd(
       await execChecked(executor, MDADM, [c.array.dev, '--add', c.partPath])
     }
 
-    // cr.38 (§4.3): the recovery is md's; the job only watches it.
+    // cr.38 (§4.3): the recovery is md's; the job only watches it. The wait
+    // is the one for a rebuild onto a named slice (cr5.ra): md going idle is
+    // not the slice rejoining, and right after the `--re-add` md can list it
+    // `(S)` with no progress line yet (capture Q2).
     hooks?.release()
-    await waitForArrayIdle(executor, {
+    await waitForReplaceDone(executor, {
       poolName: pool.name,
       label,
       kernelName: c.array.kernelName,
+      oldPartKernel: null,
+      newPartKernel: c.partKernel,
+      incomingSeen: false,
       pollIntervalMs,
       updateProgress,
       log,
-      degradedNotified,
     })
+    // The outcome is READ, never assumed from the wait's end.
+    let read: ReaddBandRead
+    try {
+      const now = (await resolveAhrArrays(executor, pool.name, opts.mdadmConfPath)).get(c.band)
+      read = now ? { code: 'read', md: now.md } : { code: 'unread', why: 'md no longer lists it as an array of the pool' }
+    }
+    catch (err) {
+      read = { code: 'unread', why: err instanceof Error ? err.message : String(err) }
+    }
+    if (read.code === 'unread' || !mdMemberInSync(read.md, c.partKernel)) {
+      log(`ahr.readd pool=${pool.name} band=${c.band} status=not-rejoined`)
+      throw new Error(readdStoppedMessage({ diskId, label, slice: c.partKernel, later: candidates.at(-1) !== first }, read, results))
+    }
     results.push({ band: c.band, mode })
   }
 
   // Every band md took back on its own while the job waited (cr.38): nothing
-  // was re-added by this run, so there is nothing to announce.
+  // was re-added by this run, so there is nothing to announce. The notice
+  // speaks of the bands this run read back whole, never of the pool.
   if (results.length === 0)
     return { bands: results }
   await pveNotify(
     executor,
     'info',
     `AHR: disk re-added (${pool.name})`,
-    `Disk ${diskId} rejoined pool '${pool.name}': ${
-      results.map(r => `band ${r.band} (${r.mode === 'differential' ? 'differential catch-up' : 'full rebuild'})`).join(', ')
-    }. Redundancy is restored.`,
+    `Disk ${diskId} rejoined pool '${pool.name}': ${readdBandsSaid(results)}. When each band's rebuild ended, md listed every member of that band in sync.`,
   )
   return { bands: results }
 }
