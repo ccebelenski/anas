@@ -802,6 +802,38 @@ describe('AHR expansion routes (Epic 11.6)', () => {
       assert.equal(res.statusCode, 409)
       assert.match(res.json().error.message, /currently being driven/)
     })
+
+    // cr5.sg: `members` lists ROWS — an attached hot spare's slice is one — so
+    // counting rows printed a three-disk band with a spare as raid5×4. The
+    // band's real width is md's own slot count (`raidDevices`, the [n/m] of
+    // mdstat), the same field the dashboard band brief counts from.
+    it('names the band width as md counts it — an attached spare slice is not a member', async () => {
+      await build({ mdstat: MDSTAT_BASE.replace('md127 : active raid5 sds1[2]', 'md127 : active raid5 sdg1[3](S) sds1[2]') })
+      // F (sdg) is the spare: one band-1 slice, (S) in md127.
+      const tree = JSON.parse(ahrLsblkJson()) as { blockdevices: { name: string, children?: object[] }[] }
+      tree.blockdevices.find(d => d.name === 'sdg')!.children = [{ name: 'sdg1', type: 'part', size: B1_CLAMPED_2G, fstype: 'linux_raid_member', mountpoint: null, partlabel: 'tank-d4-b1', children: [] }]
+      executor.prependFixture({ command: '/usr/bin/lsblk', args: [...AHR_LSBLK_ARGS], result: { stdout: JSON.stringify(tree), stderr: '', exitCode: 0 } })
+      await writeIntent('tank', mkIntent('halted'), { dir })
+      const res = await server.inject({ method: 'POST', url: '/v1/ahr/tank/expand/abandon', headers: IDENTITY_HEADERS })
+      assert.equal(res.statusCode, 409, res.body)
+      assert.equal(res.json().error.code, 'CONFIRMATION_REQUIRED')
+      const warnings: string[] = res.json().error.warnings
+      assert.ok(warnings.some(w => w.includes('tank-r1 raid5×3')), warnings.join(' | '))
+      assert.ok(!warnings.some(w => w.includes('raid5×4')), 'the spare slice is not counted as a member')
+    })
+
+    // cr5.sg fail-closed rule: a read that could not see the slot count (no
+    // [n/m] on mdstat — the GT-8 inactive shape) never prints a number.
+    it('prints the level alone when md shows no slot count — never a guessed number', async () => {
+      await build({ mdstat: MDSTAT_INACTIVE })
+      await writeIntent('tank', mkIntent('halted'), { dir })
+      const res = await server.inject({ method: 'POST', url: '/v1/ahr/tank/expand/abandon', headers: IDENTITY_HEADERS })
+      assert.equal(res.statusCode, 409, res.body)
+      assert.equal(res.json().error.code, 'CONFIRMATION_REQUIRED')
+      const warnings: string[] = res.json().error.warnings
+      assert.ok(warnings.some(w => w.includes('tank-r1 raid5, tank-r2 raid1×2')), warnings.join(' | '))
+      assert.ok(!warnings.some(w => /tank-r1 raid5×\d/.test(w)), 'no count when mdstat carried no [n/m]')
+    })
   })
 
   // cr3 AHR-CORE-M2 (review probe p4): the pool's OWN hot spare passed the

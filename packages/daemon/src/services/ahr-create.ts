@@ -18,6 +18,7 @@ import { requireComposableNow } from './ahr-disk-recheck.js'
 import { LVM_MIXED_BLOCK_ARGS, run } from './ahr-exec.js'
 import { AHR_ISCSI_DEVICE_TIMEOUT_OPTION, AHR_ISCSI_ORDERING_OPTION, ahrFstabEntry, ahrPoolLineAt, ahrPoolLineForRemount, foreignPoolLineSentence, mountAhrPool, resolveSpecOwners } from './ahr-fstab.js'
 import { ahrDataOffsetArg, planDiskPartitions } from './ahr-geometry.js'
+import { clearGhostMdSignatures } from './ahr-ghost-clear.js'
 import { ahrNameOccupancy } from './ahr-identity.js'
 import { clearIntent } from './ahr-intent.js'
 import { floorToGranularity, planFreshLayout } from './ahr-layout.js'
@@ -64,16 +65,12 @@ export { ahrLvPath, ahrMountBase, DEFAULT_AHR_MOUNT_BASE } from './ahr-paths.js'
 const WIPEFS = '/usr/sbin/wipefs'
 const SGDISK = '/usr/sbin/sgdisk'
 const MDADM = '/usr/sbin/mdadm'
-const REALPATH = '/usr/bin/realpath'
-const LS = '/usr/bin/ls'
 const PVCREATE = '/usr/sbin/pvcreate'
 const VGCREATE = '/usr/sbin/vgcreate'
 const LVCREATE = '/usr/sbin/lvcreate'
 const MKFS_BTRFS = '/usr/sbin/mkfs.btrfs'
 const BTRFS = '/usr/bin/btrfs'
 const UMOUNT = '/usr/bin/umount'
-
-const WHITESPACE_RE = /\s+/
 
 /**
  * btrfs sector size, stated explicitly rather than inherited from the CPU page
@@ -113,32 +110,8 @@ export interface AhrCreateOptions {
   intentDir?: string
 }
 
-/**
- * Clear ghost md state on freshly carved partitions (§2.6 ghost-clearing).
- * Old md superblocks live INSIDE partitions (metadata 1.2, 4 KiB in) — a
- * whole-disk wipe never touches them, and when a new slice lands at the same
- * offset udev's incremental assembly can resurrect the dead array and hold
- * the partition busy before --create/--add runs. Stop any md holder of each
- * partition, then wipe the partition's signatures, then settle udev.
- * Shared by pool creation and hot-spare attach (§11).
- */
-export async function clearGhostMdSignatures(
-  executor: CommandExecutor,
-  partitions: { diskId: string, partNumber: number }[],
-): Promise<void> {
-  for (const p of partitions) {
-    const partPath = `/dev/disk/by-id/${p.diskId}-part${p.partNumber}`
-    const real = await executor.exec(REALPATH, [partPath])
-    if (real.exitCode === 0) {
-      const kname = real.stdout.trim().split('/').pop()
-      const holders = await executor.exec(LS, [`/sys/class/block/${kname}/holders`])
-      for (const holder of holders.stdout.split(WHITESPACE_RE).filter(h => h.startsWith('md')))
-        await executor.exec(MDADM, ['--stop', `/dev/${holder}`])
-    }
-    await executor.exec(WIPEFS, ['-a', partPath])
-  }
-  await run(executor, UDEVADM, udevSettleArgs(), { timeoutMs: UDEVADM_SETTLE_BUDGET_MS })
-}
+// The owner of the ghost-clearing act (§2.6) moved to services/ahr-ghost-clear.ts
+// so the expansion's partition step can call it without an import cycle (cr5.sg).
 
 // The AHR pool's fstab entry, its two option constants and the pool-mount
 // helper live in services/ahr-fstab.ts (shared by ahr-create, ahr-snapshots

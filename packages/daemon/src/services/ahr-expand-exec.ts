@@ -20,6 +20,7 @@ import { BAND_LOST_HALT_TAIL, bandLostDuringWaitMessage, bandLostRefusalMessage 
 import { UNKNOWN_PV_NAME } from './ahr-cache-state.js'
 import { LVM_MIXED_BLOCK_ARGS } from './ahr-exec.js'
 import { ahrDataOffsetArg, ahrDataOffsetBytes, planDiskPartitions } from './ahr-geometry.js'
+import { clearGhostMdSignatures } from './ahr-ghost-clear.js'
 import { classifyRetiredPartitionWithReason, examineMember, mayZapRetiredDisk, readAhrPoolIdentity, requirePoolVg, retiredDiskKeptSentence } from './ahr-identity.js'
 import { clearIntent, defaultAhrIntentDir, writeIntent } from './ahr-intent.js'
 import { AHR_SIZE_GRANULARITY_BYTES, floorToGranularity, fmtBytes, fmtKnownBytes, isPvUnderSized } from './ahr-layout.js'
@@ -407,6 +408,12 @@ async function resolveDiskNumber(executor: CommandExecutor, poolName: string, di
  * already exists (matched by its band label), and sgdisk only the missing
  * ones. Exported for the replace job, which partitions the incoming disk
  * before its first `mdadm --add`.
+ *
+ * Every partition THIS call creates then goes through the signature-clearing
+ * owner (cr5.sg, GT 2026-12-04 S6/S7): a slice laid at a zapped old
+ * filesystem's start carries its labels inside the new partition, and the
+ * expansion's own disk re-check later reads such a disk as something else.
+ * Partitions that already existed are never handed to the owner.
  */
 export async function ensureDiskPartitions(
   executor: CommandExecutor,
@@ -473,6 +480,9 @@ export async function ensureDiskPartitions(
       + `Check \`partx -a ${dev}\` and \`dmesg\`; the slice exists on disk, so re-running the expansion is safe`,
     )
   }
+  // Present AND clean: wipe the old signatures out of exactly the partitions
+  // this call created — the same owner pool creation and spare attach use.
+  await clearGhostMdSignatures(executor, missing.map(s => ({ diskId, partNumber: s.number })))
   return { created: missing.length }
 }
 

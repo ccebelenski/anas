@@ -11,7 +11,7 @@ import { MockExecutor } from '../../executor/mock.js'
 import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
 import { GuardRefusalError } from '../../safety/guard.js'
 import { LVM_MIXED_BLOCK_ARGS } from '../ahr-exec.js'
-import { diskLsblkArgs, executeExpansion, executeReadd, executeReplace, projectExistingBands } from '../ahr-expand-exec.js'
+import { diskLsblkArgs, ensureDiskPartitions, executeExpansion, executeReadd, executeReplace, projectExistingBands } from '../ahr-expand-exec.js'
 import { readIntent, writeIntent } from '../ahr-intent.js'
 import { planExpansion } from '../ahr-layout.js'
 
@@ -426,6 +426,81 @@ describe('ahr-expand-exec (Epic 11.6 — detect-then-delta steps)', () => {
         `/dev/disk/by-id/${W}`,
       ])
       assert.ok(executor.calls.some(c => c.command === '/usr/bin/udevadm'))
+    })
+  })
+
+  // cr5.sg (GT 2026-12-04, captures S6-S8): a disk that once held a
+  // filesystem whose partition table was zapped reads blank, and ANAS's own
+  // new slice can land at the OLD start — the stale labels then live INSIDE
+  // the new partition (lsblk reads it as zfs_member). The partitions THIS
+  // call creates go through the existing owner clearGhostMdSignatures (pool
+  // creation + hot-spare attach already do); partitions that existed before
+  // the call are never handed to it.
+  describe('cr5.sg: signature-clearing covers the partitions a call creates, and only those', () => {
+    const WIPEFS = '/usr/sbin/wipefs'
+    const PARTX = '/usr/bin/partx'
+    const CARVED = [
+      { name: 'sdt1', size: B1_INTERIOR, label: 'tank-d4-b1' },
+      { name: 'sdt2', size: B2_INTERIOR, label: 'tank-d4-b2' },
+    ]
+
+    /** A fresh executor for a direct ensureDiskPartitions call on bare-until-carved disk W. */
+    function carveWorld(before: PartSpec[], after: PartSpec[]): MockExecutor {
+      const executor = new MockExecutor()
+      executor.addFixture({ command: LSBLK, args: diskLsblkArgs(`/dev/disk/by-id/${W}`), results: [
+        { stdout: diskJson('sdt', SIZE_4G, before), stderr: '', exitCode: 0 },
+        { stdout: diskJson('sdt', SIZE_4G, after), stderr: '', exitCode: 0 },
+      ] })
+      // Pool-wide label scan: members carry d1-d3, so W joins as d4.
+      executor.addFixture({ command: LSBLK, args: ['-Jb', '-o', 'NAME,TYPE,SIZE,PARTLABEL'], result: { stdout: JSON.stringify({ blockdevices: Object.values(DISK_PARTS).map(d => ({ name: d.kernel, type: 'disk', size: d.size, children: d.parts.map(p => ({ name: p.name, type: 'part', size: p.size, partlabel: p.label })) })) }), stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: SGDISK, result: { stdout: '', stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: PARTX, result: { stdout: '', stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: '/usr/bin/udevadm', result: { stdout: '', stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: '/usr/bin/realpath', result: { stdout: '/dev/sdt1\n', stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: WIPEFS, result: { stdout: '', stderr: '', exitCode: 0 } })
+      return executor
+    }
+
+    it('clears every partition it created — sgdisk first, the owner pass last', async () => {
+      const executor = carveWorld([], CARVED)
+      // The owner stops each partition's md holders before wiping it (capture
+      // S8: udev assembles a dead array over a new slice). One holder exists.
+      executor.addFixture({ command: '/usr/bin/ls', result: { stdout: 'md127\n', stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: MDADM, args: ['--stop', '/dev/md127'], result: { stdout: '', stderr: '', exitCode: 0 } })
+
+      const { created } = await ensureDiskPartitions(executor, 'tank', W, [B1, B2])
+      assert.equal(created, 2)
+
+      // Exactly the created partitions' by-id paths, in creation order.
+      assert.deepEqual(
+        executor.calls.filter(c => c.command === WIPEFS).map(c => c.args),
+        [['-a', `/dev/disk/by-id/${W}-part1`], ['-a', `/dev/disk/by-id/${W}-part2`]],
+      )
+      // The pass runs AFTER the table is written and the partitions verified,
+      // and the step ends with the owner's own settle.
+      const order = executor.calls.map(c => c.command)
+      assert.ok(order.indexOf(SGDISK) < order.indexOf(WIPEFS), 'wipe after sgdisk')
+      assert.ok(order.lastIndexOf(WIPEFS) < order.lastIndexOf('/usr/bin/udevadm'), 'settle after the wipes')
+      assert.ok(executor.calls.some(c => c.command === MDADM && c.args[0] === '--stop'), 'holder stopped before its partition is wiped')
+    })
+
+    it('wipes ONLY the new slice — an existing slice on the disk is never handed to the owner', async () => {
+      const executor = carveWorld(CARVED.slice(0, 1), CARVED)
+      const { created } = await ensureDiskPartitions(executor, 'tank', W, [B1, B2])
+      assert.equal(created, 1)
+      assert.deepEqual(
+        executor.calls.filter(c => c.command === WIPEFS).map(c => c.args),
+        [['-a', `/dev/disk/by-id/${W}-part2`]],
+      )
+    })
+
+    it('creates nothing → wipes nothing and runs no extra command', async () => {
+      const executor = carveWorld(CARVED, CARVED)
+      const { created } = await ensureDiskPartitions(executor, 'tank', W, [B1, B2])
+      assert.equal(created, 0)
+      // Only the disk-tree read the delta needs (the disk already carries its
+      // d-number, so not even the pool-wide label scan runs) — nothing else.
+      assert.deepEqual(executor.calls.map(c => c.command), [LSBLK])
     })
   })
 

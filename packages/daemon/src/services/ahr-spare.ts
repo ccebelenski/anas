@@ -2,7 +2,6 @@ import type { AhrPool, AhrPreviewBand } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import type { RetireVerdict } from './ahr-identity.js'
 import type { DiskIdentityCache } from './disk-identity-cache.js'
-import { clearGhostMdSignatures } from './ahr-create.js'
 import { requireComposableNow } from './ahr-disk-recheck.js'
 import { run } from './ahr-exec.js'
 import { addSpareSlice, ensureDiskPartitions, projectExistingBands, readDiskTree, removeDetachedFaultySlots, resolveAhrArrays } from './ahr-expand-exec.js'
@@ -200,16 +199,11 @@ export async function attachSpare(
   await run(executor, UDEVADM, udevSettleArgs(), { timeoutMs: UDEVADM_SETTLE_BUDGET_MS })
 
   updateProgress(`Partitioning ${diskId} (${bands.length} band slice${bands.length === 1 ? '' : 's'})`)
+  // The wipe + zap above left the disk with no partitions at all, so every
+  // partition ensureDiskPartitions finds afterwards is one IT created — and
+  // it clears the signatures of exactly those (cr5.sg moved the clear inside
+  // it; the spare path wiped them by a second call until then).
   await ensureDiskPartitions(executor, pool.name, diskId, bands)
-
-  const tree = await readDiskTree(executor, dev)
-  if (!tree)
-    throw new Error(`disk '${diskId}' disappeared during the spare attach`)
-  updateProgress('Clearing stale md signatures on new partitions')
-  await clearGhostMdSignatures(
-    executor,
-    tree.parts.filter(p => p.number !== null).map(p => ({ diskId, partNumber: p.number! })),
-  )
 
   // --- One --add-spare per band array, ascending. md owns failover from here.
   const attached: number[] = []

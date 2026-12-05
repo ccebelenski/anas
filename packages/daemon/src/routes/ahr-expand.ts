@@ -582,7 +582,14 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
     const pool = pre.object
     const intent = pool.intent!
 
-    const layout = pool.arrays.map(a => `${pool.name}-r${a.band} ${a.level}×${a.members.length}`).join(', ')
+    // md's own slot count (`raidDevices`, the n of mdstat's [n/m]) is the
+    // band's width — `members` lists ROWS, and a hot spare's slice, a
+    // --replace target and a failed member are rows too, so counting them
+    // overstates the band (cr5.sg). A read that carried no [n/m] prints the
+    // level alone: never a guessed number.
+    const layout = pool.arrays
+      .map(a => `${pool.name}-r${a.band} ${a.raidDevices === undefined ? a.level : `${a.level}×${a.raidDevices}`}`)
+      .join(', ')
     if (!guardConfirm(confirmStore, request, reply, spec, pre, {
       validated: { pool: poolName },
       address: ['pool'],
