@@ -1,0 +1,2 @@
+md127 : active raid5 sde1[3](S) sdt1[4](S) sds1[2] sdr1[1] sdq1[0]
+      815104 blocks super 1.2 level 5, 512k chunk, algorithm 2 [3/3] [UUU]

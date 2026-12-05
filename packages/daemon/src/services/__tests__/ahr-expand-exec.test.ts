@@ -595,6 +595,152 @@ unused devices: <none>
     })
   })
 
+  // cr5.gr (gr1): an expansion never grows a band md is busy on or that is
+  // degraded, and a refused grow leaves the hot spare attached. Every md shape
+  // and mdadm sentence below is the 2026-11-30 node capture
+  // (fixtures/ahr/mdstat-grow-refused.PROVENANCE.md, cases G1-G4).
+  describe('cr5.gr: busy or degraded bands, a refused grow, the incoming disk is never a hot spare', () => {
+    const GROW_FIXTURES = join(import.meta.dirname, '../../fixtures/ahr')
+    const captured = (name: string): string => readFileSync(join(GROW_FIXTURES, name), 'utf-8')
+    const R2_BLOCK = MDSTAT_BASE.split('\n').slice(1, 4).join('\n')
+    const R1_BLOCK = MDSTAT_BASE.split('\n').slice(4, 7).join('\n')
+    /** A whole /proc/mdstat with the captured md127 block (r2 from the world). */
+    const withR1 = (name: string) => `Personalities : [raid1] [raid5]\n${R2_BLOCK}\n${captured(name)}\nunused devices: <none>\n`
+    /** And with the captured md126 block (r1 from the world). */
+    const withR2 = (name: string) => `Personalities : [raid1] [raid5]\n${captured(name)}\n${R1_BLOCK}\nunused devices: <none>\n`
+    const BUSY = captured('mdadm-grow-busy.stderr.txt')
+    /** The capture's last /proc/mdstat: no arrays left. */
+    const EMPTY = 'Personalities : [raid0] [raid1] [raid4] [raid5] [raid6] [raid10] [linear] \nunused devices: <none>\n'
+    const S = 'ata-TANK_S'
+    const W_DISK = diskJson('sdt', SIZE_4G, [{ name: 'sdt1', size: B1_INTERIOR, label: 'tank-d4-b1' }, { name: 'sdt2', size: B2_INTERIOR, label: 'tank-d4-b2' }])
+    const S_DISK = diskJson('sde', SIZE_2G, [{ name: 'sde1', size: B1_INTERIOR, label: 'tank-d5-b1' }])
+    const disk = (id: string, role: 'spare' | 'member', size: number) =>
+      ({ id, sizeBytes: size, usableBytes: Math.floor(size / GIB) * GIB, model: null, serial: null, role, partitions: [{ device: `/dev/disk/by-id/${id}-part1` as const, band: 1, sizeBytes: B1_INTERIOR }] })
+    const GROW_R1 = mkPlan([B1_GROWN, B2], [{ kind: 'array-grow', target: 'md/tank-r1' }])
+
+    function bandWorld(mdstat: string | string[]): MockExecutor {
+      const executor = world({ mdstat })
+      executor.addFixture({ command: LSBLK, args: diskLsblkArgs(`/dev/disk/by-id/${W}`), result: { stdout: W_DISK, stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: LSBLK, args: diskLsblkArgs(`/dev/disk/by-id/${S}`), result: { stdout: S_DISK, stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: MDADM, result: { stdout: '', stderr: '', exitCode: 0 } })
+      return executor
+    }
+    const runOn = (executor: MockExecutor, plan: AhrExpansionPlan, disks: AhrPool['disks'] = []) => executeExpansion(
+      executor,
+      { pool: { ...mkPool(), disks }, intent: mkIntent([X, Y, Z, W]), plan },
+      () => {},
+      { intentDir: dir, pollIntervalMs: 1, log: () => {} },
+    )
+    const mdActs = (executor: MockExecutor) => mutatingCalls(executor).filter(c => c.command === MDADM).map(c => c.args)
+
+    it('rule 1 (G1): a band md is checking gets nothing — no add, no detach, no grow — and the halt says what md does and what to do', async () => {
+      const executor = bandWorld(withR1('mdstat-grow-check-spare-raid5.txt'))
+      const outcome = await runOn(executor, GROW_R1, [disk(S, 'spare', SIZE_2G)])
+      assert.equal(outcome.ok, false)
+      assert.equal(outcome.failedStep?.kind, 'array-grow')
+      assert.deepEqual(mdActs(executor), [])
+      assert.equal(outcome.error, 'ANAS did not grow band tank-r1: md is running a check on it (1.1% done). mdadm refuses to reshape a band while md runs a check, a resync, a recovery or another reshape on it. Wait for the check to finish (the Hybrid RAID view and /proc/mdstat show its progress), then Resume the expansion.')
+      assert.equal((await readIntent('tank', dir))?.state, 'halted')
+    })
+
+    it('rule 1 (G2): a degraded band md is recovering gets nothing, though mdadm would accept the grow', async () => {
+      const executor = bandWorld(withR1('mdstat-grow-degraded-recovering-raid5.txt'))
+      const outcome = await runOn(executor, GROW_R1)
+      assert.equal(outcome.ok, false)
+      assert.deepEqual(mdActs(executor), [])
+      assert.equal(outcome.error, 'ANAS did not grow band tank-r1: md is running a recovery on it (1.6% done) with 2 of 3 members in sync. Reshaping a band short of a member enters the double-failure window, and mdadm does not refuse it. Wait for the recovery to finish (the Hybrid RAID view and /proc/mdstat show its progress), then Resume the expansion.')
+    })
+
+    it('rule 1 (G3): a degraded idle band gets nothing (an added slice would be taken into the missing slot at once)', async () => {
+      const executor = bandWorld(withR1('mdstat-grow-degraded-idle-raid5.txt'))
+      const outcome = await runOn(executor, GROW_R1)
+      assert.equal(outcome.ok, false)
+      assert.deepEqual(mdActs(executor), [])
+      assert.equal(outcome.error, 'ANAS did not grow band tank-r1: the band is degraded, with 2 of 3 members in sync, and md is not rebuilding it. Reshaping a band short of a member enters the double-failure window, and mdadm does not refuse it. Replace the missing disk (the Hybrid RAID view shows which) and let md rebuild the band, then Resume the expansion.')
+    })
+
+    it('review F4: a band whose member counts could not be read gets nothing, and the sentence says the read failed', async () => {
+      // DERIVED from the captured G3 degraded-idle block: its second line cut
+      // before the `[3/2] [UU_]` group (a partial read). Without the counts the
+      // band lists two healthy members and nothing else.
+      const cut = captured('mdstat-grow-degraded-idle-raid5.txt').replace(' [3/2] [UU_]', '')
+      assert.ok(!cut.includes('[3/2]'))
+      const executor = bandWorld(`Personalities : [raid1] [raid5]\n${R2_BLOCK}\n${cut}\nunused devices: <none>\n`)
+      const outcome = await runOn(executor, GROW_R1)
+      assert.equal(outcome.ok, false)
+      assert.deepEqual(mdActs(executor), [])
+      assert.equal(outcome.error, 'ANAS did not grow band tank-r1: it could not read the band\'s member counts in /proc/mdstat, so it does not know whether the band is whole. Check \'cat /proc/mdstat\', then Resume the expansion.')
+    })
+
+    it('rule 1 (G4): a raid1 band md is checking is not converted', async () => {
+      const executor = bandWorld(withR2('mdstat-grow-check-raid1.txt'))
+      const outcome = await runOn(executor, mkPlan([B1_GROWN, B2_CONVERTED], [{ kind: 'array-convert', target: 'md/tank-r2' }]))
+      assert.equal(outcome.ok, false)
+      assert.deepEqual(mdActs(executor), [])
+      assert.equal(outcome.error, 'ANAS did not convert band tank-r2: md is running a check on it (1.0% done). mdadm refuses to reshape a band while md runs a check, a resync, a recovery or another reshape on it. Wait for the check to finish (the Hybrid RAID view and /proc/mdstat show its progress), then Resume the expansion.')
+    })
+
+    it('rule 2: the expansion\'s own reshape (the band already at its new width) is a detected no-op, never a refusal', async () => {
+      // The step's read, then the completion invariant's; the hold's wait then
+      // finds no array (the empty mdstat the capture ends on) and halts THERE.
+      const executor = bandWorld([withR1('mdstat-grow-reshape-running-raid5.txt'), withR1('mdstat-grow-reshape-running-raid5.txt'), EMPTY])
+      executor.prependFixture({ command: MDADM, args: ['--detail', '--export', '/dev/md127'], result: { stdout: exportFor('tank-r1', 'raid5', 4, R1_UUID), stderr: '', exitCode: 0 } })
+      const outcome = await runOn(executor, GROW_R1)
+      assert.equal(outcome.steps[0].status, 'done', outcome.steps[0].detail)
+      assert.notEqual(outcome.failedStep?.kind, 'array-grow')
+      assert.deepEqual(mdActs(executor), [])
+    })
+
+    it('rule 4 (G1 race): md refuses the grow after the check passed — the detached hot spare is attached again and the halt says what md said, what ANAS did and what is left', async () => {
+      // Read 1: both W's slice (added by an earlier run) and S idle as spares —
+      // rule 1 passes. md then refuses (a check started meanwhile, read 2).
+      const executor = bandWorld([withR1('mdstat-grow-two-spares-idle-raid5.txt'), withR1('mdstat-grow-refused-check-raid5.txt')])
+      executor.addFixture({ command: MDADM, args: ['--grow', '/dev/md127', '--raid-devices=4'], result: { stdout: '', stderr: BUSY, exitCode: 1 } })
+      const outcome = await runOn(executor, GROW_R1, [disk(W, 'spare', SIZE_4G), disk(S, 'spare', SIZE_2G)])
+      assert.equal(outcome.ok, false)
+      assert.deepEqual(mdActs(executor), [
+        ['/dev/md127', '--remove', `/dev/disk/by-id/${S}-part1`],
+        ['--grow', '/dev/md127', '--raid-devices=4'],
+        ['/dev/md127', '--add-spare', `/dev/disk/by-id/${S}-part1`],
+      ])
+      assert.equal(outcome.error, 'mdadm refused to grow band tank-r1: mdadm: /dev/md/tank-r1 is performing resync/recovery and cannot be reshaped. In this step ANAS detached the slice of hot spare ata-TANK_S and attached it again. md lists the slice of ata-TANK_W as a spare in the band, and Resume grows the band onto it.')
+    })
+
+    it('rule 4: a first run whose grow md refuses names the slice it added', async () => {
+      const executor = bandWorld([MDSTAT_BASE, withR1('mdstat-grow-refused-check-raid5.txt')])
+      executor.addFixture({ command: MDADM, args: ['--grow', '/dev/md127', '--raid-devices=4'], result: { stdout: '', stderr: BUSY, exitCode: 1 } })
+      const outcome = await runOn(executor, GROW_R1)
+      assert.deepEqual(mdActs(executor), [
+        ['/dev/md127', '--add', `/dev/disk/by-id/${W}-part1`],
+        ['--grow', '/dev/md127', '--raid-devices=4'],
+      ])
+      assert.equal(outcome.error, 'mdadm refused to grow band tank-r1: mdadm: /dev/md/tank-r1 is performing resync/recovery and cannot be reshaped. In this step ANAS added the slice of ata-TANK_W to the band. md lists the slice of ata-TANK_W as a spare in the band, and Resume grows the band onto it.')
+    })
+
+    it('rule 4: a hot spare that cannot be attached again is named with the hand command', async () => {
+      const executor = bandWorld([withR1('mdstat-grow-two-spares-idle-raid5.txt'), withR1('mdstat-grow-refused-check-raid5.txt')])
+      executor.addFixture({ command: MDADM, args: ['--grow', '/dev/md127', '--raid-devices=4'], result: { stdout: '', stderr: BUSY, exitCode: 1 } })
+      executor.addFixture({ command: MDADM, args: ['/dev/md127', '--add-spare', `/dev/disk/by-id/${S}-part1`], result: { stdout: '', stderr: '', exitCode: 1 } })
+      const outcome = await runOn(executor, GROW_R1, [disk(W, 'spare', SIZE_4G), disk(S, 'spare', SIZE_2G)])
+      assert.equal(outcome.error, 'mdadm refused to grow band tank-r1: mdadm: /dev/md/tank-r1 is performing resync/recovery and cannot be reshaped. In this step ANAS detached the slice of hot spare ata-TANK_S and could not attach it again (/usr/sbin/mdadm /dev/md127 --add-spare /dev/disk/by-id/ata-TANK_S-part1 exited 1). Attach it by hand: mdadm /dev/md127 --add-spare /dev/disk/by-id/ata-TANK_S-part1. md lists the slice of ata-TANK_W as a spare in the band, and Resume grows the band onto it.')
+    })
+
+    it('rule 5 (finding 3 b): a Resume never removes the incoming disk\'s own slice, whatever role the topology reads for it', async () => {
+      // Reads: the step's, the one after the grow, then the empty mdstat the
+      // capture ends on (the run's tail is not under test here).
+      const executor = bandWorld([withR1('mdstat-grow-two-spares-idle-raid5.txt'), withR1('mdstat-grow-reshape-running-raid5.txt'), EMPTY])
+      const outcome = await runOn(executor, GROW_R1, [disk(W, 'spare', SIZE_4G), disk(S, 'spare', SIZE_2G)])
+      assert.equal(outcome.steps[0].status, 'done', outcome.steps[0].detail)
+      const acts = mdActs(executor)
+      assert.ok(!acts.some(a => a.includes(`/dev/disk/by-id/${W}-part1`)), JSON.stringify(acts))
+      assert.deepEqual(acts.slice(0, 3), [
+        ['/dev/md127', '--remove', `/dev/disk/by-id/${S}-part1`],
+        ['--grow', '/dev/md127', '--raid-devices=4'],
+        ['/dev/md127', '--add-spare', `/dev/disk/by-id/${S}-part1`],
+      ])
+    })
+  })
+
   describe('array-create', () => {
     it('skips an array that already exists', async () => {
       const executor = world({ mdstat: MDSTAT_WITH_R3 })

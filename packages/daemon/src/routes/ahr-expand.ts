@@ -14,7 +14,7 @@ import { clearReplaceLeftovers, executeReadd } from '../services/ahr-expand-exec
 // The §5.3 recompute-and-continue core is shared with the daemon boot scan
 // (services/ahr-boot-scan.ts) — ONE implementation, no drift (single source).
 import { computePlan, resolveApproved, resumeExpansion, submitExpansion } from '../services/ahr-expand-resume.js'
-import { ahrConfUnreadableRefusal, ahrGuard, bandLostRefusal, expansionStateRefusal } from '../services/ahr-guard.js'
+import { ahrConfUnreadableRefusal, ahrGuard, bandLostRefusal, expansionBusyRefusal, expansionStateRefusal } from '../services/ahr-guard.js'
 import { poolIntentIdentity } from '../services/ahr-identity.js'
 import { AhrIntentConflictError, clearIntent, readPoolIntent, writeIntent } from '../services/ahr-intent.js'
 import { AhrPlanError, expansionGain, fmtBytes, fmtKnownBytes } from '../services/ahr-layout.js'
@@ -370,6 +370,11 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
       return
     if (await refuseExistingIntent(pool, reply))
       return
+    // cr5.gr: after the intent check, so a pool busy with its own expansion
+    // hears "Resume or Abandon it" rather than "wait".
+    const busy = expansionBusyRefusal(pool)
+    if (busy)
+      return sendRefusal(reply, busy)
     // The plan is ALWAYS recomputed server-side — a client-side plan is a
     // preview, never an input.
     const prepared = await prepareExpand(pool, body, reply)

@@ -491,6 +491,21 @@ describe('AHR expansion routes (Epic 11.6)', () => {
       assert.equal(res.headers['x-anas-confirm-code'], undefined, 'no confirm bypass')
     })
 
+    // cr5.gr (gr1): node capture G4 (fixtures/ahr/mdstat-grow-refused.PROVENANCE.md):
+    // a check on r2 makes the pool `scrubbing`; the first expansion refuses it.
+    it('cr5.gr: REFUSES a pool md is checking with a plain 409 (no confirm bypass), nothing run', async () => {
+      const check = readFileSync(join(import.meta.dirname, '../../fixtures/ahr/mdstat-grow-check-raid1.txt'), 'utf-8')
+      const r2 = MDSTAT_BASE.split('\n').slice(1, 4).join('\n')
+      await build({ mdstat: MDSTAT_BASE.replace(r2, check) })
+      const res = await server.inject({ method: 'POST', url: '/v1/ahr/tank/expand', headers: IDENTITY_HEADERS, payload: { addDisks: [W] } })
+      assert.equal(res.statusCode, 409, res.body)
+      const { error } = res.json()
+      assert.equal(error.code, 'CONFLICT')
+      assert.match(error.message, /^Cannot expand: pool 'tank' is scrubbing\. An expansion never starts while md rebuilds, reshapes or checks a band/)
+      assert.equal(res.headers['x-anas-confirm-code'], undefined, 'no confirm bypass')
+      assert.deepEqual(mutatingCalls(executor), [])
+    })
+
     it('REFUSES a second expansion while an intent exists (409)', async () => {
       await build()
       await writeIntent('tank', mkIntent('halted'), { dir })

@@ -514,7 +514,7 @@ function syncTargetIndex(md: MdstatArray): number | null {
  *  - auto-read-only is NOT a fault (GT-9) — it maps to clean.
  *  - a running `check` keeps state clean/degraded; sync{} carries it.
  */
-function arrayState(md: MdstatArray): ArrayState {
+export function arrayState(md: MdstatArray): ArrayState {
   if (!md.active)
     return 'inactive'
   // cr5 C1: past its redundancy the band is FAILED, whatever else the lines

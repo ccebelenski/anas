@@ -1,0 +1,3 @@
+md127 : active raid5 sdt1[4] sds1[2] sdr1[1] sdq1[0]
+      815104 blocks super 1.2 level 5, 512k chunk, algorithm 2 [4/4] [UUUU]
+      [>....................]  reshape =  1.1% (4608/407552) finish=2.9min speed=2304K/sec

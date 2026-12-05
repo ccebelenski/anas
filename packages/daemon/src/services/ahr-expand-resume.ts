@@ -9,7 +9,7 @@ import { isComposableDisk } from '@anas/shared'
 import { collectDisks } from '../routes/disks.js'
 import { guarded } from '../safety/guard.js'
 import { inventoryUnreadableMessage, isDiskStatusUnknown } from './ahr-disk-recheck.js'
-import { executeExpansion, executeReplace, haltWithFailure, projectExistingBands, pvCatchUpSteps, readDiskTree, syncCompletionSteps, syncingAhrBands, underSizedPvBands } from './ahr-expand-exec.js'
+import { executeExpansion, executeReplace, expansionHotSpares, haltWithFailure, projectExistingBands, pvCatchUpSteps, readDiskTree, syncCompletionSteps, syncingAhrBands, underSizedPvBands } from './ahr-expand-exec.js'
 import { matchPartitionLabel } from './ahr-geometry.js'
 import { ahrGuard, bandLostRefusal, expansionStateRefusal, poolArrayUuids } from './ahr-guard.js'
 import { classifyPartition, readAhrPoolIdentity } from './ahr-identity.js'
@@ -172,7 +172,7 @@ export function computePlan(pool: AhrPool, approved: AhrLayoutDisk[], replaced: 
   // band is named in the PLAN warnings, before any confirm — it keeps covering
   // the existing bands, but the new band gets no auto-rebuild.
   plan.preview.warnings.push(...spareCoverageWarnings(
-    pool.disks.filter(d => d.role === 'spare').map(d => ({ id: d.id, usableBytes: d.usableBytes })),
+    expansionHotSpares(pool, approved.map(d => d.id)).map(d => ({ id: d.id, usableBytes: d.usableBytes })),
     plan.preview.bands,
   ))
   const before = pool.capacity
@@ -291,6 +291,11 @@ export type ExpansionObject = AhrPool & { intent: AhrExpansionIntent | null }
  *    degraded pool. A member failing mid-expansion halts it before the next
  *    step, and Resume is the operator's say-so to go on — resume and replace
  *    never refused a degraded pool at their route, and replace exists for one.
+ *    What Resume does NOT override (cr5.gr): a grow or convert is never issued
+ *    on a band that is degraded or that md is busy on with work this
+ *    expansion did not start. That is decided per band by the step itself
+ *    (`bandActRefusal`, services/ahr-expand-exec.ts), on every door, because
+ *    only the step can tell its own reshape from somebody else's.
  *
  * The locks: the pool's key exclusive (§4.2 "expand step, replace step") and
  * every disk the run partitions or retires.

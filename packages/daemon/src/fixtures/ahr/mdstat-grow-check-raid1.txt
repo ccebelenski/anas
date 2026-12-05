@@ -1,0 +1,3 @@
+md126 : active raid1 sds2[1] sdr2[0]
+      408576 blocks super 1.2 [2/2] [UU]
+      [>....................]  check =  1.0% (4096/408576) finish=3.2min speed=2048K/sec

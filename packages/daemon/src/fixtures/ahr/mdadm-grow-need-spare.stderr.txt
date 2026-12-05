@@ -1,0 +1,2 @@
+mdadm: Need 1 spare to avoid degraded array, and only have 0.
+       Use --force to over-ride this check.

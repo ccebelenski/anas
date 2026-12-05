@@ -1,4 +1,4 @@
-import type { AhrPool, IscsiHeldByLun } from '@anas/shared'
+import type { AhrPool, AhrPoolState, IscsiHeldByLun } from '@anas/shared'
 import type { CommandExecutor, ExecResult } from '../executor/types.js'
 import type { JobQueue, LockClaim, LockMode } from '../jobs/queue.js'
 import type { Gate, GuardBound, GuardReads, ObjectView, Refusal } from '../safety/guard.js'
@@ -136,6 +136,30 @@ export function expansionStateRefusal(pool: Pick<AhrPool, 'name' | 'state' | 'ar
     ? `The volume is not assembled, so there is nothing to reshape — bring the pool back online first.`
     : `Reshaping a degraded pool voluntarily enters the double-failure window (§4) — replace/rebuild first.`
   return { status: 409, code: 'CONFLICT', message: `Cannot expand: ${what}. ${why} This refusal has no confirm bypass.` }
+}
+
+/**
+ * The pool states in which md runs a whole-band pass on the pool (a first
+ * build, a rebuild, a reshape, a check) or a scrub reads it — the topology's
+ * fusion is the classifier, this is the one list of which of its words mean
+ * "busy". The scrub door refuses on them, and so does the first expansion
+ * (cr5.gr): two whole-device passes are never started side by side.
+ */
+export const AHR_POOL_BUSY_STATES: ReadonlySet<AhrPoolState> = new Set<AhrPoolState>(['building', 'rebuilding', 'expanding', 'scrubbing'])
+
+/**
+ * The first expansion's refusal of a busy pool (cr5.gr), or null. Asked at the
+ * route only: there no intent exists, so whatever md is doing is not this
+ * expansion's work. The job asks the same question per band, before each grow
+ * or convert, where it can tell its own reshape from somebody else's (the
+ * executor's `bandActRefusal`). Node capture 2026-11-30: mdadm refuses to grow
+ * a band it is checking, and grows one it is rebuilding, short of the member.
+ * A hard 409, no confirm bypass, as {@link expansionStateRefusal}.
+ */
+export function expansionBusyRefusal(pool: Pick<AhrPool, 'name' | 'state'>): Refusal | null {
+  if (!AHR_POOL_BUSY_STATES.has(pool.state))
+    return null
+  return { status: 409, code: 'CONFLICT', message: `Cannot expand: pool '${pool.name}' is ${pool.state}. An expansion never starts while md rebuilds, reshapes or checks a band of the pool, or while a scrub runs on it. Wait for it to finish (the Hybrid RAID view shows its progress), then expand. This refusal has no confirm bypass.` }
 }
 
 /**

@@ -1,0 +1,1 @@
+mdadm: /dev/md/tank-r1 is performing resync/recovery and cannot be reshaped

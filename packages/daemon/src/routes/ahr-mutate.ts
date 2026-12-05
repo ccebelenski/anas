@@ -19,7 +19,7 @@ import { changeAhrMountpoint, createAhrPool, remountAhrPool } from '../services/
 import { destroyAhrPool } from '../services/ahr-destroy.js'
 import { inventoryUnreadableRefusal, isDiskStatusUnknown } from '../services/ahr-disk-recheck.js'
 import { ahrConfiguredLine, foreignPoolLineSentence, readAhrPoolLine } from '../services/ahr-fstab.js'
-import { ahrGuard, ahrPoolHeldByLun } from '../services/ahr-guard.js'
+import { AHR_POOL_BUSY_STATES, ahrGuard, ahrPoolHeldByLun } from '../services/ahr-guard.js'
 import { ahrNameOccupancy, isIntentStaleForPool } from '../services/ahr-identity.js'
 import { defaultAhrIntentDir, readIntent } from '../services/ahr-intent.js'
 import { AhrPlanError, fmtBytes, fmtKnownBytes, MIXED_SECTOR_WARNING_PREFIX, planFreshLayout } from '../services/ahr-layout.js'
@@ -1346,7 +1346,7 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
           : null,
         // Never concurrent (§4): a scrub and a resync/reshape are all
         // full-device passes — refuse while one is already running.
-        async pool => (pool.state === 'scrubbing' || pool.state === 'building' || pool.state === 'rebuilding' || pool.state === 'expanding')
+        async pool => AHR_POOL_BUSY_STATES.has(pool.state)
           ? { status: 409, code: 'CONFLICT', message: `AHR pool '${pool.name}' is ${pool.state}: a scrub would thrash the running operation. Wait for it to finish` }
           : null,
         // The pool's `mounted` FACT (cr3: states over string matching), with

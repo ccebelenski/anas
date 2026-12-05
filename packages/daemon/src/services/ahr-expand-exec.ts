@@ -22,7 +22,7 @@ import { classifyRetiredPartitionWithReason, examineMember, mayZapRetiredDisk, r
 import { clearIntent, defaultAhrIntentDir, writeIntent } from './ahr-intent.js'
 import { AHR_SIZE_GRANULARITY_BYTES, floorToGranularity, fmtBytes, fmtKnownBytes, isPvUnderSized } from './ahr-layout.js'
 import { mdadmChangeRefusal } from './ahr-mdadm-conf.js'
-import { AHR_FINDMNT_ARGS, stripSubvolSuffix } from './ahr-topology.js'
+import { AHR_FINDMNT_ARGS, arrayState, stripSubvolSuffix } from './ahr-topology.js'
 import { mdadmFile } from './mdadm-conf-file.js'
 import { mdadmConf } from './mdadm-conf-owner.js'
 import { pveNotify } from './pve-notify.js'
@@ -84,6 +84,10 @@ const BACKUP_FILE_RE = /backup[ -]?file/i
 
 /** `md/<pool>-r<band>` step target. */
 const MD_TARGET_RE = /^md\/(.+)-r(\d+)$/
+
+/** Runs of whitespace in mdadm's words (a refusal can span lines) and the full stop that may end them. */
+const WHITESPACE_RUN_RE = /\s+/g
+const FINAL_STOP_RE = /\.$/
 
 /** Trailing partition number of a kernel partition name (`sdq1`, `nvme0n1p2`). */
 const PART_NUMBER_RE = /(\d+)$/
@@ -915,9 +919,29 @@ function previewBand(ctx: StepContext, band: number): AhrPreviewBand {
   return pb
 }
 
-/** Pool hot spares whose §2.5-rounded usable size reaches this band's top edge. */
-function bandCoveringSpares(pool: AhrPool, pb: AhrPreviewBand): AhrPool['disks'] {
-  return pool.disks.filter(d => d.role === 'spare' && d.usableBytes >= pb.range.endBytes)
+/**
+ * The pool's hot spares as an expansion of `approvedDisks` sees them (cr5.gr):
+ * every disk the topology reads as role `spare`, except a disk this expansion
+ * is adding. After md refused a grow, the incoming disk's slice sits in its
+ * band as a spare `(S)` and no other slice of it is in an array, so the
+ * topology reads the disk as a hot spare; it is not one, and the detach, the
+ * re-attach and the plan's coverage warnings never treat it as one. The route
+ * never approves a real hot spare (cr3 AHR-CORE-M2), so the exclusion drops
+ * nothing that is one.
+ */
+export function expansionHotSpares(pool: Pick<AhrPool, 'disks'>, approvedDisks: readonly string[]): AhrPool['disks'] {
+  return pool.disks.filter(d => d.role === 'spare' && !approvedDisks.includes(d.id))
+}
+
+/** The expansion's hot spares whose §2.5-rounded usable size reaches this band's top edge. */
+function bandCoveringSpares(pool: AhrPool, pb: AhrPreviewBand, approvedDisks: readonly string[]): AhrPool['disks'] {
+  return expansionHotSpares(pool, approvedDisks).filter(d => d.usableBytes >= pb.range.endBytes)
+}
+
+/** A hot-spare slice a step took out of its band (cr5.gr: what it attaches again). */
+interface DetachedSpare {
+  id: string
+  partPath: string
 }
 
 /**
@@ -934,6 +958,7 @@ async function detachBandSpares(
   band: number,
   resolved: ResolvedArray,
   spares: AhrPool['disks'],
+  detached: DetachedSpare[],
 ): Promise<void> {
   const memberKernels = new Set(resolved.md.members.map(m => m.device))
   for (const s of spares) {
@@ -941,7 +966,10 @@ async function detachBandSpares(
     const part = bandSlice(disk, poolName, band)
     if (!disk || !part || part.number === null || !memberKernels.has(part.name))
       continue
-    await execChecked(executor, MDADM, [resolved.dev, '--remove', partByIdPath(s.id, part.number)])
+    const partPath = partByIdPath(s.id, part.number)
+    await execChecked(executor, MDADM, [resolved.dev, '--remove', partPath])
+    // Recorded as it lands, so a later refusal knows exactly what to put back.
+    detached.push({ id: s.id, partPath })
   }
 }
 
@@ -950,7 +978,8 @@ async function detachBandSpares(
  * confirm coverage on the no-op/resume path — so a spare NEVER silently loses
  * coverage (§11). Best-effort: a transient refusal (e.g. mid-reshape) only
  * logs; the next run re-ensures. `addSpareSlice` is idempotent (an
- * already-attached slice is skipped).
+ * already-attached slice is skipped). Returns the spares it could not attach,
+ * with what stopped each (cr5.gr: a refused reshape names them).
  */
 async function ensureBandSpares(
   ctx: StepContext,
@@ -958,16 +987,180 @@ async function ensureBandSpares(
   arrayDev: string,
   spares: AhrPool['disks'],
   memberKernels: ReadonlySet<string>,
-): Promise<void> {
+): Promise<{ id: string, detail: string }[]> {
+  const failed: { id: string, detail: string }[] = []
   for (const s of spares) {
     try {
       if (await addSpareSlice(ctx.executor, ctx.pool.name, s.id, band, arrayDev, memberKernels))
         ctx.log(`ahr.expand pool=${ctx.pool.name} band=${band} spare=${s.id} status=re-attached`)
     }
     catch (err) {
-      ctx.log(`ahr.expand pool=${ctx.pool.name} band=${band} spare=${s.id} warn=reattach-failed detail=${err instanceof Error ? err.message : String(err)}`)
+      const detail = err instanceof Error ? err.message : String(err)
+      ctx.log(`ahr.expand pool=${ctx.pool.name} band=${band} spare=${s.id} warn=reattach-failed detail=${detail}`)
+      failed.push({ id: s.id, detail })
     }
   }
+  return failed
+}
+
+/**
+ * Why no expansion act (an `--add` of a new slice, a spare detach, a grow, a
+ * convert) may be issued on this band now, or null (cr5.gr). Asked by
+ * array-grow and array-convert AFTER their no-op detection and BEFORE their
+ * first act, so it holds on the first run, the operator's Resume and the boot
+ * re-attach alike (all three drive these steps).
+ *
+ * Own work versus foreign work: every act an expansion makes on an existing
+ * band happens inside that band's one step, and the step's no-op detection
+ * (the band already at the plan's width and level with every approved slice
+ * in it) is what says the act was made. A band whose step still has work to
+ * do therefore carries nothing this expansion started, and whatever md is
+ * doing on it is somebody else's: a check, a resync or repair, a rebuild, a
+ * reshape. The expansion's own reshape, and the initial build of a band it
+ * created, never reach this question (the no-op path, and array-create, which
+ * never asks it). Node capture 2026-11-30 (G1-G4): mdadm refuses to grow a
+ * band it is checking, and ACCEPTS a grow of a band that is rebuilding a
+ * member or is short of one, so only this check keeps the reshape out of the
+ * double-failure window.
+ *
+ * The state is the topology's (`arrayState`, `mdCannotRebuild`); the sentence
+ * reports md's own counts and progress line.
+ */
+function bandActRefusal(label: string, md: MdstatArray, verb: 'grow' | 'convert'): string | null {
+  if (mdCannotRebuild(md))
+    return bandLostRefusalMessage(`${verb} band ${label}`, label, mdCounts(md))
+  const state = arrayState(md)
+  const head = `ANAS did not ${verb} band ${label}`
+  if (state === 'inactive')
+    return `${head}: md lists the band inactive (assembled but not started), so there is nothing to reshape. Bring it back first (the pool's advisory in the Hybrid RAID view says how), then Resume the expansion.`
+  // A read that could not see never says "whole" (review, F4): without md's
+  // member counts a band short of a member with its failed slice already gone
+  // (capture G3) reads like a healthy one.
+  if (md.raidDevices === null || md.activeDevices === null)
+    return `${head}: it could not read the band's member counts in /proc/mdstat, so it does not know whether the band is whole. Check 'cat /proc/mdstat', then Resume the expansion.`
+  const inSync = md.raidDevices !== null && md.activeDevices !== null && md.activeDevices < md.raidDevices
+    ? `${md.activeDevices} of ${md.raidDevices} members in sync`
+    : null
+  const short = state === 'degraded' || inSync !== null
+  const why = short
+    ? 'Reshaping a band short of a member enters the double-failure window, and mdadm does not refuse it.'
+    : 'mdadm refuses to reshape a band while md runs a check, a resync, a recovery or another reshape on it.'
+  if (md.sync) {
+    const { action } = md.sync
+    return `${head}: md is running a ${action} on it (${md.sync.percent.toFixed(1)}% done)${inSync ? ` with ${inSync}` : ''}. ${why} Wait for the ${action} to finish (the Hybrid RAID view and /proc/mdstat show its progress), then Resume the expansion.`
+  }
+  if (md.syncDelayed || md.syncPending)
+    return `${head}: md has a sync queued on it${inSync ? ` with ${inSync}` : ''}. ${why} Wait for md to run it and finish (/proc/mdstat shows it), then Resume the expansion.`
+  if (short)
+    return `${head}: the band is degraded${inSync ? `, with ${inSync},` : ''} and md is not rebuilding it. ${why} Replace the missing disk (the Hybrid RAID view shows which) and let md rebuild the band, then Resume the expansion.`
+  return null
+}
+
+/** One band's grow or convert, as `reshapeBand` makes it. */
+interface BandReshape {
+  band: number
+  label: string
+  verb: 'grow' | 'convert'
+  resolved: ResolvedArray
+  spares: AhrPool['disks']
+  /** The approved slices this band should hold (`expectedBandMembers`). */
+  members: BandMember[]
+  /** The `mdadm --grow` argv, or null when the band is already at its width and only slices are owed. */
+  growArgs: string[] | null
+}
+
+/** The slices of `ids` (one disk, or several); `start` capitalizes for a sentence's first word. */
+function slicesOf(ids: string[], start = false): string {
+  return `${start ? 'T' : 't'}he slice${ids.length === 1 ? '' : 's'} of ${ids.join(', ')}`
+}
+
+/**
+ * The acts of a grow or convert (cr5.gr): `--add` each approved slice the band
+ * lacks, take the hot spares out (§11 spare-absorption guard), then the grow.
+ * On success the spares are attached again, as always. When mdadm refuses any
+ * act, the step leaves the band as it found it as far as it can: every
+ * hot-spare slice it detached is attached again, and the error says what
+ * mdadm said, what ANAS did in this step, and what is left, read from the band
+ * afterwards (a slice added and listed as a spare stays; Resume grows onto it).
+ */
+async function reshapeBand(ctx: StepContext, r: BandReshape): Promise<void> {
+  const { executor, pool } = ctx
+  const { band, label, resolved } = r
+  const before = new Map(resolved.md.members.map(m => [m.device, m]))
+  const toAdd = r.members.filter(m => !before.has(m.partKernel))
+  // The slices this expansion still brings into the band: not listed, or listed as a spare.
+  const incoming = r.members.filter(m => !before.has(m.partKernel) || before.get(m.partKernel)!.spare)
+  const added: string[] = []
+  const detached: DetachedSpare[] = []
+  let act = ''
+  try {
+    for (const m of toAdd) {
+      act = `add ${slicesOf([m.diskId])} to band ${label}`
+      await execChecked(executor, MDADM, [resolved.dev, '--add', m.partByIdPath])
+      added.push(m.diskId)
+    }
+    if (r.growArgs === null)
+      return
+    act = `take the hot spares out of band ${label}`
+    await detachBandSpares(executor, pool.name, band, resolved, r.spares, detached)
+    act = `${r.verb} band ${label}`
+    // NO --backup-file, ever (§5.1/GT-6): offsets carry the critical section.
+    await execChecked(executor, MDADM, r.growArgs)
+  }
+  catch (err) {
+    const said = (err instanceof Error ? err.message : String(err)).replace(WHITESPACE_RUN_RE, ' ').trim().replace(FINAL_STOP_RE, '')
+    throw new Error(await refusedReshapeMessage(ctx, r, { act, said, added, detached, incoming }))
+  }
+  const post = (await resolveAhrArrays(executor, pool.name, ctx.mdadmConfPath)).get(band)
+  if (post)
+    await ensureBandSpares(ctx, band, post.dev, r.spares, new Set(post.md.members.map(m => m.device)))
+}
+
+/** Put the detached spares back after a refusal and say what happened (see {@link reshapeBand}). */
+async function refusedReshapeMessage(
+  ctx: StepContext,
+  r: BandReshape,
+  what: { act: string, said: string, added: string[], detached: DetachedSpare[], incoming: BandMember[] },
+): Promise<string> {
+  let post: ResolvedArray | null
+  try {
+    post = (await resolveAhrArrays(ctx.executor, ctx.pool.name, ctx.mdadmConfPath)).get(r.band) ?? null
+  }
+  catch {
+    post = null
+  }
+  const failed = what.detached.length === 0
+    ? []
+    : await ensureBandSpares(ctx, r.band, r.resolved.dev, r.spares.filter(s => what.detached.some(d => d.id === s.id)), new Set(post?.md.members.map(m => m.device) ?? []))
+  const did: string[] = []
+  if (what.added.length > 0)
+    did.push(`added ${slicesOf(what.added)} to the band`)
+  for (const d of what.detached) {
+    const f = failed.find(x => x.id === d.id)
+    did.push(f
+      ? `detached the slice of hot spare ${d.id} and could not attach it again (${f.detail})`
+      : `detached the slice of hot spare ${d.id} and attached it again`)
+  }
+  const parts = [
+    `mdadm refused to ${what.act}: ${what.said}.`,
+    did.length > 0 ? `In this step ANAS ${did.join(', and ')}.` : 'In this step ANAS added nothing to the band and detached no hot spare.',
+  ]
+  for (const d of what.detached.filter(x => failed.some(f => f.id === x.id)))
+    parts.push(`Attach ${failed.length === 1 ? 'it' : `the slice of ${d.id}`} by hand: mdadm ${r.resolved.dev} --add-spare ${d.partPath}.`)
+  if (what.incoming.length > 0) {
+    if (post === null) {
+      parts.push(`ANAS could not read the band afterwards: check ${slicesOf(what.incoming.map(m => m.diskId))} in /proc/mdstat before you Resume.`)
+    }
+    else {
+      const spareNow = what.incoming.filter(m => post.md.members.some(x => x.device === m.partKernel && x.spare)).map(m => m.diskId)
+      const otherNow = what.incoming.map(m => m.diskId).filter(id => !spareNow.includes(id))
+      if (spareNow.length > 0)
+        parts.push(`md lists ${slicesOf(spareNow)} as ${spareNow.length === 1 ? 'a spare' : 'spares'} in the band, and Resume ${r.verb === 'grow' ? 'grows' : 'converts'} the band onto ${spareNow.length === 1 ? 'it' : 'them'}.`)
+      if (otherNow.length > 0)
+        parts.push(`md does not list ${slicesOf(otherNow)} as ${otherNow.length === 1 ? 'a spare' : 'spares'} in the band now: check the band in /proc/mdstat before you Resume.`)
+    }
+  }
+  return parts.join(' ')
 }
 
 /** Run one step. Returns true when the step was a detected no-op. */
@@ -980,38 +1173,40 @@ async function runStep(ctx: StepContext, step: AhrExpansionStep): Promise<boolea
     }
 
     case 'array-grow': {
-      const { band } = bandFromTarget(step.target, pool.name)
+      const { band, previewLabel } = bandFromTarget(step.target, pool.name)
       const pb = previewBand(ctx, band)
       const arrays = await resolveAhrArrays(executor, pool.name, ctx.mdadmConfPath)
       const resolved = arrays.get(band)
       if (!resolved)
         throw new Error(`array ${pool.name}-r${band} not found — cannot grow an array that does not exist`)
-      const spares = bandCoveringSpares(pool, pb)
+      const spares = bandCoveringSpares(pool, pb, ctx.intent.approvedDisks)
       const current = new Set(resolved.md.members.map(m => m.device))
       const members = await expectedBandMembers(executor, pool.name, pb, ctx.intent.approvedDisks)
       const toAdd = members.filter(m => !current.has(m.partKernel))
       const raidDevices = resolved.detail.devices ?? resolved.md.raidDevices ?? 0
       if (toAdd.length === 0 && raidDevices >= pb.memberCount) {
-        // Already grown — still re-ensure spare coverage (resume path).
+        // Already grown — still re-ensure spare coverage (resume path). This is
+        // also where the expansion's OWN reshape lands (cr5.gr rule 2).
         await ensureBandSpares(ctx, band, resolved.dev, spares, current)
         return true
       }
-      for (const m of toAdd)
-        await execChecked(executor, MDADM, [resolved.dev, '--add', m.partByIdPath])
-      if (raidDevices < pb.memberCount) {
-        // §11 spare-absorption guard — see detachBandSpares.
-        await detachBandSpares(executor, pool.name, band, resolved, spares)
-        // NO --backup-file, ever (§5.1/GT-6): offsets carry the critical section.
-        await execChecked(executor, MDADM, ['--grow', resolved.dev, `--raid-devices=${pb.memberCount}`])
-        const post = (await resolveAhrArrays(executor, pool.name, ctx.mdadmConfPath)).get(band)
-        if (post)
-          await ensureBandSpares(ctx, band, post.dev, spares, new Set(post.md.members.map(m => m.device)))
-      }
+      const refused = bandActRefusal(previewLabel, resolved.md, 'grow')
+      if (refused)
+        throw new Error(refused)
+      await reshapeBand(ctx, {
+        band,
+        label: previewLabel,
+        verb: 'grow',
+        resolved,
+        spares,
+        members,
+        growArgs: raidDevices < pb.memberCount ? ['--grow', resolved.dev, `--raid-devices=${pb.memberCount}`] : null,
+      })
       return false
     }
 
     case 'array-convert': {
-      const { band } = bandFromTarget(step.target, pool.name)
+      const { band, previewLabel } = bandFromTarget(step.target, pool.name)
       const pb = previewBand(ctx, band)
       if (pb.level === null)
         throw new Error(`plan preview band ${band} has no level for array-convert (planner bug)`)
@@ -1019,30 +1214,31 @@ async function runStep(ctx: StepContext, step: AhrExpansionStep): Promise<boolea
       const resolved = arrays.get(band)
       if (!resolved)
         throw new Error(`array ${pool.name}-r${band} not found — cannot convert an array that does not exist`)
-      const spares = bandCoveringSpares(pool, pb)
+      const spares = bandCoveringSpares(pool, pb, ctx.intent.approvedDisks)
       const raidDevices = resolved.detail.devices ?? resolved.md.raidDevices ?? 0
       const level = resolved.detail.level ?? resolved.md.personality
       if (level === pb.level && raidDevices >= pb.memberCount) {
-        // Already converted — still confirm spare coverage (resume path).
+        // Already converted — still confirm spare coverage (resume path). This
+        // is also where the expansion's OWN convert lands (cr5.gr rule 2).
         await ensureBandSpares(ctx, band, resolved.dev, spares, new Set(resolved.md.members.map(m => m.device)))
         return true
       }
-      const current = new Set(resolved.md.members.map(m => m.device))
+      const refused = bandActRefusal(previewLabel, resolved.md, 'convert')
+      if (refused)
+        throw new Error(refused)
       const members = await expectedBandMembers(executor, pool.name, pb, ctx.intent.approvedDisks)
-      for (const m of members.filter(x => !current.has(x.partKernel)))
-        await execChecked(executor, MDADM, [resolved.dev, '--add', m.partByIdPath])
-      // §11 spare-absorption guard — see detachBandSpares.
-      await detachBandSpares(executor, pool.name, band, resolved, spares)
-      if (level !== pb.level) {
-        // One-shot level+count change (GT-7); offset-based, NO --backup-file.
-        await execChecked(executor, MDADM, ['--grow', resolved.dev, `--level=${levelNumber(pb.level)}`, `--raid-devices=${pb.memberCount}`])
-      }
-      else {
-        await execChecked(executor, MDADM, ['--grow', resolved.dev, `--raid-devices=${pb.memberCount}`])
-      }
-      const post = (await resolveAhrArrays(executor, pool.name, ctx.mdadmConfPath)).get(band)
-      if (post)
-        await ensureBandSpares(ctx, band, post.dev, spares, new Set(post.md.members.map(m => m.device)))
+      await reshapeBand(ctx, {
+        band,
+        label: previewLabel,
+        verb: 'convert',
+        resolved,
+        spares,
+        members,
+        // One-shot level+count change (GT-7) when the level moves; offset-based, NO --backup-file.
+        growArgs: level !== pb.level
+          ? ['--grow', resolved.dev, `--level=${levelNumber(pb.level)}`, `--raid-devices=${pb.memberCount}`]
+          : ['--grow', resolved.dev, `--raid-devices=${pb.memberCount}`],
+      })
       return false
     }
 
@@ -1111,7 +1307,7 @@ async function runStep(ctx: StepContext, step: AhrExpansionStep): Promise<boolea
       // can reach its boundary (partition + --add-spare). Runs on EVERY pass —
       // the already-created resume path must not skip it, or a spare silently
       // loses coverage. Too-short spares were named in the plan warnings.
-      const spares = pool.disks.filter(d => d.role === 'spare' && d.usableBytes >= pb.range.endBytes)
+      const spares = bandCoveringSpares(pool, pb, ctx.intent.approvedDisks)
       let extended = 0
       if (spares.length > 0) {
         if (!resolved)
