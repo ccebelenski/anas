@@ -21,19 +21,19 @@ import { parseZpoolFeature, parseZpoolGet } from '../parsers/zpool-get.js'
 import { execZpool, parseZpoolList, unmanagedPoolName, zfsUnavailableReason, zfsUnavailableRefusal, zpoolListUnreadable } from '../parsers/zpool-list.js'
 import { parsePoolBusyState, parseZpoolStatusPool, readZpoolStatusAnswer } from '../parsers/zpool-status.js'
 import { parseZpoolUpgrade } from '../parsers/zpool-upgrade.js'
-import { diskClaim, guardCheck, guardConfirm, guarded, GuardRefusalError, LockClaimsUnreadableError, mountClaim, poolClaims, sendRefusal, znameClaim, zpoolClaim } from '../safety/guard.js'
+import { diskClaim, guardCheck, guardConfirm, guarded, GuardRefusalError, LockClaimsUnreadableError, mountClaim, poolClaims, runGates, sendRefusal, znameClaim, zpoolClaim } from '../safety/guard.js'
 import { readPoolGuid } from '../safety/stable-id.js'
 import { ahrSliceLabelOwner, classifyPartitionWithReason } from '../services/ahr-identity.js'
 import { enrichBusyError } from '../services/busy-diagnosis.js'
 import { DiskIdentityCache } from '../services/disk-identity-cache.js'
 import { fstabFile } from '../services/fstab-file.js'
 import { createIscsiClaimCache, heldByLun, heldByLunRefusal, LIO_UNREADABLE_KEY, lioUnreadableAdvisory } from '../services/iscsi-held.js'
-import { mountTargetGate, mountTargetRefusal, normalizeMountpointPath, swapStageGate, swapStageRefusal } from '../services/mounts.js'
+import { mountTargetGate, normalizeMountpointPath, swapStageGate } from '../services/mounts.js'
 import { BLKID_AMBIVALENT, BLKID_FOUND, BLKID_NOTHING, blkidContentSignatures, blkidPartEntryName, LSBLK_NONE_FOUND, parsePartitionProbe, PART_BY_ID_RE, PARTITION_PROBE_ARGS } from '../services/partition-device.js'
 import { poolReferenceKey, poolReferenceWarning, poolUnreadableWarning, readPoolReferences, readZfsScopePaths } from '../services/pool-references.js'
 import { loadPveFootprint, systemPoolRefusalFrom } from '../services/pve-footprint.js'
 import { buildCapability, buildExpansionTargets, busyDetail, detectLocalZfsVersion, RAIDZ_EXPANSION_FEATURE, raidzDegradedDetail, raidzParity } from '../services/zfs-expansion.js'
-import { syncZfsImportUnit } from '../services/zfs-import-unit.js'
+import { bootImportAfterImport, syncZfsImportUnit } from '../services/zfs-import-unit.js'
 import { isVdevRefusal, resolveLeafDevice, unknownVdevMessage } from '../services/zfs-vdev-leaf.js'
 import { NON_REMOVABLE_VDEV_MESSAGE, resolveVdev, stillPresentMessage, unreadablePoolMessage, vdevStillPresent } from '../services/zfs-vdev-remove.js'
 import { collectDiskInventory, collectDisks, inventoryUnreadableFor, resolveLeafKernel } from './disks.js'
@@ -362,14 +362,21 @@ export class ZfsCommandUnavailableError extends Error {
 }
 
 /**
- * Read every dataset's mountpoint + mounted flag, FAIL-OPEN (→ empty map) on
- * an answer that failed. cr3.followup: a `zfs` that could not be started is
- * the treatment `zpool` got (`execZpool`): absent (spawn ENOENT) is ZFS not
- * being available — no datasets, so an empty map, and the pool list says why
- * — while any other spawn failure throws {@link ZfsCommandUnavailableError}
- * (503 with its sentence). A timeout still rejects.
+ * Every dataset's mountpoint + mounted flag, answered as a code (cr5.im: the
+ * mountpoint gate needs "could not see" apart from "no datasets"):
+ * `ok` with the map; `zfs-unavailable` when the zfs command is absent (spawn
+ * ENOENT: ZFS is not available, so there are no datasets, and the pool list
+ * says why); `unreadable` when `zfs list` exited non-zero, with its stderr.
+ * cr3.followup: any other spawn failure throws
+ * {@link ZfsCommandUnavailableError} (503 with its sentence). A timeout still
+ * rejects. The display reads take {@link shownMountpoints}.
  */
-async function readPoolMountpoints(executor: CommandExecutor): Promise<Map<string, PoolMount>> {
+type PoolMountsRead
+  = | { code: 'ok', mounts: Map<string, PoolMount> }
+    | { code: 'zfs-unavailable' }
+    | { code: 'unreadable', reason: string }
+
+async function readPoolMountpoints(executor: CommandExecutor): Promise<PoolMountsRead> {
   let res
   try {
     res = await executor.exec(ZFS, ['list', '-H', '-o', 'name,mountpoint,mounted'])
@@ -379,10 +386,17 @@ async function readPoolMountpoints(executor: CommandExecutor): Promise<Map<strin
       throw err
     const e = err as NodeJS.ErrnoException
     if (e?.code === 'ENOENT')
-      return new Map()
+      return { code: 'zfs-unavailable' }
     throw new ZfsCommandUnavailableError(`the zfs command could not be run (${e?.code ?? 'spawn failed'}: ${e instanceof Error ? e.message : String(err)})`)
   }
-  return res.exitCode === 0 ? parsePoolMountpoints(res.stdout) : new Map()
+  return res.exitCode === 0
+    ? { code: 'ok', mounts: parsePoolMountpoints(res.stdout) }
+    : { code: 'unreadable', reason: res.stderr.trim() || `exit ${res.exitCode}` }
+}
+
+/** The map a DISPLAY read shows (story 3.27's Mount column): empty when the read did not answer `ok`, so the field is left off. */
+function shownMountpoints(read: PoolMountsRead): Map<string, PoolMount> {
+  return read.code === 'ok' ? read.mounts : new Map()
 }
 
 /**
@@ -1201,19 +1215,35 @@ export async function poolRoutes(
 
   /**
    * The MOUNTPOINT gates (story 3.27, identical to the AHR precedent; gates at
-   * both doors since cr.36): `mp` is not already this pool's mountpoint
-   * (`self`, the change route only), not a live mount, not claimed in fstab,
-   * and not another dataset's mountpoint. The fstab and dataset reads keep
-   * their fail-open shape from 3.27 (a failed read finds no collision); cr.36
-   * only moved them into the job as well. The live-mount read fails CLOSED
-   * since cr.60 (review L26).
+   * both doors since cr.36), the ONE list for every door that sets or adopts a
+   * ZFS mountpoint (create, mountpoint change, and since cr5.im every stored
+   * mountpoint an import would mount): `mp` is not already this pool's
+   * mountpoint (`own.self`, the change route only), not a live mount, not
+   * claimed in fstab, and not another dataset's mountpoint. Every read fails
+   * CLOSED: the live mount table since cr.60 (review L26), the fstab through
+   * its owner (an unreadable file throws its 503), and the dataset list since
+   * cr5.im (a 3.27 fail-open read once found no collision).
+   *
+   * `own` names the ONE dataset that is not "another dataset": the pool root
+   * being moved (`self`), or the imported dataset whose stored mountpoint is
+   * judged (`dataset`: once imported with `-N` it is in the list at that very
+   * path). Every other dataset, the imported pool's own siblings, parents and
+   * children included, collides at an identical path (cr5.im fold 1, review
+   * F1); parent/child PATHS never compare equal, so they pass. The import door
+   * folds these sentences into its own refusal and gives its own way through,
+   * so with `dataset` they drop the create door's "pick an unused path".
    */
-  function mountpointGates<O>(mp: string, self?: string): Gate<O>[] {
+  function mountpointGates<O>(mp: string, own: { self?: string, dataset?: string } = {}): Gate<O>[] {
     const gates: Gate<O>[] = []
+    const { self, dataset } = own
+    const pickTail = dataset === undefined ? ' — pick an unused path' : ''
     if (self) {
-      gates.push(async (_object, reads) => (await poolReads.mountpoints(reads)).get(self)?.mountpoint === mp
-        ? { status: 400, code: 'VALIDATION_ERROR', message: `'${mp}' is already this pool's mountpoint` }
-        : null)
+      gates.push(async (_object, reads) => {
+        const read = await poolReads.mountpoints(reads)
+        return read.code === 'ok' && read.mounts.get(self)?.mountpoint === mp
+          ? { status: 400, code: 'VALIDATION_ERROR', message: `'${mp}' is already this pool's mountpoint` }
+          : null
+      })
     }
     // cr.52 (review H1): the one shared system-path refusal, at every door that
     // sets a mountpoint (pool create and pool mountpoint change both ride this
@@ -1232,16 +1262,21 @@ export async function poolRoutes(
         if (live === null)
           return { status: 503, code: 'UNAVAILABLE', message: `ANAS could not read the kernel mount table (findmnt), so it cannot check whether '${mp}' is already a mountpoint — nothing was done` }
         return live.some(m => m.target === mp)
-          ? { status: 409, code: 'CONFLICT', message: `'${mp}' is already a mountpoint — pick an unused path` }
+          ? { status: 409, code: 'CONFLICT', message: `'${mp}' is already a mountpoint${pickTail}` }
           : null
       },
       async (_object, reads) => hasMount(await poolReads.fstab(reads), mp)
-        ? { status: 409, code: 'CONFLICT', message: `'${mp}' is already claimed in fstab — pick an unused path` }
+        ? { status: 409, code: 'CONFLICT', message: `'${mp}' is already claimed in fstab${pickTail}` }
         : null,
       async (_object, reads) => {
-        for (const [name, m] of await poolReads.mountpoints(reads)) {
-          if (name !== self && m.mountpoint === mp)
-            return { status: 409, code: 'CONFLICT', message: `'${mp}' is already pool '${name}' mountpoint — pick an unused path` }
+        const read = await poolReads.mountpoints(reads)
+        if (read.code === 'unreadable')
+          return { status: 503, code: 'UNAVAILABLE', message: `ANAS could not list the ZFS datasets (zfs list: ${read.reason}), so it cannot check whether '${mp}' is already another dataset's mountpoint; try again once \`zfs list\` answers` }
+        if (read.code === 'zfs-unavailable')
+          return null
+        for (const [name, m] of read.mounts) {
+          if (name !== self && name !== dataset && m.mountpoint === mp)
+            return { status: 409, code: 'CONFLICT', message: `'${mp}' is already pool '${name}' mountpoint${pickTail}` }
         }
         return null
       },
@@ -1618,7 +1653,7 @@ export async function poolRoutes(
     // `/<name>` — the refusal and the collision gates run on that effective
     // mountpoint, never on "none" (a pool named `home` would silently mount at
     // `/home` otherwise). The mountpoint-change door's explicit `mp` is
-    // unchanged (`mountpointGates(mp, self)`).
+    // unchanged (`mountpointGates(mp, { self })`).
     const mountpoint = req.mountpoint ?? `/${req.name}`
     return {
       operation: 'zpool.create',
@@ -1743,7 +1778,7 @@ export async function poolRoutes(
       pveFootprint(),
       // The pool ROOT dataset's mountpoint + mounted flag (story 3.27 — the
       // grid's Mount column). Fail-open: an old/absent zfs leaves the field off.
-      readPoolMountpoints(executor),
+      readPoolMountpoints(executor).then(shownMountpoints),
     ])
 
     // The honest empty ("no pools available") is []; a listing that could not
@@ -1855,7 +1890,7 @@ export async function poolRoutes(
       // storage backed by a dataset resolves here too (pvepool.1).
       pveFootprint(),
       // Pool root mountpoint + mounted flag (story 3.27) — fail-open.
-      readPoolMountpoints(executor),
+      readPoolMountpoints(executor).then(shownMountpoints),
     ])
 
     // cr3 (review POOLS-DISKS-M4 / INVENTED-STATE-M8): 404 only when BOTH
@@ -2213,14 +2248,14 @@ export async function poolRoutes(
     const spec = poolVerbSpec(poolName, {
       operation: 'zpool.mountpoint',
       noun: 'a mountpoint change',
-      gates: [poolSystemGate, poolPveGate('mountpoint'), ...mountpointGates<PoolObject>(mp, poolName)],
+      gates: [poolSystemGate, poolPveGate('mountpoint'), ...mountpointGates<PoolObject>(mp, { self: poolName })],
       locks: [mountClaim(normalizeMountpointPath(mp))],
     })
     const pre = await guardCheck(spec)
     if ('refusal' in pre)
       return sendRefusal(reply, pre.refusal)
 
-    const current = (await readPoolMountpoints(executor)).get(poolName)
+    const current = shownMountpoints(await readPoolMountpoints(executor)).get(poolName)
     const currentMp = current?.mountpoint ?? null
 
     // Child datasets that inherit the pool root move with it; those with their
@@ -2470,7 +2505,7 @@ export async function poolRoutes(
     const job = jobQueue.submit(
       'zpool.import',
       { ...identity, params: { target, force: req.force ?? false } },
-      guarded(spec, pre, async (_object, ctx) => {
+      guarded(spec, pre, async (object, ctx) => {
         // cr.52r D4: the import is done as `zpool import -N` FIRST (import, no
         // mount); the pool's STORED mountpoints are read with
         // `zfs get -H -r -o name,property,value mountpoint,canmount <pool>`
@@ -2550,60 +2585,78 @@ export async function poolRoutes(
           }
         }
 
-        // Gate every dataset's effective mountpoint BEFORE any mount — the
-        // refusal (D1/D2) and the swap-stage ancestor-perm check (D3's ZFS
-        // half) both apply, because ZFS itself will mount these. cr.52s-b (5):
-        // `canmount` rides the SAME `zfs get` — one read, `-o
+        // Gate every dataset's effective mountpoint BEFORE any mount. cr.52s-b
+        // (5): `canmount` rides the SAME `zfs get` — one read, `-o
         // name,property,value` over `mountpoint,canmount` (a row per property
         // per dataset), and a dataset whose `canmount` is `off` is SKIPPED: it
         // never mounts at import, so its stored mountpoint (however dangerous)
-        // is not a path ZFS will take.
+        // is not a path ZFS will take. Exactly one pool is imported here (by
+        // name the request's; by guid the one name checked above).
+        const pool = pools[0]!
+        const z = await executor.exec(ZFS, ['get', '-H', '-r', '-o', 'name,property,value', 'mountpoint,canmount', '--', pool])
+        if (z.exitCode !== 0) {
+          // cr.52s-b (4): a failed `zfs get` after the `-N` import exports the
+          // pool again (CHECKED, item 2) and refuses naming the read — the op
+          // is never left half-imported.
+          await exportImportedAgain(pool, [])
+          throw new Error(`could not read the stored mountpoints of '${pool}' before mounting it (zfs get: ${z.stderr.trim() || `exit ${z.exitCode}`}) — the pool was exported again, so nothing was left half-imported; fix the reason the read failed and retry`)
+        }
+        const datasets = new Map<string, { mountpoint: string, canmount: string }>()
+        for (const line of z.stdout.split('\n')) {
+          const [name, property, value] = line.split('\t')
+          if (!name || (property !== 'mountpoint' && property !== 'canmount'))
+            continue
+          const row = datasets.get(name) ?? { mountpoint: '', canmount: '' }
+          if (property === 'mountpoint')
+            row.mountpoint = value?.trim() ?? ''
+          else
+            row.canmount = value?.trim() ?? ''
+          datasets.set(name, row)
+        }
+        // cr.70 (b): a read that could not see never says safe. An exit-0
+        // `zfs get` that names no mountpoint row for the POOL ROOT itself
+        // (empty stdout, or rows for children only) gates NOTHING — the loop
+        // below would find nothing to check and the mounting import would
+        // run. Real zfs always prints the root's two rows, so this output
+        // means the read did not see the pool it was asked about: it is the
+        // cr.52s-b (4) case arrived at by another door — export the pool
+        // again (CHECKED, item 2) and refuse, naming the read.
+        if (!datasets.get(pool)?.mountpoint) {
+          await exportImportedAgain(pool, [])
+          throw new Error(`could not read the stored mountpoints of '${pool}' before mounting it (zfs get exited 0 but its output named no mountpoint for '${pool}' itself) — the pool was exported again, so nothing was left half-imported; fix the reason the read came back blind and retry`)
+        }
+        // cr5.im: every mountable stored mountpoint (already altroot-prefixed
+        // by the `-R`, so the path judged is the path it will mount at) runs
+        // the ONE gate list create and the mountpoint change run — the
+        // system-path refusal and the swap-stage check (cr.52r D1-D3), a live
+        // mountpoint, an fstab line, another dataset's mountpoint — with the
+        // dataset's own row not counted as "another" (cr5.im fold 1: its
+        // siblings are). OpenZFS mounts over
+        // an existing mount (overlay=on), so a collision is refused here. A
+        // read that could not see (503, or a read that throws) refuses the
+        // whole import; every refusal exports the pool again first.
         const refused: string[] = []
         const refusedMountpoints: string[] = []
-        for (const pool of pools) {
-          const z = await executor.exec(ZFS, ['get', '-H', '-r', '-o', 'name,property,value', 'mountpoint,canmount', '--', pool])
-          if (z.exitCode !== 0) {
-            // cr.52s-b (4): a failed `zfs get` after the `-N` import exports the
-            // pool again (CHECKED, item 2) and refuses naming the read — the op
-            // is never left half-imported.
+        const doneSentence = 'ANAS imported the pool without mounting it (-N) and exported it again, so ZFS mounted nothing'
+        for (const [name, row] of datasets) {
+          const value = row.mountpoint
+          if (row.canmount === 'off' || value === '' || value === 'none' || value === 'legacy' || value === '-')
+            continue
+          let refusal: Refusal | null
+          try {
+            refusal = await runGates(mountpointGates<{ target: string }>(value, { dataset: name }), object, ctx.reads)
+          }
+          catch (readFailed) {
             await exportImportedAgain(pool, [])
-            throw new Error(`could not read the stored mountpoints of '${pool}' before mounting it (zfs get: ${z.stderr.trim() || `exit ${z.exitCode}`}) — the pool was exported again, so nothing was left half-imported; fix the reason the read failed and retry`)
+            throw new GuardRefusalError({ status: 503, code: 'UNAVAILABLE', message: `ANAS refused to import pool '${pool}' because its mountpoint check could not read what it needs (${(readFailed as Error).message}); ${doneSentence}. Fix that read and import the pool again` })
           }
-          const datasets = new Map<string, { mountpoint: string, canmount: string }>()
-          for (const line of z.stdout.split('\n')) {
-            const [name, property, value] = line.split('\t')
-            if (!name || (property !== 'mountpoint' && property !== 'canmount'))
-              continue
-            const row = datasets.get(name) ?? { mountpoint: '', canmount: '' }
-            if (property === 'mountpoint')
-              row.mountpoint = value?.trim() ?? ''
-            else
-              row.canmount = value?.trim() ?? ''
-            datasets.set(name, row)
-          }
-          // cr.70 (b): a read that could not see never says safe. An exit-0
-          // `zfs get` that names no mountpoint row for the POOL ROOT itself
-          // (empty stdout, or rows for children only) gates NOTHING — the loop
-          // below would find nothing to check and the mounting import would
-          // run. Real zfs always prints the root's two rows, so this output
-          // means the read did not see the pool it was asked about: it is the
-          // cr.52s-b (4) case arrived at by another door — export the pool
-          // again (CHECKED, item 2) and refuse, naming the read.
-          if (!datasets.get(pool)?.mountpoint) {
+          if (refusal?.status === 503) {
             await exportImportedAgain(pool, [])
-            throw new Error(`could not read the stored mountpoints of '${pool}' before mounting it (zfs get exited 0 but its output named no mountpoint for '${pool}' itself) — the pool was exported again, so nothing was left half-imported; fix the reason the read came back blind and retry`)
+            throw new GuardRefusalError({ status: 503, code: 'UNAVAILABLE', message: `ANAS refused to import pool '${pool}': ${refusal.message}. ${doneSentence}. Fix that read and import the pool again` })
           }
-          for (const [, row] of datasets) {
-            if (row.canmount === 'off')
-              continue
-            const value = row.mountpoint
-            if (value === '' || value === 'none' || value === 'legacy' || value === '-')
-              continue
-            const refusal = (await mountTargetRefusal(value)) ?? (await swapStageRefusal(value))
-            if (refusal) {
-              refused.push(`'${value}' ${refusal.message}`)
-              refusedMountpoints.push(value)
-            }
+          if (refusal) {
+            refused.push(`dataset '${name}' at '${value}' (${refusal.message})`)
+            refusedMountpoints.push(value)
           }
         }
         if (refused.length > 0) {
@@ -2611,21 +2664,21 @@ export async function poolRoutes(
           // fails the job with the export's stderr, that the pool is STILL
           // imported (with -N, unmounted), at which mountpoint it would mount,
           // and what to run — never "exported again".
-          for (const pool of pools)
-            await exportImportedAgain(pool, refusedMountpoints)
-          throw new Error(`Import refused — the pool's stored mountpoints land on a protected or system path: ${refused.join('; ')}. `
-            + `The pool was imported unmounted (-N) and exported again, so nothing was mounted and nothing was left half-imported. `
-            + `Set a safe mountpoint on the pool while it is imported with \`-R\` (or fix the parent perms) and retry`)
+          await exportImportedAgain(pool, refusedMountpoints)
+          throw new GuardRefusalError({
+            status: 409,
+            code: 'CONFLICT',
+            message: `ANAS refused to import pool '${pool}' because ZFS would mount ${refused.join('; ')}. ${doneSentence}. `
+              + `To import it, give each refused dataset another mountpoint at the shell (\`zpool import -N ${pool}\`, then \`zfs set mountpoint=<new path> <dataset>\`, then \`zpool export ${pool}\`) or clear what the reason names, then import the pool again`,
+          })
         }
 
         // All effective mountpoints passed: export and re-import WITHOUT `-N`
         // (the original argv) so ZFS mounts the pool's datasets exactly as the
         // request meant — the same behavior the single non-`-N` import had.
-        for (const pool of pools) {
-          const e = await executor.exec('/usr/sbin/zpool', ['export', pool])
-          if (e.exitCode !== 0)
-            throw new Error(`could not re-export '${pool}' for a mounted import: ${e.stderr.trim() || `exit ${e.exitCode}`}`)
-        }
+        const e = await executor.exec('/usr/sbin/zpool', ['export', pool])
+        if (e.exitCode !== 0)
+          throw new Error(`could not re-export '${pool}' for a mounted import: ${e.stderr.trim() || `exit ${e.exitCode}`}`)
         const mountArgs = ['import']
         if (req.force)
           mountArgs.push('-f')
@@ -2638,14 +2691,10 @@ export async function poolRoutes(
 
         // PVE parity (PVE/API2/Disks/ZFS.pm, their fix for Proxmox bug #2554) and
         // issue #22: an imported pool needs its zfs-import@<pool>.service enabled
-        // too — zpool.cache alone is not a reliable boot import.
-        const warnings: string[] = []
-        for (const pool of pools) {
-          const warning = await syncZfsImportUnit(executor, pool, 'enable')
-          if (warning)
-            warnings.push(warning)
-        }
-        return warnings.length > 0 ? { warnings } : null
+        // too — zpool.cache alone is not a reliable boot import. cr5.im: not
+        // for an altroot import (the unit's owner decides and says why).
+        const warning = await bootImportAfterImport(executor, pool, req.altroot)
+        return warning ? { warnings: [warning] } : null
       }),
       { locks: pre.locks },
     )

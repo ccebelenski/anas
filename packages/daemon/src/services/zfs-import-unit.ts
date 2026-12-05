@@ -89,6 +89,26 @@ export async function syncZfsImportUnit(
 }
 
 /**
+ * The boot-import unit after a pool IMPORT (cr5.im). A plain import enables
+ * it ({@link syncZfsImportUnit}). An import under an altroot does NOT: the
+ * unit runs `zpool import -N -d /dev/disk/by-id -o cachefile=none %I` with no
+ * `-R` (captured: `fixtures/iscsi/boot-ordering-units.txt`), so at boot zfs-mount
+ * would mount the pool at its stored mountpoints, which the import's gate
+ * never judged (it judged the altroot-prefixed ones). Nothing runs; the answer
+ * is the one warning sentence the job's result carries, with what to do.
+ */
+export async function bootImportAfterImport(
+  executor: CommandExecutor,
+  pool: string,
+  altroot: string | undefined,
+): Promise<string | null> {
+  if (altroot === undefined)
+    return syncZfsImportUnit(executor, pool, 'enable')
+  return `ANAS did not enable ${zfsImportUnitName(pool)}, because you imported '${pool}' under the altroot '${altroot}' and that unit imports it at boot without the altroot, at its stored mountpoints; `
+    + 'export the pool and import it again without an altroot when you want it imported at boot'
+}
+
+/**
  * The consequence half of the warning — what the operator actually cares about.
  * The disable half is worded for BOTH callers (destroy and export, pools.r1):
  * what the two share is that the pool is no longer imported here, not whether

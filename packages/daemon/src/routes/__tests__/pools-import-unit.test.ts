@@ -66,6 +66,12 @@ async function build(ex: MockExecutor): Promise<{ server: ReturnType<typeof Fast
   // cr.12: the composer refuses disk ids the inventory does not know — serve
   // the invented d1/d2 as blank, available disks (see inventory-stub.ts).
   serveBlankInventoryDisksOn(ex, ['d1', 'd2'])
+  // cr5.im: create and import both run the mountpoint gate list, whose reads
+  // fail closed — the captured root-only mount table, and a readable `zfs
+  // list` that names no other dataset (exit 0, nothing on stdout). A test
+  // that registered its own answer keeps it (fixtures are first-wins).
+  ex.addFixture({ command: '/usr/bin/findmnt', args: ['--json'], result: { stdout: capturedRootMountTable(), stderr: '', exitCode: 0 } })
+  ex.addFixture({ command: ZFS, args: ['list', '-H', '-o', 'name,mountpoint,mounted'], result: OK })
   const jobQueue = new JobQueue()
   const server = Fastify({ logger: false })
   await server.register(jobRoutes, { prefix: '/v1', jobQueue })
@@ -400,7 +406,8 @@ describe('cr.52s-b (5): the import gate and canmount=off', () => {
     const job = await importPool(ex, { name: 'oldtank' })
 
     assert.equal(job.status, 'failed', JSON.stringify(job.error))
-    assert.match(job.error!.message, /stored mountpoints land on a protected or system path/)
+    // cr5.im: the sentence names the dataset, the path it would mount at and the gate's reason.
+    assert.match(job.error!.message, /ANAS refused to import pool 'oldtank' because ZFS would mount dataset 'oldtank\/etc' at '\/etc' \(Mountpoint '\/etc' is the system path/)
     assert.match(job.error!.message, /'\/etc' /)
     // The refusal exported the pool again; the mounted re-import NEVER ran.
     assert.deepEqual(ex.calls.filter(c => c.command === ZPOOL && c.args[0] === 'export').map(c => c.args), [['export', 'oldtank']])
@@ -453,7 +460,8 @@ describe('cr.52s-b (1): the gated/exported set is the imported pool only', () =>
     const job = await importPool(ex, { name: 'oldtank' })
 
     assert.equal(job.status, 'failed', JSON.stringify(job.error))
-    assert.match(job.error!.message, /stored mountpoints land on a protected or system path/)
+    // cr5.im: the sentence names the dataset, the path it would mount at and the gate's reason.
+    assert.match(job.error!.message, /ANAS refused to import pool 'oldtank' because ZFS would mount dataset 'oldtank' at '\/mnt\/pve\/oldtank' \(Mountpoint '\/mnt\/pve\/oldtank' is at or under the protected '\/mnt\/pve' tree/)
     assert.deepEqual(importZpoolCalls(ex).filter(c => c[0] === 'export'), [['export', 'oldtank']])
     assert.ok(!importZpoolCalls(ex).some(c => c[0] === 'export' && c[1] === 'testpool'), 'the pre-existing pool is never exported')
     assert.ok(!importZpoolCalls(ex).some(c => c[0] === 'import' && c.includes('oldtank') && !c.includes('-N')), 'the mounted import never ran')

@@ -260,7 +260,8 @@ export interface GuardPass<O> {
   locks: LockClaim[]
 }
 
-async function runGates<O>(gates: Gate<O>[], object: O, reads: GuardReads): Promise<Refusal | null> {
+/** The first refusal of a gate list, run in order on one read cache (the doors run their spec this way; a job body that gates what only it can read asks here too). */
+export async function runGates<O>(gates: Gate<O>[], object: O, reads: GuardReads): Promise<Refusal | null> {
   for (const gate of gates) {
     const refused = await gate(object, reads)
     if (refused)

@@ -292,8 +292,9 @@ describe('import pool endpoint: /v1/pools/import', () => {
     const job = await waitForJob(server, (res.json() as JobAccepted).job.id)
 
     assert.equal(job.status, 'failed', JSON.stringify(job))
-    assert.match(job.error!.message, /protected or system path/)
-    assert.match(job.error!.message, /exported again/)
+    // cr5.im: the sentence names the dataset, the path it would mount at and the gate's reason.
+    assert.match(job.error!.message, /ANAS refused to import pool 'oldtank' because ZFS would mount dataset 'oldtank' at '\/mnt\/pve\/oldtank' \(Mountpoint '\/mnt\/pve\/oldtank' is at or under the protected '\/mnt\/pve' tree/)
+    assert.match(job.error!.message, /exported it again, so ZFS mounted nothing/)
     // The pinned argv: the `-N` import ran, the refusal exported the pool, and
     // the MOUNTED re-import (without -N) NEVER ran — nothing was mounted.
     assert.deepEqual(importCall(calls), ['import', '-N', '--', 'oldtank'])
