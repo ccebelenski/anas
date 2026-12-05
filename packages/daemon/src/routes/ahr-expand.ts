@@ -14,7 +14,7 @@ import { clearReplaceLeftovers, executeReadd } from '../services/ahr-expand-exec
 // The §5.3 recompute-and-continue core is shared with the daemon boot scan
 // (services/ahr-boot-scan.ts) — ONE implementation, no drift (single source).
 import { computePlan, resolveApproved, resumeExpansion, submitExpansion } from '../services/ahr-expand-resume.js'
-import { ahrConfUnreadableRefusal, ahrGuard, bandLostRefusal, expansionBusyRefusal, expansionStateRefusal } from '../services/ahr-guard.js'
+import { ahrConfUnreadableRefusal, ahrGuard, bandLostRefusal, expansionBusyRefusal, expansionStateRefusal, replaceShortBandRefusal } from '../services/ahr-guard.js'
 import { poolIntentIdentity } from '../services/ahr-identity.js'
 import { AhrIntentConflictError, clearIntent, readPoolIntent, writeIntent } from '../services/ahr-intent.js'
 import { AhrPlanError, expansionGain, fmtBytes, fmtKnownBytes } from '../services/ahr-layout.js'
@@ -375,6 +375,10 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
     const busy = expansionBusyRefusal(pool)
     if (busy)
       return sendRefusal(reply, busy)
+    // cr5.rg: the two gates above catch a short band whose counts md printed.
+    const shortBand = body.replace ? replaceShortBandRefusal(pool, body.replace, `replace ${body.replace.oldDiskId}`) : null
+    if (shortBand)
+      return sendRefusal(reply, shortBand)
     // The plan is ALWAYS recomputed server-side — a client-side plan is a
     // preview, never an input.
     const prepared = await prepareExpand(pool, body, reply)
@@ -648,8 +652,12 @@ export async function ahrExpansionRoutes(server: FastifyInstance, opts: AhrExpan
     const lostAtReplace = bandLostRefusal(pool, 'replace a disk')
     if (lostAtReplace)
       return sendRefusal(reply, lostAtReplace)
-
     const replace: AhrReplacePair = { oldDiskId: oldParsed.data, newDiskId: bodyParsed.data.newDiskId }
+    // cr5.rg: before the confirm; the job asks again before each band.
+    const shortBand = replaceShortBandRefusal(pool, replace, `replace ${replace.oldDiskId}`)
+    if (shortBand)
+      return sendRefusal(reply, shortBand)
+
     // prepareExpand validates membership + availability and runs the §2.5
     // size pre-check via the planner (its refusal surfaces verbatim as 400).
     const prepared = await prepareExpand(pool, { replace }, reply)

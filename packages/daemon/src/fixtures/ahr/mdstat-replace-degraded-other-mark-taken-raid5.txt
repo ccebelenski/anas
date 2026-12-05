@@ -1,0 +1,4 @@
+md127 : active raid5 loop4[4](R) loop3[3] loop1[1] loop0[0]
+      815104 blocks super 1.2 level 5, 512k chunk, algorithm 2 [3/2] [UU_]
+      [>....................]  recovery =  0.5% (2176/407552) finish=3.0min speed=2176K/sec
+      

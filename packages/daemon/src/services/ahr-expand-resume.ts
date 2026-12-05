@@ -11,7 +11,7 @@ import { guarded } from '../safety/guard.js'
 import { inventoryUnreadableMessage, isDiskStatusUnknown } from './ahr-disk-recheck.js'
 import { executeExpansion, executeReplace, expansionHotSpares, haltWithFailure, projectExistingBands, pvCatchUpSteps, readDiskTree, syncCompletionSteps, syncingAhrBands, underSizedPvBands } from './ahr-expand-exec.js'
 import { matchPartitionLabel } from './ahr-geometry.js'
-import { ahrGuard, bandLostRefusal, expansionStateRefusal, poolArrayUuids } from './ahr-guard.js'
+import { ahrGuard, bandLostRefusal, expansionStateRefusal, poolArrayUuids, replaceShortBandRefusal } from './ahr-guard.js'
 import { classifyPartition, readAhrPoolIdentity } from './ahr-identity.js'
 import { AhrIntentConflictError, readIntent, writeIntent } from './ahr-intent.js'
 import { AhrPlanError, existingLayoutUsableBytes, planExpansion } from './ahr-layout.js'
@@ -326,6 +326,8 @@ export function expansionGuard(
   const stateGate: Gate<ExpansionObject> = async o => expansionStateRefusal(o)
   const bandLostVerb = operation === 'ahr.replace' ? 'replace a disk' : 'resume the expansion'
   const bandLostGate: Gate<ExpansionObject> = async o => bandLostRefusal(o, bandLostVerb)
+  // cr5.rg: before the first act and before each band's, on every door of a replace.
+  const shortBandGate: Gate<ExpansionObject> = async o => replace ? replaceShortBandRefusal(o, replace, 'Resume the replace') : null
 
   const disks = [...intent.approvedDisks, ...(replace ? [replace.oldDiskId] : [])]
   const spec: GuardSpec<ExpansionObject> = {
@@ -347,7 +349,7 @@ export function expansionGuard(
     // cr5 C1: no member of the family adds a disk to a band that cannot
     // rebuild one — the Resume and the Replace included, which carry no state
     // gate of their own.
-    gates: operation === 'ahr.expand' ? [guard.confGate, stateGate, composableGate] : [guard.confGate, bandLostGate, composableGate],
+    gates: operation === 'ahr.expand' ? [guard.confGate, stateGate, shortBandGate, composableGate] : [guard.confGate, bandLostGate, shortBandGate, composableGate],
     locks: async (o, bound) => guard.claims(o, bound, 'exclusive', { disks }),
   }
   // The confirm happened on the ROUTE's bound; this job door rebuilds its

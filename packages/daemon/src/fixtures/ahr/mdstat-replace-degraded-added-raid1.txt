@@ -1,0 +1,4 @@
+md127 : active raid1 loop2[2] loop0[0]
+      408576 blocks super 1.2 [2/1] [U_]
+      [>....................]  recovery =  1.0% (4096/408576) finish=1.6min speed=4096K/sec
+      

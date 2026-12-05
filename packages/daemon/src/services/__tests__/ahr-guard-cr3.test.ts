@@ -1,6 +1,7 @@
+import type { AhrPool } from '@anas/shared'
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { expansionBusyRefusal, expansionStateRefusal } from '../ahr-guard.js'
+import { expansionBusyRefusal, expansionStateRefusal, replaceShortBandRefusal } from '../ahr-guard.js'
 
 /**
  * cr3 (INVENTED-STATE-H3): the new pool state `unknown` — the mount table
@@ -45,5 +46,31 @@ describe('expansionBusyRefusal — cr5.gr: a busy pool is not expanded', () => {
 
   it('control: a healthy pool passes', () => {
     assert.equal(expansionBusyRefusal(pool('healthy')), null)
+  })
+})
+
+/**
+ * cr5.rg, review finding 1: the incoming disk's own failed slice is never the
+ * disk the sentence tells the operator to replace first. (A pool-shaped object:
+ * the shape is the topology's, the mdstat-built cases live in the route tests.)
+ */
+describe('replaceShortBandRefusal — cr5.rg: the incoming disk is never the one to "replace first"', () => {
+  const member = (disk: string, memberState: string) => ({ disk, memberState })
+  const pool = (members: ReturnType<typeof member>[]) => ({
+    name: 'tank',
+    arrays: [{ band: 1, state: 'degraded', raidDevices: 3, activeDevices: 2, sync: null, members }],
+  }) as unknown as Pick<AhrPool, 'name' | 'arrays'>
+  const pair = { oldDiskId: 'X', newDiskId: 'N' }
+
+  it('only N listed faulty: the missing member is gone, Add spare first', () => {
+    const r = replaceShortBandRefusal(pool([member('X', 'in_sync'), member('Y', 'in_sync'), member('N', 'faulty')]), pair, 'replace X')
+    assert.equal(r?.message, 'Cannot replace X by N: tank-r1 is short of a member other than X (2 of 3 members in sync), and md lists only the slice of N as faulty in it, so the missing member\'s disk is gone. md takes a disk added to tank-r1 into the missing member\'s place at once, so ANAS cannot copy X onto N there. Attach a new disk with Add spare first (md rebuilds tank-r1 onto it at once); once tank-r1 is whole, replace X. This refusal has no confirm bypass.')
+  })
+
+  it('N and Z listed faulty: Z is named, N is not', () => {
+    const r = replaceShortBandRefusal(pool([member('X', 'in_sync'), member('Z', 'faulty'), member('N', 'faulty')]), pair, 'replace X')
+    assert.ok(r?.message.includes('md lists Z as faulty in it'), r?.message)
+    assert.ok(r?.message.includes('Replace Z first;'), r?.message)
+    assert.ok(!r?.message.includes('Replace N'), r?.message)
   })
 })

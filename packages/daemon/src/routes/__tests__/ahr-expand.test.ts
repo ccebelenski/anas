@@ -100,6 +100,24 @@ md127 : active raid5 sds1[2] sdr1[1]
 unused devices: <none>
 `
 
+const FIXTURES = join(import.meta.dirname, '../../fixtures/ahr')
+
+/**
+ * cr5.rg: a captured md127 block (fixtures/ahr/mdstat-replace-degraded.PROVENANCE.md,
+ * cases R1 to R3) put in place of `tank`'s band array `md`, its loop members
+ * renamed onto tank's slices (device renames only).
+ */
+function tankWith(file: string, md: 'md127' | 'md126', names: Record<string, string>, text = MDSTAT_BASE): string {
+  let block = readFileSync(join(FIXTURES, file), 'utf-8').replace('md127 :', `${md} :`)
+  for (const [from, to] of Object.entries(names))
+    block = block.replaceAll(`${from}[`, `${to}[`)
+  const out = text.replace(new RegExp(`${md} : [^\\n]*\\n[^\\n]*\\n`), block)
+  assert.notEqual(out, text)
+  return out
+}
+/** Band 1 of tank: the capture's a, b, c are X, Y, Z; the disk md rebuilds onto (n) is G (sdh), a disk the operator attached. */
+const R1_ON_TANK = { loop0: 'sdq1', loop1: 'sdr1', loop2: 'sds1', loop3: 'sdh1' }
+
 function exportFor(name: string, level: string, devices: number, uuid: string): string {
   return `MD_LEVEL=${level}\nMD_DEVICES=${devices}\nMD_METADATA=1.2\nMD_UUID=${uuid}\nMD_DEVNAME=${name}\nMD_NAME=anas-test:${name}\n`
 }
@@ -463,6 +481,90 @@ describe('AHR expansion routes (Epic 11.6)', () => {
       assert.match(res.json().error.message, /^Cannot re-add a disk: /)
       assert.match(res.json().error.message, LOST)
       assert.deepEqual(mutatingCalls(executor), [])
+    })
+  })
+
+  /**
+   * cr5.rg (review 2026-11-28, ahr-change 6): a replace of X by N is refused,
+   * before any act, while a band that holds a live slice of X is short of a
+   * member other than X. Node capture R1-R3: md takes N into the missing
+   * member's place at once, `--replace X --with N` is refused (rc 1) and marks
+   * X, and that mark takes the next disk added as X's replacement.
+   */
+  describe('cr5.rg: a replace is refused while a band of the outgoing disk is short of another member', () => {
+    const replaceX = { method: 'POST' as const, url: `/v1/ahr/tank/disk/${X}/replace`, headers: IDENTITY_HEADERS, payload: { newDiskId: W } }
+    const replaceY = { ...replaceX, url: `/v1/ahr/tank/disk/${Y}/replace` }
+    /** R3 on band 2 (raid1): the capture's a is Y's slice, n (rebuilding into b's place) is G's. */
+    const R3_ON_R2 = tankWith('mdstat-replace-degraded-added-raid1.txt', 'md126', { loop0: 'sdr2', loop2: 'sdh2' })
+    const refused = async (req: typeof replaceX, message: string) => {
+      const res = await server.inject(req)
+      assert.equal(res.statusCode, 409, res.body)
+      assert.equal(res.json().error.code, 'CONFLICT', res.body)
+      assert.equal(res.json().error.message, message)
+      assert.equal(res.headers['x-anas-confirm-code'], undefined, 'no confirm code is minted')
+      assert.equal(await readIntent('tank', dir), null, 'no intent is written')
+      assert.deepEqual(mutatingCalls(executor), [])
+    }
+
+    it('R1: the other member removed, md idle: refused, md lists no failed member, Add spare first', async () => {
+      await build({ mdstat: tankWith('mdstat-replace-degraded-other-idle-raid5.txt', 'md127', R1_ON_TANK) })
+      await refused(replaceX, `Cannot replace ${X} by ${W}: tank-r1 is short of a member other than ${X} (2 of 3 members in sync), and md lists no failed member in it, so that member's disk is gone. md takes a disk added to tank-r1 into the missing member's place at once, so ANAS cannot copy ${X} onto ${W} there. Attach a new disk with Add spare first (md rebuilds tank-r1 onto it at once); once tank-r1 is whole, replace ${X}. This refusal has no confirm bypass.`)
+    })
+
+    it('R2: the other member listed faulty: refused, naming it by disk id, Replace it first', async () => {
+      await build({ mdstat: tankWith('mdstat-replace-degraded-faulty-idle-raid5.txt', 'md127', R1_ON_TANK) })
+      await refused(replaceX, `Cannot replace ${X} by ${W}: tank-r1 is short of a member other than ${X} (2 of 3 members in sync), and md lists ${Z} as faulty in it. md takes a disk added to tank-r1 into the missing member's place at once, so ANAS cannot copy ${X} onto ${W} there. Replace ${Z} first; once tank-r1 is whole, replace ${X}. This refusal has no confirm bypass.`)
+    })
+
+    it('R1 rebuilding onto a disk the operator attached: refused, wait for the rebuild', async () => {
+      await build({ mdstat: tankWith('mdstat-replace-degraded-other-added-raid5.txt', 'md127', R1_ON_TANK) })
+      await refused(replaceX, `Cannot replace ${X} by ${W}: md is rebuilding tank-r1 (1.1% done), and tank-r1 is short of a member other than ${X} (2 of 3 members in sync). Wait for md to finish the rebuild (the Hybrid RAID view shows its progress); once tank-r1 is whole, replace ${X}. This refusal has no confirm bypass.`)
+    })
+
+    it('no partial ops: every band of the outgoing disk is checked before any act (Y: band 1 whole, band 2 rebuilding)', async () => {
+      await build({ mdstat: R3_ON_R2 })
+      await refused(replaceY, `Cannot replace ${Y} by ${W}: md is rebuilding tank-r2 (1.0% done), and tank-r2 is short of a member other than ${Y} (1 of 2 members in sync). Wait for md to finish the rebuild (the Hybrid RAID view shows its progress); once tank-r2 is whole, replace ${Y}. This refusal has no confirm bypass.`)
+    })
+
+    it('a band past its redundancy keeps its own refusal, which answers first', async () => {
+      const broken = MDSTAT_BASE.replace(/md127 : active raid5 sds1\[2\] sdr1\[1\] sdq1\[0\]\n[^\n]*\n/, 'md127 : broken raid5 sds1[2] sdr1[1](F)\n      4190208 blocks super 1.2 level 5, 512k chunk, algorithm 2 [3/1] [__U]\n')
+      await build({ mdstat: tankWith('mdstat-replace-degraded-added-raid1.txt', 'md126', { loop0: 'sdr2', loop2: 'sdh2' }, broken) })
+      const res = await server.inject(replaceY)
+      assert.equal(res.statusCode, 409, res.body)
+      assert.match(res.json().error.message, /^Cannot replace a disk: array tank-r1 has lost more members than it can rebuild from/)
+    })
+
+    it('a band whose member counts could not be read is not whole: refused', async () => {
+      // DERIVED from the captured R1 idle block: its second line cut before
+      // the `[3/2] [UU_]` group (a partial read). Without the counts the band
+      // lists two healthy members and nothing else.
+      await build({ mdstat: tankWith('mdstat-replace-degraded-other-idle-raid5.txt', 'md127', R1_ON_TANK).replace(' [3/2] [UU_]', '') })
+      await refused(replaceX, `Cannot replace ${X} by ${W}: ANAS could not read md's member counts for tank-r1 in /proc/mdstat, so it does not know whether tank-r1 is short of a member. Check 'cat /proc/mdstat'; once tank-r1 is whole, replace ${X}. This refusal has no confirm bypass.`)
+    })
+
+    it('the /expand door\'s replace form refuses the same unread band', async () => {
+      await build({ mdstat: tankWith('mdstat-replace-degraded-other-idle-raid5.txt', 'md127', R1_ON_TANK).replace(' [3/2] [UU_]', '') })
+      const res = await server.inject({ method: 'POST', url: '/v1/ahr/tank/expand', headers: IDENTITY_HEADERS, payload: { replace: { oldDiskId: X, newDiskId: W } } })
+      assert.equal(res.statusCode, 409, res.body)
+      assert.match(res.json().error.message, new RegExp(`^Cannot replace ${X} by ${W}: ANAS could not read md's member counts for tank-r1`))
+      assert.equal(res.headers['x-anas-confirm-code'], undefined)
+    })
+
+    it('the /expand door\'s replace form already refuses the captured short bands (refuseDegraded, the busy gate)', async () => {
+      for (const file of ['mdstat-replace-degraded-other-idle-raid5.txt', 'mdstat-replace-degraded-other-added-raid5.txt']) {
+        await build({ mdstat: tankWith(file, 'md127', R1_ON_TANK) })
+        const res = await server.inject({ method: 'POST', url: '/v1/ahr/tank/expand', headers: IDENTITY_HEADERS, payload: { replace: { oldDiskId: X, newDiskId: W } } })
+        assert.equal(res.statusCode, 409, res.body)
+        assert.equal(res.json().error.code, 'CONFLICT', res.body)
+        await server.close()
+      }
+    })
+
+    it('NOT refused: the band is degraded BY the outgoing disk (R2 with X as the faulty member): the confirm is asked', async () => {
+      await build({ mdstat: tankWith('mdstat-replace-degraded-faulty-idle-raid5.txt', 'md127', { loop0: 'sds1', loop1: 'sdr1', loop2: 'sdq1' }) })
+      const res = await server.inject(replaceX)
+      assert.equal(res.statusCode, 409, res.body)
+      assert.equal(res.json().error.code, 'CONFIRMATION_REQUIRED', res.body)
     })
   })
 
@@ -1228,6 +1330,54 @@ describe('cr.38 session B — expand, resume, replace and readd re-gate in the j
     await refusedInJob(id, release, 'CONFLICT', new RegExp(`disk '${W}' is no longer available`))
     assert.equal(await intentState(), 'halted')
   })
+
+  // --- replace: a band of the outgoing disk short of another member (cr5.rg) --
+
+  /** A halted replace of X by W, as the route writes it. */
+  const replaceIntent = (): AhrExpansionIntent => ({ ...mkIntent('halted'), trigger: 'replace-disk', approvedDisks: [W, Y, Z], replacedDisk: X, replacementDisk: W })
+  const bandShortWhileQueued = (mdstat: string) => executor.prependFixture({ command: '/usr/bin/cat', args: [...MDSTAT_CAT_ARGS], result: { stdout: mdstat, stderr: '', exitCode: 0 } })
+
+  it('cr5.rg replace: another member of band 1 leaves between the confirm and the job (R1) — refused before any act, the intent halted', async () => {
+    const { id, release } = await confirmBehindFullQueue(REPLACE)
+    bandShortWhileQueued(tankWith('mdstat-replace-degraded-other-idle-raid5.txt', 'md127', R1_ON_TANK))
+    const job = await refusedInJob(id, release, 'CONFLICT', /^Cannot replace /)
+    assert.equal(job.error?.message, `Cannot replace ${X} by ${W}: tank-r1 is short of a member other than ${X} (2 of 3 members in sync), and md lists no failed member in it, so that member's disk is gone. md takes a disk added to tank-r1 into the missing member's place at once, so ANAS cannot copy ${X} onto ${W} there. Attach a new disk with Add spare first (md rebuilds tank-r1 onto it at once); once tank-r1 is whole, Resume the replace. This refusal has no confirm bypass.`)
+    assert.equal(await intentState(), 'halted')
+  })
+
+  it('cr5.rg replace: no partial ops in the job — Y\'s band 2 starts rebuilding while the job waits (R3): refused before the partition step', async () => {
+    const { id, release } = await confirmBehindFullQueue({ url: `/v1/ahr/tank/disk/${Y}/replace`, payload: { newDiskId: W } })
+    bandShortWhileQueued(tankWith('mdstat-replace-degraded-added-raid1.txt', 'md126', { loop0: 'sdr2', loop2: 'sdh2' }))
+    await refusedInJob(id, release, 'CONFLICT', new RegExp(`^Cannot replace ${Y} by ${W}: md is rebuilding tank-r2 \\(1\\.0% done\\)`))
+    assert.ok(!executor.calls.some(c => c.command === '/usr/bin/lsblk' && c.args.join(' ') === diskLsblkArgs(`/dev/disk/by-id/${W}`).join(' ')), 'the partition step never ran')
+    assert.equal(await intentState(), 'halted')
+  })
+
+  it('cr5.rg resume of a replace: md took W into the missing place and another disk as X\'s replacement (R1 after the mark) — refused, never "copying"', async () => {
+    await writeIntent('tank', replaceIntent(), { dir })
+    const { id, release } = await confirmBehindFullQueue(RESUME)
+    bandShortWhileQueued(tankWith('mdstat-replace-degraded-other-mark-taken-raid5.txt', 'md127', { ...R1_ON_TANK, loop3: 'sdt1', loop4: 'sdh1' }))
+    await refusedInJob(id, release, 'CONFLICT', new RegExp(`^Cannot replace ${X} by ${W}: md is rebuilding tank-r1 \\(0\\.5% done\\), and tank-r1 is short of a member other than ${X} \\(2 of 3 members in sync\\)\\. Wait for md to finish the rebuild \\(the Hybrid RAID view shows its progress\\); once tank-r1 is whole, Resume the replace\\.`))
+    assert.equal(await intentState(), 'halted')
+  })
+
+  for (const [what, mdstat] of [
+    ['md copies X onto W (case A, W listed (R)): this replace\'s own work', tankWith('mdstat-replace-running-raid5.txt', 'md127', { 'dm-0': 'sdq1', 'dm-1': 'sdr1', 'dm-2': 'sds1', 'dm-3': 'sdt1' })],
+    ['X dropped from the band, md listing it faulty (R1 after the syncs)', tankWith('mdstat-replace-degraded-other-dropped-raid5.txt', 'md127', { ...R1_ON_TANK, loop3: 'sdt1', loop4: 'sdh1' })],
+    // DERIVED, not captured: case A's running block with Z's slice (dm-2) cut
+    // and the counts made [3/2] [UU_]: W's copy in flight on a band that also
+    // lost Z. The copy onto W is this replace's own work (oracle 3).
+    ['md copies X onto W (W listed (R)) on a band that is also short of Z', tankWith('mdstat-replace-running-raid5.txt', 'md127', { 'dm-0': 'sdq1', 'dm-1': 'sdr1', 'dm-3': 'sdt1' }).replace(' dm-2[2]', '').replace('[3/3] [UUU]', '[3/2] [UU_]')],
+  ] as const) {
+    it(`cr5.rg resume of a replace, NOT refused: ${what}`, async () => {
+      await writeIntent('tank', replaceIntent(), { dir })
+      const { id, release } = await confirmBehindFullQueue(RESUME)
+      bandShortWhileQueued(mdstat)
+      release()
+      const job = await waitForJob(jobQueue, id)
+      assert.ok(!(job.error?.message ?? '').startsWith('Cannot replace'), JSON.stringify(job.error))
+    })
+  }
 
   // --- readd: the intent -----------------------------------------------------
 

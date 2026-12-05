@@ -1,4 +1,4 @@
-import type { AhrPool, AhrPoolState, IscsiHeldByLun } from '@anas/shared'
+import type { AhrPool, AhrPoolState, AhrReplacePair, IscsiHeldByLun } from '@anas/shared'
 import type { CommandExecutor, ExecResult } from '../executor/types.js'
 import type { JobQueue, LockClaim, LockMode } from '../jobs/queue.js'
 import type { Gate, GuardBound, GuardReads, ObjectView, Refusal } from '../safety/guard.js'
@@ -100,6 +100,50 @@ export function bandLostRefusal(pool: Pick<AhrPool, 'name' | 'arrays'>, verb: st
   return lost
     ? { status: 409, code: 'CONFLICT', message: bandLostRefusalMessage(verb, `${pool.name}-r${lost.band}`, lost) }
     : null
+}
+
+/**
+ * A replace of X by N refused while a band holding a live slice of X is short
+ * of a member other than X (cr5.rg), or null. Node capture 2026-11-30 (R1-R3,
+ * fixtures/ahr/mdstat-replace-degraded.PROVENANCE.md): md takes N into the
+ * missing member's place at once, `--replace X --with N` is refused and still
+ * marks X, and that mark takes the next disk added as X's replacement. Every
+ * band of X is checked, at the route and before each band in the job. Not
+ * refused: a band X's own slice left (the rebuild Replace exists for), and a
+ * band md copies onto N as N's replacement copy. A band past its redundancy
+ * answers `bandLostRefusal` first at every door. `then` ends the sentence.
+ */
+export function replaceShortBandRefusal(pool: Pick<AhrPool, 'name' | 'arrays'>, replace: AhrReplacePair, then: string): Refusal | null {
+  const { oldDiskId: x, newDiskId: n } = replace
+  for (const a of pool.arrays) {
+    if (!a.members.some(m => m.disk === x && (m.memberState === 'in_sync' || m.memberState === 'rebuilding'))
+      || a.members.some(m => m.disk === n && m.memberState === 'rebuilding')) {
+      continue
+    }
+    const label = `${pool.name}-r${a.band}`
+    const head = `Cannot replace ${x} by ${n}:`
+    const tail = `once ${label} is whole, ${then}. This refusal has no confirm bypass.`
+    // A read that could not see never says "whole".
+    if (a.raidDevices === undefined || a.activeDevices === undefined)
+      return { status: 409, code: 'CONFLICT', message: `${head} ANAS could not read md's member counts for ${label} in /proc/mdstat, so it does not know whether ${label} is short of a member. Check 'cat /proc/mdstat'; ${tail}` }
+    if (a.activeDevices >= a.raidDevices)
+      continue
+    const short = `${label} is short of a member other than ${x} (${a.activeDevices} of ${a.raidDevices} members in sync)`
+    // Never the incoming disk: "replace N first" would send the operator the
+    // wrong way (review, finding 1). Its own failed slice is the Abandon's.
+    const failed = a.members.filter(m => m.memberState === 'faulty' && m.disk !== n).map(m => m.disk).join(' and ')
+    const listed = failed
+      ? `md lists ${failed} as faulty in it`
+      : a.members.some(m => m.memberState === 'faulty' && m.disk === n)
+        ? `md lists only the slice of ${n} as faulty in it, so the missing member's disk is gone`
+        : `md lists no failed member in it, so that member's disk is gone`
+    // While md rebuilds, a disk is in the missing place: only a listed failure is said (finding 3).
+    const message = a.state === 'recovering'
+      ? `${head} ${a.sync ? `md is rebuilding ${label} (${a.sync.percent.toFixed(1)}% done)` : `md has a rebuild of ${label} queued`}, and ${short}${failed ? `; ${listed}` : ''}. Wait for md to finish the rebuild (the Hybrid RAID view shows its progress); ${tail}`
+      : `${head} ${short}, and ${listed}. md takes a disk added to ${label} into the missing member's place at once, so ANAS cannot copy ${x} onto ${n} there. ${failed ? `Replace ${failed} first` : `Attach a new disk with Add spare first (md rebuilds ${label} onto it at once)`}; ${tail}`
+    return { status: 409, code: 'CONFLICT', message }
+  }
+  return null
 }
 
 /** The pool's array UUIDs, sorted — part of every AHR verb's bound identity. */
