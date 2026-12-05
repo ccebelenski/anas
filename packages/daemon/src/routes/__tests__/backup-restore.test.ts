@@ -20,6 +20,7 @@ import { volsizeArgs } from '../../services/backup-restore.js'
 import { PBC } from '../../services/backup-runner.js'
 import { withIscsiLock } from '../../services/iscsi-mutate.js'
 import { GETFATTR, SETFATTR } from '../../services/restore-mark.js'
+import { settleJobs } from './settle-jobs.js'
 
 /** The captured mount trees (`findmnt --json`). */
 const MOUNTS_FIXTURES = join(dirname(fileURLToPath(import.meta.url)), '../../fixtures/mounts')
@@ -452,6 +453,9 @@ describe('POST /v1/backup/restore — the whole-image LUN restore (backup2.7)', 
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })

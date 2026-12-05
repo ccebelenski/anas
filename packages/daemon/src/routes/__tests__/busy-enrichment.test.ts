@@ -14,6 +14,7 @@ import { rollbackAhrSnapshot } from '../../services/ahr-snapshots.js'
 import { jobRoutes } from '../jobs.js'
 import { poolRoutes } from '../pools.js'
 import { capturedRootMountTable } from './pool-guard-reads.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Busy-unmount root-cause enrichment (story 3.29) at the route/job level — one
@@ -116,6 +117,9 @@ describe('3.29 — ZFS pool destroy job surfaces the holding processes', () => {
     server = app as unknown as TestServer
   })
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
   })

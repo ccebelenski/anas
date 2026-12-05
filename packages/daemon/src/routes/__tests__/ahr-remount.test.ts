@@ -17,6 +17,7 @@ import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS } from '../../services/ahr-topology.js
 import { DiskIdentityCache } from '../../services/disk-identity-cache.js'
 import { ahrMutationRoutes } from '../ahr-mutate.js'
 import { jobRoutes } from '../jobs.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * `POST /v1/ahr/:name/remount` — the read-only aftermath (story ahrcache.1
@@ -274,6 +275,9 @@ describe('POST /v1/ahr/:name/remount (ahrcache.1 slice 2)', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     await rm(dir, { recursive: true, force: true })
     await rm(MOUNTPOINT, { recursive: true, force: true })

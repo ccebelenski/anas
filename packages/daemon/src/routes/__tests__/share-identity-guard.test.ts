@@ -15,6 +15,7 @@ import { JobQueue } from '../../jobs/queue.js'
 import { SMB_OTHER_CONFIG_WARNING } from '../../parsers/smb-conf.js'
 import { ConfirmStore } from '../../safety/confirm.js'
 import { shareIdentityRoutes } from '../share-identity.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr.42 — the identity verbs on the guard (docs/WAVE3-DESIGN.md §2.5,
@@ -173,6 +174,9 @@ describe('cr.42 — identity verbs re-gate in the job (ruling (j))', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(queue)
     await app?.close()
     app = undefined
     await rm(dir, { recursive: true, force: true })
@@ -525,6 +529,9 @@ describe('cr.42 — the delete confirm binds the uid / gid', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(queue)
     await app?.close()
     app = undefined
     await rm(dir, { recursive: true, force: true })
@@ -612,6 +619,9 @@ describe('cr.42 — identity verbs take their lock keys', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(queue)
     await app?.close()
     app = undefined
     await rm(dir, { recursive: true, force: true })

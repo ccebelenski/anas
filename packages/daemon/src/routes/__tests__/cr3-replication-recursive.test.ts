@@ -11,6 +11,7 @@ import { zfsListArgs } from '../../parsers/zfs-list.js'
 import { zfsTreeGetArgs, zfsTreeSnapshotsArgs } from '../../parsers/zfs-tree.js'
 import { createServer } from '../../server.js'
 import { zfsTreeListArgs } from '../../services/zfs-snapshot.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * cr3 REPLICATION-L4 (R9): the recursive run's claims are taken on the
@@ -104,6 +105,9 @@ describe('cr3 REPLICATION-L4 — the job sweeps only what the route claimed', ()
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     for (const [k, v] of Object.entries(saved)) {

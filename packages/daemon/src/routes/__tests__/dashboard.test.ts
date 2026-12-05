@@ -23,6 +23,7 @@ import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS } from '../../services/ahr-topology.js
 import { DiskIdentityCache } from '../../services/disk-identity-cache.js'
 import { sharePathProbeArgs } from '../../services/share-path.js'
 import { dashboardRoutes } from '../dashboard.js'
+import { settleJobs } from './settle-jobs.js'
 
 const IDENTITY_HEADERS = {
   'x-anas-user': 'root@pam',
@@ -932,6 +933,9 @@ describe('GET /v1/status — cr.51r: an unparseable schedule unit cards by file 
     writeFileSync(join(dir, 'anas-snap-evil.timer'), '[Timer]\nOnCalendar=daily\n')
   })
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     if (prevEnv === undefined)

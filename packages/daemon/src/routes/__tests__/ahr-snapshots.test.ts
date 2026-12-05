@@ -18,6 +18,7 @@ import { writeIntent } from '../../services/ahr-intent.js'
 import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS } from '../../services/ahr-topology.js'
 import { AHR_SNAPSHOT_DELETE_PRESENTATION_ONLY, AHR_SNAPSHOT_ROLLBACK_PRESENTATION_ONLY, ahrSnapshotRoutes } from '../ahr-snapshots.js'
 import { jobRoutes } from '../jobs.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * AHR snapshot routes (story 11.12, AHR-DESIGN §12/§4). A minimal single-band
@@ -215,6 +216,9 @@ describe('AHR snapshot routes (story 11.12)', () => {
     runtimeDir = await mkdtemp(join(tmpdir(), 'anas-snaproute-run-'))
   })
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(jobQueue)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     await rm(runtimeDir, { recursive: true, force: true })
@@ -483,6 +487,9 @@ describe('cr.38 — the AHR snapshot verbs re-gate in the job (ruling (j))', () 
     subvolList = null
   })
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(jobQueue)
     await server.close()
     await rm(dir, { recursive: true, force: true })
   })

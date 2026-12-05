@@ -16,6 +16,7 @@ import { JobQueue } from '../../jobs/queue.js'
 import { ConfirmStore } from '../../safety/confirm.js'
 import { createServer } from '../../server.js'
 import { shareIdentityRoutes } from '../share-identity.js'
+import { settleJobs } from './settle-jobs.js'
 
 interface Call { command: string, args: string[] }
 
@@ -744,6 +745,9 @@ describe('share-identity routes', () => {
     ].join('\n')
 
     afterEach(async () => {
+      // server.close() waits for nothing, and a running job writes into the dir
+      // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+      await settleJobs(queue)
       await app?.close()
       app = undefined
       await rm(tmpDir, { recursive: true, force: true })
@@ -1067,6 +1071,9 @@ describe('share-identity routes', () => {
     }
 
     afterEach(async () => {
+      // server.close() waits for nothing, and a running job writes into the dir
+      // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+      await settleJobs(queue)
       await app?.close()
       app = undefined
       await rm(tmpDir, { recursive: true, force: true })
@@ -1249,6 +1256,7 @@ describe('share-identity routes', () => {
   // --- identity.1b + 1c — case-folded SMB presence, private groups ----------
   describe('case-folded SMB presence and private groups (identity.1b/1c)', () => {
     let app: FastifyInstance | undefined
+    let queue: JobQueue
     let tmpDir: string
     let smbConfPath: string
 
@@ -1279,10 +1287,11 @@ describe('share-identity routes', () => {
       executor.addFixture({ command: '/usr/bin/pdbedit', args: ['-L'], result: { stdout: 'alice:1000:Alice Example\n', stderr: '', exitCode: 0 } })
 
       app = Fastify({ logger: false })
+      queue = new JobQueue()
       await app.register(shareIdentityRoutes, {
         prefix: '/v1',
         executor,
-        jobQueue: new JobQueue(),
+        jobQueue: queue,
         confirmStore: new ConfirmStore(),
         smbConfPath,
         exportsPath: ABSENT_EXPORTS,
@@ -1292,6 +1301,9 @@ describe('share-identity routes', () => {
     }
 
     afterEach(async () => {
+      // server.close() waits for nothing, and a running job writes into the dir
+      // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+      await settleJobs(queue)
       await app?.close()
       app = undefined
       await rm(tmpDir, { recursive: true, force: true })
@@ -1463,6 +1475,9 @@ describe('share-identity routes', () => {
     }
 
     afterEach(async () => {
+      // server.close() waits for nothing, and a running job writes into the dir
+      // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+      await settleJobs(queue)
       await app?.close()
       app = undefined
       await rm(tmpDir, { recursive: true, force: true })
@@ -1822,6 +1837,9 @@ describe('share-identity routes', () => {
     }
 
     afterEach(async () => {
+      // server.close() waits for nothing, and a running job writes into the dir
+      // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+      await settleJobs(queue)
       await app?.close()
       app = undefined
       await rm(tmpDir, { recursive: true, force: true })

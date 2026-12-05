@@ -17,6 +17,7 @@ import { createServer } from '../../server.js'
 import { OAUTH_TOKEN_ERROR, RCLONE, rcloneBaseArgs } from '../../services/rclone-config.js'
 import { PROBE_REMOTE_NAME, probeArgs } from '../../services/rclone-probe.js'
 import { cloudRoutes, RCLONE_CONFIG_CHANGED, RCLONE_NOT_INSTALLED } from '../cloud.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * A READABLE mount table for every cloud test world (the cr3 backup hand-off):
@@ -154,6 +155,9 @@ describe('cloud remotes routes (rclone.1)', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     // A route's job can still be writing into the dir when the test resolves
     // (seen as ENOTEMPTY on CI and locally); rm retries on ENOTEMPTY/EBUSY.
@@ -861,6 +865,9 @@ password = mock-obscured
     }
 
     afterEach(async () => {
+      // server.close() waits for nothing, and a running job writes into the dir
+      // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+      await settleJobs(bareQueue)
       await app.close()
       if (bareDir)
         await rm(bareDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })

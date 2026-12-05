@@ -9,6 +9,7 @@ import { afterEach, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createServer } from '../../server.js'
 import { sharePathVerdictRefusal } from '../../services/share-path.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * cr3.shares — the share routes' fixes from the 2026-11-14 review, at the
@@ -46,6 +47,9 @@ function start(conf: string, extra: Record<string, unknown> = {}): { s: ReturnTy
 }
 
 afterEach(async () => {
+  // server.close() waits for nothing, and a running job writes into the dir
+  // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+  await settleJobs(server)
   await server?.close()
   server = undefined
   if (dir) {

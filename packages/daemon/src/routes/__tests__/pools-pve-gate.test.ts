@@ -10,6 +10,7 @@ import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createServer } from '../../server.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr.32 — pool export and destroy refuse a PVE pool with 409
@@ -69,6 +70,9 @@ describe('cr.32 — pool export/destroy refuse a PVE pool (409 PVE_MANAGED)', ()
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })

@@ -11,6 +11,7 @@ import { SnapshotSchedule } from '@anas/shared'
 import { currentLane } from '../../executor/deadline.js'
 import { createServer } from '../../server.js'
 import { writeScheduleUnits } from '../../services/snapshot-schedule-units.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr.64b1 — the guard core's second pass, over the REAL routes and the
@@ -100,6 +101,9 @@ describe('cr.64b1 (A) / cr.64b1r — the job door\'s lock recompute: dominance, 
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     unpark()
     await server?.close()
     server = undefined

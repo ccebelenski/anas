@@ -10,6 +10,7 @@ import { afterEach, describe, it } from 'node:test'
 import { mockFixtures } from '../../fixtures/loader.js'
 import { createServer } from '../../server.js'
 import { serveBlankInventoryDisks } from './inventory-stub.js'
+import { settleJobs } from './settle-jobs.js'
 
 // cr.12: the composer refuses disk ids the inventory does not know, so the
 // invented d1/d2 these create pins use are served as blank, available disks.
@@ -385,6 +386,9 @@ describe('change pool mountpoint: PVE-managed pools are hands-off (3.27 / 3.25)'
   let dir: string | undefined
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     delete process.env.ANAS_STORAGE_CFG

@@ -18,6 +18,7 @@ import { createServer, PATH_PARAM_MAX } from '../../server.js'
 import { credsFileName, DISABLED_PLACEHOLDER_DETAIL } from '../../services/mounts.js'
 import { jobRoutes } from '../jobs.js'
 import { mountsRoutes } from '../mounts.js'
+import { settleJobs } from './settle-jobs.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const fixturesDir = join(__dirname, '../../fixtures/mounts')
@@ -111,6 +112,9 @@ describe('mount routes (Epic 18)', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     delete process.env.ANAS_FSTAB_PATH
@@ -1428,6 +1432,9 @@ describe('mount routes — AHR pool persistence is hands-off', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     delete process.env.ANAS_FSTAB_PATH
@@ -1656,6 +1663,9 @@ describe('mount routes — POST /v1/mounts/test reaches the mount stage (seam)',
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(h?.app)
     delete process.env.ANAS_MOUNT_PROBE_RUNTIME_DIR
     await h?.app.close()
     await rm(h!.dir, { recursive: true, force: true })
@@ -1766,6 +1776,9 @@ describe('PUT /v1/mounts — credentials are proven before anything is committed
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(h?.app)
     delete process.env.ANAS_MOUNT_PROBE_RUNTIME_DIR
     await h?.app.close()
     await rm(h!.dir, { recursive: true, force: true })
@@ -1849,6 +1862,9 @@ describe('PUT /v1/mounts — a completed edit means the new options are LIVE (is
   const RO = 'ro,relatime,vers=4.2,hard,proto=tcp,addr=10.0.0.9'
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(h?.app)
     await h?.app.close()
     await rm(h!.dir, { recursive: true, force: true })
     h = undefined
@@ -1974,6 +1990,9 @@ describe('mount mutations act only on what is actually there (ident.4 (e))', () 
   const FUSE_DISK = findmntJson([{ target: CIFS_MP(), source: '/dev/sdb1', fstype: 'fuseblk', options: 'rw,relatime' }])
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(h?.app)
     await h?.app.close()
     await rm(h!.dir, { recursive: true, force: true })
     h = undefined
@@ -2079,6 +2098,9 @@ describe('mount Remove — the credentials file (ident.4 (d))', () => {
   let h: EditHarness | undefined
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(h?.app)
     await h?.app.close()
     await rm(h!.dir, { recursive: true, force: true })
     h = undefined
@@ -2161,6 +2183,9 @@ describe('mount Create — a failed fstab edit leaves no credentials behind (cr.
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await chmod(etcDir, 0o700)
@@ -2279,6 +2304,9 @@ describe('mount Disable / Remove stop an automount line\'s .automount unit (cr.1
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(h?.app)
     await h?.app.close()
     await rm(h!.dir, { recursive: true, force: true })
     h = undefined
@@ -2422,6 +2450,9 @@ describe('own.9 — a failed daemon-reload keeps the written line', () => {
   let h: EditHarness | undefined
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(h?.app)
     await h?.app.close()
     await rm(h!.dir, { recursive: true, force: true })
     h = undefined
@@ -2487,6 +2518,9 @@ describe('own.9 — a refusal after the job unmounted names the unmount', () => 
   let h: EditHarness | undefined
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(h?.app)
     await h?.app.close()
     await rm(h!.dir, { recursive: true, force: true })
     h = undefined
@@ -2554,6 +2588,9 @@ describe('own.9 — a remove whose line is already gone is done', () => {
   let h: EditHarness | undefined
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(h?.app)
     await h?.app.close()
     await rm(h!.dir, { recursive: true, force: true })
     h = undefined

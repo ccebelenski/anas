@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createServer } from '../../server.js'
 import { serveBlankInventoryDisks } from './inventory-stub.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr.52 (review H1 + L4's daemon half): ONE shared `mountTargetRefusal`
@@ -146,6 +147,9 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     delete process.env.ANAS_FSTAB_PATH

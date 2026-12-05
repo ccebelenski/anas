@@ -13,6 +13,7 @@ import { TASK_RUNNER_USER } from '../../runner-poll.js'
 import { createServer } from '../../server.js'
 import { passThroughRealpath } from '../../services/__tests__/cloud-realpath-passthrough.js'
 import { RCLONE, rcloneBaseArgs } from '../../services/rclone-config.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * A READABLE mount table for every cloud test world (the cr3 backup hand-off):
@@ -167,6 +168,9 @@ describe('cr.55 — the cloud doors never hand out a saved remote\'s credential 
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     for (const [k, v] of Object.entries(saved)) {
@@ -401,6 +405,9 @@ describe('cr.55r D1 — the config-dump failure path quotes rclone\'s line only 
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     for (const [k, v] of Object.entries(saved)) {
@@ -515,6 +522,9 @@ remote = s3wrap:
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     for (const [k, v] of Object.entries(saved)) {

@@ -23,6 +23,7 @@ import { SERVED_DEVICE_MISMATCH } from '../../services/iscsi-rules.js'
 import { datasetRoutes } from '../datasets.js'
 import { jobRoutes } from '../jobs.js'
 import { poolRoutes } from '../pools.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * The rest of ANAS knows a LUN is there — story `iscsi.6`, the ROUTE gates.
@@ -256,6 +257,9 @@ describe('iscsi.6 — the rest of ANAS knows a LUN is there (route gates)', () =
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })
@@ -774,6 +778,9 @@ describe('the disclosure — a failed claims read is named at the confirm doors 
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(app)
     await app?.close()
     app = undefined
     await rm(dir, { recursive: true, force: true })

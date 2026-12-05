@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test'
 import { SMB_SHARE_PATH_MSG } from '@anas/shared'
 import { ProdExecutor } from '../../executor/prod.js'
 import { createServer } from '../../server.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr5.sl (operator ruling 2026-11-29): ANAS does not create a share or
@@ -93,6 +94,9 @@ describe('cr5.sl — a share path reached through a symbolic link is refused at 
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })

@@ -10,6 +10,7 @@ import { mockFixtures } from '../../fixtures/loader.js'
 import { createServer } from '../../server.js'
 import { readAhrPools } from '../../services/ahr-topology.js'
 import { sharePathProbeArgs } from '../../services/share-path.js'
+import { settleJobs } from './settle-jobs.js'
 
 const IDENTITY_HEADERS = {
   'x-anas-user': 'root@pam',
@@ -72,6 +73,9 @@ describe('SMB share routes', () => {
   }
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     if (dir) {
@@ -893,6 +897,9 @@ describe('SMB share path vs the PVE footprint (pvepool.1 review fixes)', () => {
   }
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     if (prevCfg === undefined)
@@ -1145,6 +1152,9 @@ describe('SMB share path vs the PVE footprint on the captured ZFS-root node (#85
   }
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     if (prevCfg === undefined)
@@ -1345,6 +1355,9 @@ describe('SMB self-service (smbsvc.1 slice 1)', () => {
   }
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     if (savedEnv.systemd === undefined)

@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { effectiveTaskKind, lunBackupId } from '@anas/shared'
 import { materializeConfigfsManifest } from '../../fixtures/configfs-manifest.js'
 import { createServer } from '../../server.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * backup2.9 — a backup task is FILES or BLOCK. The daemon side of the contract:
@@ -106,6 +107,9 @@ describe('backup task kind (backup2.9) — list read model + the block-id guard'
   }
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     for (const [k, v] of Object.entries(saved)) {

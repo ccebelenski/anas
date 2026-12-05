@@ -24,6 +24,7 @@ import { DiskIdentityCache } from '../../services/disk-identity-cache.js'
 import { renderServiceUnit as renderSnapshotService } from '../../services/snapshot-schedule-units.js'
 import { ahrMutationRoutes, reconcileLunWarnings, rewriteLunWarnings } from '../ahr-mutate.js'
 import { jobRoutes } from '../jobs.js'
+import { settleJobs } from './settle-jobs.js'
 
 /** Where the shipped md/lvm captures live — `mdstat-check.txt` among them. */
 const AHR_FIXTURES = join(fileURLToPath(new URL('.', import.meta.url)), '../../fixtures/ahr')
@@ -68,6 +69,24 @@ async function waitForJob(server: TestServer, id: string): Promise<Job> {
   throw new Error(`Job ${id} did not finish`)
 }
 
+/**
+ * Stand-ins for forever: these tests park a job that never finishes so a
+ * route refuses "already in flight". The release goes on `parked` and the
+ * teardown pulls it BEFORE the settle wait — iscsi-mutate's parked-lock
+ * pattern, in handler form — a stand-in left parked would hang the wait.
+ */
+const parked: { release: () => void }[] = []
+
+/** A job handler that waits until the teardown releases it. */
+function parkForever(): () => Promise<void> {
+  let release!: () => void
+  const untilRelease = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  parked.push({ release })
+  return () => untilRelease
+}
+
 describe('AHR mutation routes — validation & 404s (stock dev mock)', () => {
   let server: ReturnType<typeof createServer>
   let dir: string
@@ -85,6 +104,9 @@ describe('AHR mutation routes — validation & 404s (stock dev mock)', () => {
     server = createServer({ mock: true, logger: false })
   })
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     delete process.env.ANAS_FSTAB_PATH
     delete process.env.ANAS_MDADM_CONF
@@ -446,6 +468,9 @@ describe('POST /v1/ahr — create success path (controlled inventory)', () => {
     server = await buildServer(executor)
   })
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
   })
@@ -822,7 +847,7 @@ describe('POST /v1/ahr/:name/{scrub,repair} — the in-flight exclusion', () => 
 
   /** A job that never finishes — an operation still in flight on the pool. */
   function inFlight(operation: string, name: string): string {
-    return jobQueue.submit(operation, { user: 'u', uid: 0, params: { name } }, async () => new Promise(() => {})).id
+    return jobQueue.submit(operation, { user: 'u', uid: 0, params: { name } }, parkForever()).id
   }
 
   /** A job that is already over — the kind that used to HIDE a running one. */
@@ -864,6 +889,12 @@ describe('POST /v1/ahr/:name/{scrub,repair} — the in-flight exclusion', () => 
     server = app as unknown as TestServer
   })
   afterEach(async () => {
+    // A parked stand-in settles only after its release, so the release comes first.
+    for (const h of parked.splice(0))
+      h.release()
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
   })
@@ -1079,6 +1110,9 @@ describe('POST /v1/ahr/:name/scrub — an OFFLINE pool is refused', () => {
     server = app as unknown as TestServer
   })
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
   })
@@ -1121,7 +1155,7 @@ describe('POST /v1/ahr/:name/parity-rewrite', () => {
 
   /** A job that never finishes — an operation still in flight on the pool. */
   function inFlight(operation: string, name: string): string {
-    return jobQueue.submit(operation, { user: 'u', uid: 0, params: { name } }, async () => new Promise(() => {})).id
+    return jobQueue.submit(operation, { user: 'u', uid: 0, params: { name } }, parkForever()).id
   }
 
   /** The proof: mismatches on r1, a clean checksum pass across the pool. */
@@ -1198,6 +1232,12 @@ describe('POST /v1/ahr/:name/parity-rewrite', () => {
     server = app as unknown as TestServer
   })
   afterEach(async () => {
+    // A parked stand-in settles only after its release, so the release comes first.
+    for (const h of parked.splice(0))
+      h.release()
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     delete process.env.ANAS_SELFHEAL_KERNEL_ROOT
     await server.close()
     await rm(dir, { recursive: true, force: true })
@@ -1436,7 +1476,7 @@ describe('POST /v1/ahr/:name/mirror-reconcile', () => {
   }
 
   function inFlight(operation: string, name: string): string {
-    return jobQueue.submit(operation, { user: 'u', uid: 0, params: { name } }, async () => new Promise(() => {})).id
+    return jobQueue.submit(operation, { user: 'u', uid: 0, params: { name } }, parkForever()).id
   }
 
   /** The proof: disagreeing legs on the RAID1 band r2, a clean checksum pass. */
@@ -1515,6 +1555,12 @@ describe('POST /v1/ahr/:name/mirror-reconcile', () => {
     server = app as unknown as TestServer
   })
   afterEach(async () => {
+    // A parked stand-in settles only after its release, so the release comes first.
+    for (const h of parked.splice(0))
+      h.release()
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     delete process.env.ANAS_SELFHEAL_KERNEL_ROOT
     await server.close()
     await rm(dir, { recursive: true, force: true })
@@ -1740,13 +1786,19 @@ describe('DELETE /v1/ahr/:name — identity doors (ident.3)', () => {
     await writeFile(join(dir, 'fstab'), '# empty\n')
   })
   afterEach(async () => {
+    // The per-test servers close inside the tests, so this teardown has no
+    // server or queue to settle against — what it must not do is leave a
+    // parked stand-in running (the :1795 test parks two): pull the releases,
+    // as every other describe here does.
+    for (const h of parked.splice(0))
+      h.release()
     await rm(dir, { recursive: true, force: true })
   })
 
   it('409 (no confirm code) while ANY ahr.* job is in flight on the pool — `name`- and `pool`-keyed alike', async () => {
     for (const [operation, params] of [['ahr.scrub', { name: 'ahr0' }], ['ahr.spare.add', { pool: 'ahr0', diskId: 'ata-x' }]] as const) {
       const { server, jobQueue } = await build(ahr0World())
-      const running = jobQueue.submit(operation, { user: 'u', uid: 0, params }, async () => new Promise(() => {})).id
+      const running = jobQueue.submit(operation, { user: 'u', uid: 0, params }, parkForever()).id
       const res = await server.inject({ method: 'DELETE', url: '/v1/ahr/ahr0', headers: IDENTITY_HEADERS })
       assert.equal(res.statusCode, 409, res.body)
       assert.equal(res.json().error.code, 'CONFLICT')
@@ -1980,6 +2032,12 @@ describe('cr.24 — AHR destroy names what still references the pool', () => {
     server = createServer({ mock: true, logger: false })
   })
   afterEach(async () => {
+    // A parked stand-in settles only after its release, so the release comes first.
+    for (const h of parked.splice(0))
+      h.release()
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     delete process.env.SMB_CONF_PATH

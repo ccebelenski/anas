@@ -22,6 +22,7 @@ import {
   unreadablePoolMessage,
 } from '../../services/zfs-vdev-remove.js'
 import { servePoolGuardReads } from './pool-guard-reads.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story vdevs.2 — POST /v1/pools/:name/vdevs/remove.
@@ -406,6 +407,9 @@ describe('remove-vdev: a PVE-owned pool is refused', () => {
   let dir: string | undefined
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     delete process.env.ANAS_STORAGE_CFG

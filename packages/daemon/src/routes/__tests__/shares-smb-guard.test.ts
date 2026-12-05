@@ -13,6 +13,7 @@ import { CreateSmbShareRequest } from '@anas/shared'
 import { addShare, removeShare } from '../../parsers/smb-conf.js'
 import { createServer as createDevServer } from '../../server.js'
 import { echoRealPaths } from './real-path-echo.js'
+import { settleJobs } from './settle-jobs.js'
 
 /** cr3.shares H2: the dev server, with `realpath -e` naming each plain test directory as itself. */
 const createServer = (...a: Parameters<typeof createDevServer>): ReturnType<typeof createDevServer> => echoRealPaths(createDevServer(...a))
@@ -114,6 +115,9 @@ describe('cr.43 — SMB share verbs re-gate in the job (ruling (j))', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })

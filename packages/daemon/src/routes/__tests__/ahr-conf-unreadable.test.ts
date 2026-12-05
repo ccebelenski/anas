@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test'
 import { createServer } from '../../server.js'
 import { ahrConfChangeRefusalMessage } from '../../services/ahr-conf-unreadable.js'
 import { echoRealPaths } from './real-path-echo.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * The 2026-11-28 ruling: when mdadm.conf EXISTS but cannot be read, Hybrid
@@ -107,6 +108,9 @@ describe('ahr.ro — an unreadable mdadm.conf makes every AHR change refuse with
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     delete process.env.ANAS_MDADM_CONF

@@ -13,6 +13,7 @@ import { materializeConfigfsManifest } from '../../fixtures/configfs-manifest.js
 import { zfsSnapshotListArgs } from '../../parsers/zfs-list.js'
 import { createServer } from '../../server.js'
 import { TARGETCLI, ZFS, zvolExistsArgs } from '../../services/iscsi-mutate.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr.40 — the iSCSI verbs on the guard (docs/WAVE3-DESIGN.md §2.4, §8.2).
@@ -166,6 +167,9 @@ describe('cr.40 — the iSCSI verbs re-gate in the job (ruling (j))', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })

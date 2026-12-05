@@ -14,6 +14,7 @@ import { parseServiceUnit as parseBackupServiceUnit, writeTaskUnits as writeBack
 import { writeTaskUnits as writeCloudTask } from '../../services/cloud-units.js'
 import { writeTaskUnits as writeReplicationTask } from '../../services/replication-units.js'
 import { writeScheduleUnits } from '../../services/snapshot-schedule-units.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr.41 — the task/schedule/registry verbs on the guard
@@ -166,6 +167,9 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })

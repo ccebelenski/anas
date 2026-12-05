@@ -15,6 +15,7 @@ import { JobQueue } from '../../jobs/queue.js'
 import { parseGroups, parsePasswd } from '../../parsers/getent.js'
 import { ConfirmStore } from '../../safety/confirm.js'
 import { groupRemovedWithUser, shareIdentityRoutes, userdelRemovesUserGroup } from '../share-identity.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr.29d — a user delete never removes a group behind the group-delete
@@ -150,6 +151,9 @@ describe('cr.29d — the group userdel removes with a user', () => {
   const userdelRan = () => executor.calls.some(c => c.command === '/usr/sbin/userdel')
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(queue)
     await app?.close()
     app = undefined
     await rm(tmpDir, { recursive: true, force: true })

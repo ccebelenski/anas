@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { afterEach, describe, it } from 'node:test'
 import { createServer } from '../../server.js'
 import { renderServiceUnit as renderBackupService } from '../../services/backup-units.js'
+import { settleJobs } from './settle-jobs.js'
 
 const IDENTITY_HEADERS = {
   'x-anas-user': 'root@pam',
@@ -409,6 +410,9 @@ describe('cr.24 — export names what still references the pool', () => {
   }
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     clearCfg()

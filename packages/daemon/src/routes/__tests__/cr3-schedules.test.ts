@@ -11,6 +11,7 @@ import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
 import { createServer } from '../../server.js'
 import { renderServiceUnit, renderTimerUnit } from '../../services/snapshot-schedule-units.js'
 import { parseZfsStampSources, parseZfsTreeSnapshots, planZfsSchedulePrune, PVE_OWNED_LEFT } from '../../services/snapshot-schedules.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * cr3 DATASETS-SCHEDULES-H2 (a new schedule with a deleted schedule's id
@@ -81,6 +82,9 @@ describe('cr3 datasets: schedule create over stamped snapshots (H2) and PVE-owne
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     for (const [key, value] of [['ANAS_SYSTEMD_DIR', saved.systemd], ['ANAS_STORAGE_CFG', saved.storage]] as const) {
@@ -220,6 +224,9 @@ describe('cr3 review fold: create order, and an edit that newly excludes stamped
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     for (const [key, value] of [['ANAS_SYSTEMD_DIR', saved.systemd], ['ANAS_STORAGE_CFG', saved.storage]] as const) {
@@ -344,6 +351,9 @@ describe('cr3 second review (5): a fire refused at the route because a read fail
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     if (saved.systemd === undefined)

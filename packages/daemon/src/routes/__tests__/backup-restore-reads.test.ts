@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createServer } from '../../server.js'
 import { CATALOG_SHELL_TIMEOUT_S } from '../../services/backup-catalog.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * The three restore READ endpoints (story backup2.5):
@@ -146,6 +147,9 @@ describe('backup restore reads (story backup2.5)', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     for (const [k, v] of Object.entries(saved)) {

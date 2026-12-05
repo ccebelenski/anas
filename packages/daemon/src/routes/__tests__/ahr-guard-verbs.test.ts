@@ -20,6 +20,7 @@ import {
   AHR_MOUNTPOINT_PRESENTATION_ONLY,
   AHR_REMOUNT_PRESENTATION_ONLY,
 } from '../ahr-mutate.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr.38 session A — the SHORT AHR verbs on the guard (WAVE3-DESIGN §2.3,
@@ -170,6 +171,9 @@ describe('cr.38 — the short AHR verbs re-gate in the job (ruling (j))', () => 
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })

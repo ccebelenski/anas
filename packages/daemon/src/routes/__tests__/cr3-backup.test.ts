@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import { createServer } from '../../server.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * cr3.backup — the route-level pins of the 2026-11-14 review's backup
@@ -82,6 +83,9 @@ describe('cr3.backup routes', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     for (const [k, v] of Object.entries(saved)) {

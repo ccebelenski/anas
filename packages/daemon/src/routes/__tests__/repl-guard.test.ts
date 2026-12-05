@@ -14,6 +14,7 @@ import { heldCountListArgs, LEGACY_REPLICATION_HOLD_TAG, REPLICA_HELD_SNAPSHOT_C
 import { renderServiceUnit } from '../../services/replication-units.js'
 import { destroyZfsSnapshotArgs } from '../../services/zfs-snapshot.js'
 import { DATASET_SET_PRESENTATION_ONLY, replicaTargetConfirm } from '../datasets.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story repl.guard — three operator rulings of 2026-11-15, each at ONE door.
@@ -116,6 +117,9 @@ describe('repl.guard', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })

@@ -11,6 +11,7 @@ import { renderServiceUnit as renderBackupService } from '../../services/backup-
 import { renderServiceUnit as renderCloudService } from '../../services/cloud-units.js'
 import { renderServiceUnit as renderReplicationService } from '../../services/replication-units.js'
 import { renderServiceUnit as renderSnapshotService } from '../../services/snapshot-schedule-units.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr5.dr — the dataset destroy confirm names EVERYTHING that references
@@ -129,6 +130,9 @@ function applyCfg(f: Fixtures, smbConfPath = f.smbConfPath): void {
 let server: ReturnType<typeof createServer> | undefined
 
 afterEach(async () => {
+  // server.close() waits for nothing, and a running job writes into the dir
+  // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+  await settleJobs(server)
   await server?.close()
   server = undefined
   for (const f of live.splice(0))

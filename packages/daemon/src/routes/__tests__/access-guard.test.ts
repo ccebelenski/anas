@@ -13,6 +13,7 @@ import { currentLane } from '../../executor/deadline.js'
 import { createServer as createDevServer } from '../../server.js'
 import { SET_ACCESS_PRESENTATION_ONLY } from '../../services/access.js'
 import { echoRealPaths } from './real-path-echo.js'
+import { settleJobs } from './settle-jobs.js'
 
 /** cr3.shares H2: the dev server, with `realpath -e` naming each plain test directory as itself. */
 const createServer = (...a: Parameters<typeof createDevServer>): ReturnType<typeof createDevServer> => echoRealPaths(createDevServer(...a))
@@ -104,7 +105,11 @@ describe('cr.37 — fs.setAccess binds its plan and the ACL revision (ruling (j)
   })
 
   afterEach(async () => {
+    // The parked body settles only after its release, so the release comes
+    // first; then the shared wait — server.close() waits for nothing, and a
+    // running job writes into the dir this teardown removes (settle-jobs.ts).
     unpark()
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })

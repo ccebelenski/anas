@@ -13,6 +13,7 @@ import { materializeConfigfsManifest } from '../../fixtures/configfs-manifest.js
 import { mountClaim } from '../../safety/guard.js'
 import { createServer } from '../../server.js'
 import { CATALOG_PREFLIGHT_TIMEOUT_S } from '../../services/backup-catalog.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * `POST /v1/backup/restore` with `kind: 'files'` — story backup2.6.
@@ -194,6 +195,9 @@ describe('POST /v1/backup/restore — kind: files (story backup2.6)', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     for (const [k, v] of Object.entries(saved)) {

@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test'
 import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
 import { createServer } from '../../server.js'
 import { parseServiceUnit } from '../../services/snapshot-schedule-units.js'
+import { settleJobs } from './settle-jobs.js'
 
 const CAT = '/usr/bin/cat'
 const ZPOOL = '/usr/sbin/zpool'
@@ -101,6 +102,9 @@ describe('snapshot schedule routes (Epic 17.3/17.4)', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     if (prevEnv === undefined)

@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createServer } from '../../server.js'
 import { credsFilePath } from '../../services/mounts.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr.52s-c (a): the remote-mount CREATE job creates its mountpoint
@@ -132,6 +133,9 @@ describe('cr.52s-c (a) — the create job pins its parent, mounts before the lin
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     delete process.env.ANAS_FSTAB_PATH

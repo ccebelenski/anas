@@ -17,6 +17,7 @@ import { createAccessService, PINNED_DIR, sharePrincipals } from '../../services
 import { sharePathProbeArgs } from '../../services/share-path.js'
 import { grantRelevantChange } from '../shares-smb.js'
 import { echoRealPaths, pinnedPaths, walkRuns } from './real-path-echo.js'
+import { settleJobs } from './settle-jobs.js'
 
 /** cr3.shares H2: the dev server, with `realpath -e` naming each plain test directory as itself. */
 const createServer = (...a: Parameters<typeof createDevServer>): ReturnType<typeof createDevServer> => echoRealPaths(createDevServer(...a))
@@ -110,6 +111,9 @@ describe('access.1 — the share-path grant', () => {
   const savedStorage = process.env.ANAS_STORAGE_CFG
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     if (dir)

@@ -13,6 +13,7 @@ import { createServer } from '../../server.js'
 import { destinationChanges } from '../../services/cloud-retarget.js'
 import { classifyOptionValue, RCLONE, rcloneBaseArgs, readConfig, remoteSecretValues, trimProviders } from '../../services/rclone-config.js'
 import { maskSecretValues } from '../../services/secret-argv.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * cr3, third review: the redaction VIEW is an ALLOW-LIST (classifyOptionValue).
@@ -176,6 +177,9 @@ describe('cr3 third review: the reviewer\'s 47 + 6 values at every Sys.Audit exi
   })
 
   after(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this hook removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     if (saved === undefined)
       delete process.env.ANAS_RCLONE_CONFIG

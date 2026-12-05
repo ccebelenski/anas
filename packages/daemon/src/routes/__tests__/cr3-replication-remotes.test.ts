@@ -14,6 +14,7 @@ import { createServer } from '../../server.js'
 import { fingerprintFromBlob, pinHostKey } from '../../services/replication-remotes.js'
 import { buildSshArgv, resolvedRemoteFields } from '../../services/replication-transport.js'
 import { renderServiceUnit } from '../../services/replication-units.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * cr3 (the 2026-11-14 review, area `replication`): the remotes doors.
@@ -94,6 +95,9 @@ describe('cr3 replication remotes', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     for (const [k, v] of Object.entries(saved)) {

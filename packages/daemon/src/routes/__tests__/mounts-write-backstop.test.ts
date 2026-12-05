@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url'
 import { disableMount, linesFor } from '../../parsers/fstab.js'
 import { createServer } from '../../server.js'
 import { withFileLock } from '../../services/file-lock.js'
+import { settleJobs } from './settle-jobs.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const IDENTITY_HEADERS = {
@@ -55,6 +56,9 @@ describe('the write-time duplicate backstop, reached with a second line added af
   let dir: string
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     delete process.env.ANAS_FSTAB_PATH

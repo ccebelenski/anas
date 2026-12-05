@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createServer } from '../../server.js'
 import { serveBlankInventoryDisks } from './inventory-stub.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr.60 (review L26) over the REAL routes and the fake executor: the
@@ -99,6 +100,9 @@ describe('cr.60 — the mount-family findmnt readers (review L26) and the strict
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     delete process.env.ANAS_FSTAB_PATH

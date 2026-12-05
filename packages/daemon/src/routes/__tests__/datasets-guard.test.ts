@@ -15,6 +15,7 @@ import { createServer } from '../../server.js'
 import { replicationHoldTag } from '../../services/replication-holds.js'
 import { renderServiceUnit } from '../../services/replication-units.js'
 import { DATASET_DESTROY_PRESENTATION_ONLY, SNAPSHOT_ROLLBACK_PRESENTATION_ONLY } from '../datasets.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr.37 — the ZFS dataset and snapshot verbs on the guard
@@ -156,6 +157,9 @@ describe('cr.37 — dataset and snapshot verbs re-gate in the job (ruling (j))',
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })

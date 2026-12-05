@@ -12,6 +12,7 @@ import { createServer } from '../../server.js'
 import { buildSshArgv, resolvedRemoteFields } from '../../services/replication-transport.js'
 import { parseServiceUnit } from '../../services/replication-units.js'
 import { zfsTreeListArgs } from '../../services/zfs-snapshot.js'
+import { settleJobs } from './settle-jobs.js'
 
 const ZPOOL = '/usr/sbin/zpool'
 const ZFS = '/usr/sbin/zfs'
@@ -79,6 +80,9 @@ describe('replication task routes (Epic 5.5.3)', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     if (prevEnv === undefined)
@@ -485,6 +489,9 @@ describe('replication task routes — NON-LOCAL targets (issue #46)', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     for (const [k, v] of Object.entries(saved)) {
@@ -673,6 +680,9 @@ describe('replication task routes — RECURSIVE tasks (rrep.2, #84)', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     for (const [k, v] of Object.entries(saved)) {

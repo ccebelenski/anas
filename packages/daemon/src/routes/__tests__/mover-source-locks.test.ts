@@ -22,6 +22,7 @@ import { AHR_FINDMNT_ARGS } from '../../services/ahr-topology.js'
 import { writeTaskUnits as writeBackupTask } from '../../services/backup-units.js'
 import { writeTaskUnits as writeCloudTask } from '../../services/cloud-units.js'
 import { writeScheduleUnits } from '../../services/snapshot-schedule-units.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr.33b DD1 — data movers hold SHARED claims on their source for the
@@ -201,7 +202,11 @@ describe('cr.33b — a data mover holds its source; a destroy, rename or rollbac
   })
 
   afterEach(async () => {
+    // The parked body settles only after its release, so the release comes
+    // first; then the shared wait — server.close() waits for nothing, and a
+    // running job writes into the dir this teardown removes (settle-jobs.ts).
     unpark()
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })

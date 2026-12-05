@@ -14,6 +14,7 @@ import { MockExecutor } from '../../executor/mock.js'
 import { JobQueue } from '../../jobs/queue.js'
 import { ConfirmStore } from '../../safety/confirm.js'
 import { shareIdentityRoutes } from '../share-identity.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr.58 — the 2026-10-16 review's M4, M5, L1 and L2
@@ -153,6 +154,9 @@ describe('cr.58 — identity gates and jobs read strictly; a members edit gates 
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(queue)
     await app?.close()
     app = undefined
     await rm(dir, { recursive: true, force: true })

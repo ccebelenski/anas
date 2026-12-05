@@ -25,6 +25,7 @@ import { ahrCacheRoutes } from '../ahr-cache.js'
 import { ahrMutationRoutes } from '../ahr-mutate.js'
 import { collectDisks } from '../disks.js'
 import { jobRoutes } from '../jobs.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * AHR read-cache routes (story ahrcache.1, AHR-DESIGN §13/§4) over a synthetic
@@ -354,6 +355,24 @@ async function waitForJob(jobQueue: JobQueue, id: string): Promise<Job> {
   throw new Error(`job ${id} did not finish`)
 }
 
+/**
+ * Stand-ins for forever: these tests park a job that never finishes so a
+ * route refuses "already in flight". The release goes on `parked` and the
+ * teardown pulls it BEFORE the settle wait — iscsi-mutate's parked-lock
+ * pattern, in handler form — a stand-in left parked would hang the wait.
+ */
+const parked: { release: () => void }[] = []
+
+/** A job handler that waits until the teardown releases it. */
+function parkForever(): () => Promise<void> {
+  let release!: () => void
+  const untilRelease = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  parked.push({ release })
+  return () => untilRelease
+}
+
 describe('AHR read-cache routes (story ahrcache.1)', () => {
   let dir: string
   let executor: MockExecutor
@@ -408,6 +427,12 @@ describe('AHR read-cache routes (story ahrcache.1)', () => {
     dir = await mkdtemp(join(tmpdir(), 'anas-ahr-cache-routes-'))
   })
   afterEach(async () => {
+    // A parked stand-in settles only after its release, so the release comes first.
+    for (const h of parked.splice(0))
+      h.release()
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     await rm(dir, { recursive: true, force: true })
   })
@@ -663,7 +688,7 @@ describe('AHR read-cache routes (story ahrcache.1)', () => {
       jobQueue.submit(
         'ahr.cache.attach',
         { user: 'root@pam', uid: 0, requestId: randomUUID(), params: { pool: 'tank' } },
-        async () => new Promise(() => {}),
+        parkForever(),
       )
       const res = await server.inject({ method: 'POST', url: '/v1/ahr/tank/cache', headers: IDENTITY_HEADERS, payload: { disks: [C] } })
       assert.equal(res.statusCode, 409)
@@ -808,7 +833,7 @@ describe('AHR read-cache routes (story ahrcache.1)', () => {
       jobQueue.submit(
         'ahr.cache.detach',
         { user: 'root@pam', uid: 0, requestId: randomUUID(), params: { pool: 'tank' } },
-        async () => new Promise(() => {}),
+        parkForever(),
       )
       const res = await server.inject({ method: 'DELETE', url: '/v1/ahr/tank/cache', headers: IDENTITY_HEADERS })
       assert.equal(res.statusCode, 409)
@@ -899,6 +924,12 @@ describe('cr.38 — the AHR cache verbs re-gate in the job (ruling (j))', () => 
     pvsBroken = false
   })
   afterEach(async () => {
+    // A parked stand-in settles only after its release, so the release comes first.
+    for (const h of parked.splice(0))
+      h.release()
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     await rm(dir, { recursive: true, force: true })
   })
@@ -931,6 +962,11 @@ describe('cr.38 — the AHR cache verbs re-gate in the job (ruling (j))', () => 
     const held = new Promise<void>((resolve) => {
       release = resolve
     })
+    // The release is registered BEFORE the slots are taken and before any
+    // assertion: a red test that throws below — even at the 202 check — still
+    // leaves the teardown a handle on the slots, so its settle wait ends in
+    // seconds, not at the full bound.
+    parked.push({ release })
     for (let i = 0; i < 4; i++)
       jobQueue.submit('test.hold', { user: 'test', uid: 0 }, () => held)
     const res = await server.inject({ method, url, headers: IDENTITY_HEADERS, ...(payload ? { payload } : {}) })

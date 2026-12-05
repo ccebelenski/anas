@@ -12,6 +12,7 @@ import { materializeConfigfsManifest } from '../../fixtures/configfs-manifest.js
 import { mockFixtures } from '../../fixtures/loader.js'
 import { LSBLK_ARGS } from '../../parsers/lsblk.js'
 import { createServer } from '../../server.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * D4 — the ZFS pool composer reads the disk inventory, like the AHR composer
@@ -117,6 +118,9 @@ describe('D4 — the ZFS pool composer refuses non-composable disks', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })

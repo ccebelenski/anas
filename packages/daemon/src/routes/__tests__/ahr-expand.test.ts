@@ -26,6 +26,7 @@ import {
   AHR_REPLACE_PRESENTATION_ONLY,
   ahrExpansionRoutes,
 } from '../ahr-expand.js'
+import { settleJobs } from './settle-jobs.js'
 
 const GIB = 1024 ** 3
 const MIB = 1024 ** 2
@@ -387,6 +388,9 @@ describe('AHR expansion routes (Epic 11.6)', () => {
     dir = await mkdtemp(join(tmpdir(), 'anas-ahr-routes-'))
   })
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(jobQueue)
     await server?.close()
     await rm(dir, { recursive: true, force: true })
   })
@@ -1157,6 +1161,9 @@ describe('cr.38 — abandon re-checks the intent in the job (ruling (j))', () =>
     await server.register(ahrExpansionRoutes, { prefix: '/v1', executor, jobQueue, confirmStore: new ConfirmStore(), diskIdentityCache: new DiskIdentityCache(executor), intentDir: dir })
   })
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(jobQueue)
     await server?.close()
     await rm(dir, { recursive: true, force: true })
   })
@@ -1250,6 +1257,9 @@ describe('cr.38 session B — expand, resume, replace and readd re-gate in the j
     await server.register(ahrExpansionRoutes, { prefix: '/v1', executor, jobQueue, confirmStore: new ConfirmStore(), diskIdentityCache: new DiskIdentityCache(executor), intentDir: dir })
   })
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(jobQueue)
     await server?.close()
     await rm(dir, { recursive: true, force: true })
   })
@@ -1501,6 +1511,9 @@ describe('cr.63 L21 — the expand, replace and resume confirms are bound', () =
     await server.register(ahrExpansionRoutes, { prefix: '/v1', executor, jobQueue, confirmStore: new ConfirmStore(), diskIdentityCache: new DiskIdentityCache(executor), intentDir: dir })
   })
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(jobQueue)
     await server?.close()
     await rm(dir, { recursive: true, force: true })
   })
@@ -1694,6 +1707,9 @@ describe('cr5.rp — Abandon of a replace whose incoming disk failed', () => {
     process.env.ANAS_SELFHEAL_KERNEL_ROOT = sys
   })
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(jobQueue)
     await server?.close()
     delete process.env.ANAS_SELFHEAL_KERNEL_ROOT
     await rm(dir, { recursive: true, force: true })

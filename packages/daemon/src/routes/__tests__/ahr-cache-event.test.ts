@@ -20,6 +20,7 @@ import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS } from '../../services/ahr-topology.js
 import { DiskIdentityCache } from '../../services/disk-identity-cache.js'
 import { ahrCacheRoutes } from '../ahr-cache.js'
 import { jobRoutes } from '../jobs.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * The udev auto-uncache rung — `POST /v1/ahr/:name/cache/event` (story
@@ -346,6 +347,9 @@ describe('AHR cache removal event (ahrcache.1 slice 2)', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     await rm(dir, { recursive: true, force: true })
   })
@@ -633,6 +637,9 @@ describe('the udev rung — the IDLE pull (ahrcache.1 review)', () => {
     dir = await mkdtemp(join(tmpdir(), 'anas-cache-event-idle-'))
   })
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     await rm(dir, { recursive: true, force: true })
   })

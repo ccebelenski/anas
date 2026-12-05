@@ -22,6 +22,7 @@ import { PREVIEW_TIMEOUT_S } from '../../services/cloud-preview.js'
 import { RCLONE, rcloneBaseArgs } from '../../services/rclone-config.js'
 import { PROBE_TIMEOUT_S } from '../../services/rclone-probe.js'
 import { RCLONE_NOT_INSTALLED, UNSAVED_TEST_OPERATION } from '../cloud.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * A READABLE mount table for every cloud test world (the cr3 backup hand-off):
@@ -240,6 +241,9 @@ describe('cr.48 the cloud reads as jobs (preview, remote test)', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     for (const m of marks.splice(0))
       reap(m)
     await server.close()
@@ -448,6 +452,9 @@ describe('cr.48 the PBS catalog listing as a job', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     for (const m of marks.splice(0))
       reap(m)
     await server.close()

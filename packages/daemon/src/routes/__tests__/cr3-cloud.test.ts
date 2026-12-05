@@ -17,6 +17,7 @@ import { createServer } from '../../server.js'
 import { passThroughRealpath } from '../../services/__tests__/cloud-realpath-passthrough.js'
 import { HIDDEN_VALUE, RCLONE, rcloneBaseArgs } from '../../services/rclone-config.js'
 import { cloudRoutes } from '../cloud.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * A READABLE mount table for every cloud test world (the cr3 backup hand-off):
@@ -123,6 +124,9 @@ describe('cr3 cloud routes', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     if (savedEnv === undefined)
       delete process.env.ANAS_RCLONE_CONFIG
@@ -619,6 +623,9 @@ describe('cr3 cloud task routes', () => {
   }
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     for (const [k, v] of Object.entries(saved)) {
@@ -885,6 +892,9 @@ describe('cr3 CLOUD-L9: a remote DELETE removes only the remote the route read',
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(queue)
     await app.close()
     await rm(bareDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })

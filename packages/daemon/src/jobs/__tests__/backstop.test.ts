@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { forbiddenMessage } from '@anas/shared'
+import { settleJobs } from '../../routes/__tests__/settle-jobs.js'
 import { requireIdentity } from '../../routes/identity.js'
 import { identityHeaders, socketRequester, TASK_RUNNER_USER } from '../../runner-poll.js'
 import { createServer } from '../../server.js'
@@ -396,6 +397,9 @@ describe('cr.28 internal submitters keep working', () => {
     })
 
     afterEach(async () => {
+      // server.close() waits for nothing, and a running job writes into the dir
+      // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+      await settleJobs(queueOf(server))
       await server.close()
       rmSync(dir, { recursive: true, force: true })
     })

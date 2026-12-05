@@ -16,6 +16,7 @@ import { createServer as createDevServer } from '../../server.js'
 import { PINNED_DIR } from '../../services/access.js'
 import { AHR_FINDMNT_ARGS } from '../../services/ahr-topology.js'
 import { echoRealPaths, pinnedPaths, walkRuns } from './real-path-echo.js'
+import { settleJobs } from './settle-jobs.js'
 
 /** cr3.shares H2: the dev server, with `realpath -e` naming each plain test directory as itself. */
 const createServer = (...a: Parameters<typeof createDevServer>): ReturnType<typeof createDevServer> => echoRealPaths(createDevServer(...a))
@@ -141,6 +142,9 @@ describe('access.2 — AHR permissions editor (GET/PUT /v1/ahr/:name/access)', (
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })

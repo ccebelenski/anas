@@ -11,6 +11,7 @@ import { mockFixtures } from '../../fixtures/loader.js'
 import { createServer } from '../../server.js'
 import { serveBlankInventoryDisks } from './inventory-stub.js'
 import { servePoolGuardReads } from './pool-guard-reads.js'
+import { settleJobs } from './settle-jobs.js'
 
 const IDENTITY_HEADERS = {
   'x-anas-user': 'root@pam',
@@ -361,6 +362,9 @@ describe('add-vdev: a PVE-owned pool is refused', () => {
   let dir: string | undefined
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     delete process.env.ANAS_STORAGE_CFG

@@ -17,6 +17,7 @@ import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
 import { createServer } from '../../server.js'
 import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS } from '../../services/ahr-topology.js'
 import { scrubRoutes } from '../scrub.js'
+import { settleJobs } from './settle-jobs.js'
 
 const ZPOOL = '/usr/sbin/zpool'
 const ZFS = '/usr/sbin/zfs'
@@ -383,6 +384,9 @@ describe('periodic scrub routes — AHR node-level anas-scrub timer (selfheal.4)
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     if (prevEnv === undefined)
       delete process.env.ANAS_SYSTEMD_DIR

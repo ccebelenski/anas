@@ -16,6 +16,7 @@ import { replicationHoldTag } from '../../services/replication-holds.js'
 import { buildReplicationNotifyBody } from '../../services/replication-notify.js'
 import { buildSshArgv, resolvedRemoteFields } from '../../services/replication-transport.js'
 import { zfsTreeListArgs } from '../../services/zfs-snapshot.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story rrep.1b (#84), the recursive RUN, end to end on the captured
@@ -181,6 +182,9 @@ describe('recursive replication run (rrep.1b): the captured before-state', () =>
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     for (const [k, v] of Object.entries(saved)) {

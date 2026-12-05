@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import { createServer } from '../../server.js'
+import { settleJobs } from './settle-jobs.js'
 
 const IDENTITY_HEADERS = {
   'x-anas-user': 'root@pam',
@@ -119,6 +120,9 @@ describe('pool-root PVE ownership on Pool payloads (pvepool.1 review fix 3)', ()
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })

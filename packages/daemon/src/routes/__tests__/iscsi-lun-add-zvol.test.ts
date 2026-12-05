@@ -11,6 +11,7 @@ import { materializeConfigfsManifest } from '../../fixtures/configfs-manifest.js
 import { zfsSnapshotListArgs } from '../../parsers/zfs-list.js'
 import { createServer } from '../../server.js'
 import { TARGETCLI, ZFS, zvolExistsArgs } from '../../services/iscsi-mutate.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * cr.64cr — the zvol-existence gate of the LUN add, over the REAL route and
@@ -66,6 +67,9 @@ describe('cr.64cr — the LUN add proves its zvol BEFORE the backstore undo (rou
     for (const k of ENV_KEYS) savedEnv[k] = process.env[k]
   })
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })

@@ -17,6 +17,7 @@ import { ConfirmStore } from '../../safety/confirm.js'
 import { createServer } from '../../server.js'
 import { buildBaseInventory } from '../../services/mounts.js'
 import { mountsRoutes } from '../mounts.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * cr3.mounts — the remote-mounts findings of the 2026-11-14 review
@@ -83,6 +84,9 @@ describe('cr3.mounts — remote-mount findings at the route', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })
@@ -1474,6 +1478,7 @@ describe('MOUNTS-L9 — Test from Edit of a credentialed CIFS mount uses the lin
   let dir = ''
   let app: ReturnType<typeof Fastify> | undefined
   let executor: MockExecutor
+  let queue: JobQueue
   const savedRuntime = process.env.ANAS_MOUNT_PROBE_RUNTIME_DIR
 
   async function start(fstab: string): Promise<void> {
@@ -1484,10 +1489,11 @@ describe('MOUNTS-L9 — Test from Edit of a credentialed CIFS mount uses the lin
     executor.addFixture({ command: '/usr/bin/timeout', result: { stdout: '', stderr: '', exitCode: 0 } })
     executor.addFixture({ command: UMOUNT, result: { stdout: '', stderr: '', exitCode: 0 } })
     app = Fastify({ logger: false })
+    queue = new JobQueue()
     await app.register(mountsRoutes, {
       prefix: '/v1',
       executor,
-      jobQueue: new JobQueue(),
+      jobQueue: queue,
       confirmStore: new ConfirmStore(),
       fstabPath: join(dir, 'fstab'),
       credsDir: join(dir, 'creds'),
@@ -1497,6 +1503,10 @@ describe('MOUNTS-L9 — Test from Edit of a credentialed CIFS mount uses the lin
   }
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it. This bare
+    // app does not serve /v1/jobs, so the wait asks its queue (settle-jobs.ts).
+    await settleJobs(queue)
     await app?.close()
     app = undefined
     if (savedRuntime === undefined)

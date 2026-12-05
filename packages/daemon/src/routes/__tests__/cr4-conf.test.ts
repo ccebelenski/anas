@@ -21,6 +21,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { disableMount } from '../../parsers/fstab.js'
 import { createServer } from '../../server.js'
+import { settleJobs } from './settle-jobs.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
@@ -102,6 +103,9 @@ describe('nfs exports: a path on two lines (cr4.conf D-2)', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     delete process.env.ANAS_EXPORTS_PATH
@@ -262,6 +266,9 @@ describe('mounts: a mountpoint on two fstab lines (cr4.conf D-21)', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     delete process.env.ANAS_FSTAB_PATH

@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { zfsListArgs, zfsSweepSnapshotListArgs } from '../../parsers/zfs-list.js'
 import { createServer } from '../../server.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr.47e — the recursive dataset destroy's HOLD gate (routes/datasets.ts
@@ -96,6 +97,9 @@ describe('cr.47e — a recursive dataset destroy is refused over a held snapshot
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })

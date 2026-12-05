@@ -13,6 +13,7 @@ import { TASK_RUNNER_USER } from '../../runner-poll.js'
 import { createServer } from '../../server.js'
 import { isoWeekParity } from '../../services/backup-cadence.js'
 import { buildBackupNotifyBody } from '../../services/backup-notify.js'
+import { settleJobs } from './settle-jobs.js'
 
 /** A real `pbs` stanza (ground truth 16.8) — a password-auth PVE-defined repo. */
 const PVE_STORAGE_CFG = [
@@ -116,6 +117,9 @@ describe('backup routes (Epic 16)', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     for (const [k, v] of Object.entries(saved)) {

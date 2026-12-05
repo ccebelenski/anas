@@ -12,6 +12,7 @@ import { createServer } from '../../server.js'
 import { fingerprintFromBlob } from '../../services/replication-remotes.js'
 import { buildSshArgv, resolvedRemoteFields } from '../../services/replication-transport.js'
 import { renderServiceUnit } from '../../services/replication-units.js'
+import { settleJobs } from './settle-jobs.js'
 
 const SSH = '/usr/bin/ssh'
 const SSH_KEYSCAN = '/usr/bin/ssh-keyscan'
@@ -83,6 +84,9 @@ describe('replication remotes routes (Epic 5.5.2)', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     for (const [k, v] of Object.entries(saved)) {

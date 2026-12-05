@@ -14,6 +14,7 @@ import { materializeConfigfsManifest } from '../../fixtures/configfs-manifest.js
 import { zfsListArgs, zfsSnapshotListArgs } from '../../parsers/zfs-list.js'
 import { createServer } from '../../server.js'
 import { TARGETCLI, ZFS, zvolExistsArgs } from '../../services/iscsi-mutate.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr.63 (review L17, WAVE3-DESIGN §4.2) — a LUN verb holds its BACKING's
@@ -136,6 +137,9 @@ describe('cr.63 L17 — a LUN verb and a dataset verb on the same backing serial
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })

@@ -15,6 +15,7 @@ import { MockExecutor } from '../../executor/mock.js'
 import { JobQueue } from '../../jobs/queue.js'
 import { ConfirmStore } from '../../safety/confirm.js'
 import { GROUP_CREATE_PRESENTATION_ONLY, shareIdentityRoutes, USER_CREATE_PRESENTATION_ONLY } from '../share-identity.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr.29 (ruled 2026-10-15): create user / create group pass an explicit
@@ -172,6 +173,9 @@ describe('cr.29 — create passes an explicit uid / gid', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(queue)
     await app?.close()
     app = undefined
     await rm(dir, { recursive: true, force: true })

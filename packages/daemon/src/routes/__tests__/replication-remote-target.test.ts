@@ -12,6 +12,7 @@ import { zfsListArgs, zfsSnapshotDetailArgs } from '../../parsers/zfs-list.js'
 import { createServer } from '../../server.js'
 import { replicationHoldTag } from '../../services/replication-holds.js'
 import { buildSshArgv, resolvedRemoteFields } from '../../services/replication-transport.js'
+import { settleJobs } from './settle-jobs.js'
 
 const ZFS = '/usr/sbin/zfs'
 
@@ -114,6 +115,9 @@ describe('replication to a REMOTE target (Epic 5.5.2)', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     for (const [k, v] of Object.entries(saved)) {

@@ -30,6 +30,7 @@ import {
   repairFindmntArgs,
 } from '../ahr-mutate.js'
 import { jobRoutes } from '../jobs.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr.38 session B — the LONG AHR verbs on the guard: scrub, repair,
@@ -240,6 +241,9 @@ describe('cr.38 session B — scrub, repair, parity rewrite and mirror reconcile
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     delete process.env.ANAS_SELFHEAL_KERNEL_ROOT
     await server?.close()
     await rm(dir, { recursive: true, force: true })

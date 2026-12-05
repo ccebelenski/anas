@@ -13,6 +13,7 @@ import { mockFixtures } from '../../fixtures/loader.js'
 import { createServer } from '../../server.js'
 import { POOL_CREATE_PRESENTATION_ONLY, POOL_IMPORT_PRESENTATION_ONLY, POOL_MOUNTPOINT_PRESENTATION_ONLY, POOL_UPGRADE_PRESENTATION_ONLY } from '../pools.js'
 import { capturedPoolGet } from './pool-guard-reads.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr.36 — the remaining ZFS pool verbs on the guard (docs/WAVE3-DESIGN.md
@@ -179,6 +180,9 @@ describe('cr.36 — the pool verbs re-gate in the job (ruling (j))', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })

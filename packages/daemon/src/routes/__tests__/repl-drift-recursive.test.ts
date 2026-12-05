@@ -11,6 +11,7 @@ import { zfsListArgs } from '../../parsers/zfs-list.js'
 import { zfsTreeGetArgs, zfsTreeSnapshotsArgs } from '../../parsers/zfs-tree.js'
 import { createServer } from '../../server.js'
 import { zfsTreeListArgs } from '../../services/zfs-snapshot.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * repl.drift, the recursive run: every copy is judged against its own base
@@ -108,6 +109,9 @@ describe('repl.drift — recursive runs', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     for (const [k, v] of Object.entries(saved)) {

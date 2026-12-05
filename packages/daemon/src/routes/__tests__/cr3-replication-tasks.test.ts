@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import { createServer } from '../../server.js'
 import { parseServiceUnit } from '../../services/replication-units.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * cr3 (the EPICS candidate recorded at rrep.2, now built): a replication task
@@ -79,6 +80,9 @@ describe('cr3 — a replication task PUT keeps what the body omits', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await rm(dir, { recursive: true, force: true })
     if (prevEnv === undefined)

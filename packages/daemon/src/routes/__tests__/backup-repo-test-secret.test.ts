@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test'
 import { createServer as createTlsServer } from 'node:tls'
 import { createServer } from '../../server.js'
 import { fetchServerFingerprint } from '../../services/backup-runner.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * POST /backup/repos/test — the STORED-SECRET branch (issue #41).
@@ -170,6 +171,9 @@ describe('POST /backup/repos/test — stored-secret fallback (#41)', () => {
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server.close()
     await new Promise<void>(resolve => tls.close(() => resolve()))
     await rm(dir, { recursive: true, force: true })

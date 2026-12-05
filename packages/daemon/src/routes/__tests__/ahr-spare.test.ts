@@ -19,6 +19,7 @@ import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS } from '../../services/ahr-topology.js
 import { DiskIdentityCache } from '../../services/disk-identity-cache.js'
 import { AHR_SPARE_ADD_PRESENTATION_ONLY, AHR_SPARE_REMOVE_PRESENTATION_ONLY, ahrSpareRoutes } from '../ahr-spare.js'
 import { jobRoutes } from '../jobs.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * AHR hot-spare routes (story 11.11, AHR-DESIGN §11/§4) — the same GiB-aligned
@@ -264,6 +265,9 @@ describe('AHR hot-spare routes (story 11.11)', () => {
     dir = await mkdtemp(join(tmpdir(), 'anas-ahr-spare-routes-'))
   })
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(jobQueue)
     await server?.close()
     await rm(dir, { recursive: true, force: true })
   })
@@ -471,6 +475,9 @@ describe('cr.38 — the AHR spare verbs re-gate in the job (ruling (j))', () => 
     dir = await mkdtemp(join(tmpdir(), 'anas-cr38-spare-'))
   })
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(jobQueue)
     await server?.close()
     await rm(dir, { recursive: true, force: true })
   })

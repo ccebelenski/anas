@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { materializeConfigfsManifest } from '../../fixtures/configfs-manifest.js'
 import { createServer } from '../../server.js'
 import { POOL_DESTROY_PRESENTATION_ONLY, POOL_EXPORT_PRESENTATION_ONLY } from '../pools.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * Story cr.32 — pool export and destroy on the guard (docs/WAVE3-DESIGN.md
@@ -135,6 +136,9 @@ describe('cr.32 — pool export and destroy re-gate in the job (ruling (j))', ()
   })
 
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(server)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })

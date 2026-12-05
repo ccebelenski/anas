@@ -20,6 +20,7 @@ import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS } from '../../services/ahr-topology.js
 import { DiskIdentityCache } from '../../services/disk-identity-cache.js'
 import { ahrMutationRoutes } from '../ahr-mutate.js'
 import { ahrSnapshotRoutes } from '../ahr-snapshots.js'
+import { settleJobs } from './settle-jobs.js'
 
 /**
  * cr.38r — the LIO-unreadable disclosure on the LAST three AHR verbs that did
@@ -267,6 +268,9 @@ describe('cr.38r — the lio-unreadable advisory on AHR mountpoint, remount and 
     await mkdir(MOVE_BASE, { recursive: true })
   })
   afterEach(async () => {
+    // server.close() waits for nothing, and a running job writes into the dir
+    // this teardown removes: let this file's jobs settle before it (settle-jobs.ts).
+    await settleJobs(jobQueue)
     await server?.close()
     server = undefined
     await rm(dir, { recursive: true, force: true })
