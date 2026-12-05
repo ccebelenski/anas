@@ -139,6 +139,9 @@ function world(opts: { mdstat?: string | string[] } = {}): MockExecutor {
   executor.addFixture({ command: MDADM, args: ['--detail', '--export', '/dev/md126'], result: { stdout: exportFor('tank-r2', 'raid1', 2, R2_UUID), stderr: '', exitCode: 0 } })
   for (const [id, d] of Object.entries(DISK_PARTS))
     executor.addFixture({ command: LSBLK, args: diskLsblkArgs(`/dev/disk/by-id/${id}`), result: { stdout: diskJson(d.kernel, d.size, d.parts), stderr: '', exitCode: 0 } })
+  // cr5.pv: every run ends by reading the pool's band PVs: the healthy
+  // capture (fixtures/ahr/lvm-pvs.json, `ahr0` renamed `tank`), r1 and r2 in the VG.
+  executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: readFileSync(join(import.meta.dirname, '../../fixtures/ahr/lvm-pvs.json'), 'utf8').replaceAll('ahr0', 'tank'), stderr: '', exitCode: 0 } })
   // Pool-wide label scan (a fresh disk gets max(d)+1).
   const tree = { blockdevices: Object.values(DISK_PARTS).map(d => ({
     name: d.kernel,
@@ -557,6 +560,17 @@ describe('expansion coupling (§11 — array-create extends every covering spare
     await rm(dir, { recursive: true, force: true })
   })
 
+  /**
+   * cr5.pv rule 4: the plan here is array-create alone, which leaves band 3
+   * with no PV, so the run never reports complete. Every step is done; only
+   * the band-PV check at completion stopped it.
+   */
+  function stoppedOnlyByR3Gap(outcome: { ok: boolean, error?: string, steps: { status: string }[] }): void {
+    assert.equal(outcome.ok, false)
+    assert.ok(outcome.steps.every(s => s.status === 'done'), outcome.error)
+    assert.match(outcome.error ?? '', /^ANAS did not report the expansion of pool 'tank' complete: LVM reports no physical volume on band array md\/tank-r3 \(\/dev\/md125\)/)
+  }
+
   function withNewBandWorld(opts: { mdstat: string | string[] }): MockExecutor {
     const executor = world({ mdstat: opts.mdstat })
     const parts4 = (kernel: string, d: number): PartSpec[] => [
@@ -597,7 +611,7 @@ describe('expansion coupling (§11 — array-create extends every covering spare
       { intentDir: dir, pollIntervalMs: 1, log: () => {} },
     )
     delete process.env.ANAS_MDADM_CONF
-    assert.equal(outcome.ok, true, outcome.error)
+    stoppedOnlyByR3Gap(outcome)
     // The new band's array was created…
     assert.ok(executor.calls.some(c => c.command === MDADM && c.args[0] === '--create'))
     // …the spare's band-3 slice was carved (label d4-b3)…
@@ -626,7 +640,7 @@ describe('expansion coupling (§11 — array-create extends every covering spare
       () => {},
       { intentDir: dir, pollIntervalMs: 1, log: () => {} },
     )
-    assert.equal(outcome.ok, true, outcome.error)
+    stoppedOnlyByR3Gap(outcome)
     assert.ok(!executor.calls.some(c => c.command === MDADM && c.args[0] === '--create'), 'array already exists')
     const addSpare = executor.calls.filter(c => c.command === MDADM && c.args.includes('--add-spare'))
     assert.deepEqual(addSpare.map(c => c.args), [['/dev/md125', '--add-spare', `/dev/disk/by-id/${SP}-part3`]])
@@ -644,7 +658,7 @@ describe('expansion coupling (§11 — array-create extends every covering spare
       () => {},
       { intentDir: dir, pollIntervalMs: 1, log: () => {} },
     )
-    assert.equal(outcome.ok, true, outcome.error)
+    stoppedOnlyByR3Gap(outcome)
     assert.ok(!executor.calls.some(c => c.command === MDADM && c.args.includes('--add-spare')))
     assert.ok(!executor.calls.some(c => c.command === SGDISK && c.args.includes('-n')))
   })

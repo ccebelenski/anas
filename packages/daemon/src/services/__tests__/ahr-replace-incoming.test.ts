@@ -351,6 +351,9 @@ function world(trace: string[], screens: string[], opts: { xAbsent?: boolean, nG
   executor.addFixture({ command: '/usr/bin/cat', args: [...MDSTAT_CAT_ARGS], results: screens.map(s => ({ stdout: s, stderr: '', exitCode: 0 })) })
   executor.addFixture({ command: MDADM, args: ['--detail', '--export', '/dev/md127'], result: { stdout: exportFor('tank-r1', 'raid5', 3, R1_UUID), stderr: '', exitCode: 0 } })
   executor.addFixture({ command: MDADM, args: ['--detail', '--export', '/dev/md126'], result: { stdout: exportFor('tank-r2', 'raid1', 2, R2_UUID), stderr: '', exitCode: 0 } })
+  // cr5.pv: every run ends by reading the pool's band PVs: the healthy
+  // capture (fixtures/ahr/lvm-pvs.json, `ahr0` renamed `tank`), r1 and r2 in the VG.
+  executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: readFileSync(join(import.meta.dirname, '../../fixtures/ahr/lvm-pvs.json'), 'utf8').replaceAll('ahr0', 'tank'), stderr: '', exitCode: 0 } })
   const gone = (id: string) => ({ stdout: '', stderr: `lsblk: /dev/disk/by-id/${id}: not a block device`, exitCode: 32 })
   for (const [id, d] of Object.entries(DISK_PARTS)) {
     const present = { stdout: diskJson(d.kernel, d.size, d.parts), stderr: '', exitCode: 0 }

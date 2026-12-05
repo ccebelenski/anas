@@ -5,17 +5,19 @@ import type {
   AhrPreviewBand,
 } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
+import type { LvmPv } from '../parsers/lvm-report.js'
 import type { MdadmDetailExport } from '../parsers/mdadm-detail.js'
 import type { MdstatArray } from '../parsers/mdstat.js'
 import type { RetireVerdict } from './ahr-identity.js'
 import type { AhrExpansionPlan, ExistingBand } from './ahr-layout.js'
 import { btrfsUsageArgs, parseBtrfsUsage } from '../parsers/btrfs-usage.js'
 import { parseFindmnt } from '../parsers/findmnt.js'
-import { LVS_ARGS, parseLvsReport, parsePvsReport, parseVgsReport, PVS_ARGS, VGS_ARGS } from '../parsers/lvm-report.js'
+import { isLvmReport, LVS_ARGS, parseLvsReport, parsePvsReport, parseVgsReport, PVS_ARGS, VGS_ARGS } from '../parsers/lvm-report.js'
 import { MD_CLEAR_WANT_REPLACEMENT, mdMemberStateAttr, parseMdMemberState } from '../parsers/md-member-state.js'
 import { matchAhrArrayName, mdadmDetailExportArgs, parseMdadmDetailExport } from '../parsers/mdadm-detail.js'
 import { mdCannotRebuild, mdMemberInSync, MDSTAT_CAT_ARGS, parseMdstat } from '../parsers/mdstat.js'
 import { BAND_LOST_HALT_TAIL, bandLostDuringWaitMessage, bandLostRefusalMessage } from './ahr-band-lost.js'
+import { UNKNOWN_PV_NAME } from './ahr-cache-state.js'
 import { LVM_MIXED_BLOCK_ARGS } from './ahr-exec.js'
 import { ahrDataOffsetArg, ahrDataOffsetBytes, planDiskPartitions } from './ahr-geometry.js'
 import { classifyRetiredPartitionWithReason, examineMember, mayZapRetiredDisk, readAhrPoolIdentity, requirePoolVg, retiredDiskKeptSentence } from './ahr-identity.js'
@@ -707,6 +709,252 @@ export async function syncingAhrBands(executor: CommandExecutor, poolName: strin
   return bands
 }
 
+// ---- What LVM reports for the pool's band arrays (issue #13, cr5.pv) --------
+
+/**
+ * What LVM reports for one band array of the pool: no PV on it, a PV in no
+ * volume group, a PV in another volume group, or a PV in the pool's own.
+ * `underSized` is {@link isPvUnderSized} on the PV's size against its device's
+ * (issue #13); an unread size is never under-sized.
+ */
+export type BandPv
+  = | { band: number, dev: string, pv: 'none' }
+    | { band: number, dev: string, pv: 'no-vg', underSized: boolean }
+    | { band: number, dev: string, pv: 'other-vg', vgName: string }
+    | { band: number, dev: string, pv: 'pool-vg', underSized: boolean, freeBytes: number | null }
+
+/** A PV of the pool's VG that is not one of its band arrays, with free space on it (null: LVM did not report it). */
+export interface StrayFreePv { name: string, freeBytes: number | null }
+
+/**
+ * The one read of the pool's band PVs (cr5.pv, result-code rule): `read` with
+ * every band array {@link resolveAhrArrays} returns for the pool, ascending,
+ * and the free space LVM reports on PVs of the pool's VG that are not band
+ * arrays; or why `pvs` could not be read. Nothing is concluded from a failed
+ * read, in either direction. A report that shows NO band array of the pool in
+ * the pool's VG (review F1: `{"pv":[]}` parses as a report) cannot be right for
+ * a live pool, whose volume sits on at least one band PV: it counts as a read
+ * that failed (`pvs-no-pool-band`), never as "every band has no PV".
+ */
+export type PoolBandPvs
+  = | { status: 'read', bands: BandPv[], strayFree: StrayFreePv[] }
+    | { status: 'pvs-failed', exitCode: number, stderr: string }
+    | { status: 'pvs-unparsable' }
+    | { status: 'pvs-no-pool-band', devs: string[] }
+
+/**
+ * Sort the pool's band arrays by what `pvs` reports for each: pure, so the
+ * captures drive it directly. A PV is a band's when LVM names it by the
+ * array's kernel path or by `/dev/md/<pool>-r<N>`.
+ */
+function classifyPoolBandPvs(poolName: string, pvs: readonly LvmPv[], arrays: ReadonlyMap<number, { dev: string }>): PoolBandPvs {
+  const bandNames = new Set<string>()
+  const bands: BandPv[] = []
+  for (const [band, { dev }] of arrays) {
+    const alias = `/dev/md/${poolName}-r${band}`
+    bandNames.add(dev).add(alias)
+    const pv = pvs.find(p => p.name === dev || p.name === alias)
+    if (!pv)
+      bands.push({ band, dev, pv: 'none' })
+    else if (pv.vgName === null)
+      bands.push({ band, dev, pv: 'no-vg', underSized: isPvUnderSized(pv.sizeBytes, pv.devSizeBytes) })
+    else if (pv.vgName !== poolName)
+      bands.push({ band, dev, pv: 'other-vg', vgName: pv.vgName })
+    else
+      bands.push({ band, dev, pv: 'pool-vg', underSized: isPvUnderSized(pv.sizeBytes, pv.devSizeBytes), freeBytes: pv.freeBytes })
+  }
+  // Ascending band order: the steps must read bottom-up like every other plan.
+  bands.sort((a, b) => a.band - b.band)
+  if (bands.length > 0 && !bands.some(b => b.pv === 'pool-vg'))
+    return { status: 'pvs-no-pool-band', devs: bands.map(b => b.dev) }
+  const strayFree = pvs
+    .filter(p => p.vgName === poolName && p.name !== UNKNOWN_PV_NAME && !bandNames.has(p.name))
+    .filter(p => p.freeBytes === null || p.freeBytes >= VG_FREE_EPSILON_BYTES)
+    .map(p => ({ name: p.name, freeBytes: p.freeBytes }))
+  return { status: 'read', bands, strayFree }
+}
+
+/**
+ * Read `pvs` and the pool's band arrays and classify them
+ * ({@link classifyPoolBandPvs}). `resolveAhrArrays` still throws on an
+ * unreadable mdstat: no band is concluded from a read that failed.
+ */
+export async function readPoolBandPvs(executor: CommandExecutor, poolName: string, mdadmConfPath?: string): Promise<PoolBandPvs> {
+  const res = await executor.exec(PVS, PVS_ARGS)
+  if (res.exitCode !== 0)
+    return { status: 'pvs-failed', exitCode: res.exitCode, stderr: res.stderr }
+  if (!isLvmReport(res.stdout, 'pv'))
+    return { status: 'pvs-unparsable' }
+  return classifyPoolBandPvs(poolName, parsePvsReport(res.stdout), await resolveAhrArrays(executor, poolName, mdadmConfPath))
+}
+
+/** The operator's path when `pvs` could not be read. */
+const PVS_UNREAD_PATH = `Run 'pvs' on the node to see why, fix it, then Resume the expansion.`
+
+/** Why `pvs` could not be read, as the first sentence of a refusal. */
+function pvsUnreadSentence(poolName: string, read: Exclude<PoolBandPvs, { status: 'read' }>): string {
+  if (read.status === 'pvs-no-pool-band') {
+    return `ANAS could not read LVM's physical volumes: 'pvs' answered, but its report shows none of the band arrays of pool '${poolName}' (${read.devs.join(', ')}) `
+      + `in volume group '${poolName}', and the pool's volume sits on at least one of them.`
+  }
+  if (read.status === 'pvs-unparsable')
+    return `ANAS could not read LVM's physical volumes: 'pvs' answered with no report ANAS can read.`
+  const said = read.stderr.trim().split('\n')[0]
+  return `ANAS could not read LVM's physical volumes: 'pvs' exited ${read.exitCode}${said ? ` (${said})` : ''}.`
+}
+
+/** `md/<pool>-r<N> (/dev/mdX)`, how every sentence below names a band array. */
+function bandArrayName(poolName: string, b: BandPv): string {
+  return `band array md/${poolName}-r${b.band} (${b.dev})`
+}
+
+/**
+ * Rule 2 (cr5.pv): a PV of another volume group on a band array is never
+ * taken. `didNot` is what ANAS left undone, in its own words.
+ */
+function otherVgSentence(poolName: string, foreign: readonly (BandPv & { pv: 'other-vg' })[], didNot: string): string {
+  const parts = foreign.map(b => `the physical volume on ${bandArrayName(poolName, b)} in volume group '${b.vgName}'`)
+  return `LVM reports ${parts.join(' and ')}, not in the pool's volume group '${poolName}'. `
+    + `ANAS never takes a physical volume out of another volume group, so it ${didNot}. `
+    + `Check with 'pvs': if that volume group keeps nothing on the band array, remove the physical volume from it `
+    + `(${foreign.map(b => `vgreduce ${b.vgName} ${b.dev}`).join(', ')}), then Resume the expansion; otherwise Abandon the expansion.`
+}
+
+/**
+ * The LVM steps a pool's band arrays still owe, derived from what LVM reports
+ * and never from what an earlier run said it did (issue #13, cr5.pv):
+ *
+ *  - pvCreate: a band array with no PV on it;
+ *  - pvResize: a PV smaller than its grown array (issue #13);
+ *  - vgExtend: a band array whose PV is not in the pool's VG (or not yet made);
+ *  - lvExtend: any of the above, or free space on the band arrays' PVs inside
+ *    the pool's VG that the pool volume has not taken;
+ *  - fsGrow: the fs-grow step on its own, so a Resume after lv-extend ran and
+ *    fs-grow did not never completes with the filesystem short of its volume
+ *    (the step's own no-op detection answers whether it fills it).
+ */
+export interface OwedLvmSteps {
+  pvCreate: number[]
+  pvResize: number[]
+  vgExtend: number[]
+  lvExtend: boolean
+  fsGrow: boolean
+}
+
+/** {@link owedLvmSteps}'s answer: the steps owed (possibly none), or a refusal sentence. */
+export type OwedLvm
+  = | { status: 'owed', owed: OwedLvmSteps }
+    | { status: 'refused', sentence: string }
+
+/**
+ * What a Resume owes the pool's LVM layer, from one {@link PoolBandPvs} read.
+ * Refuses (a sentence, nothing planned) when the read failed (rule 5), when a
+ * band array's PV belongs to another VG (rule 2), when a band PV's free space
+ * went unreported and nothing else decides the lv-extend, and when the
+ * lv-extend would also take free space the pool volume does not own (rule 3).
+ *
+ * Rule 3, how the volume's own space is told apart: the expansion's lv-extend
+ * is `lvextend -l +100%FREE` (runStep), so it takes every free extent of the
+ * VG. The pool volume's own are the free extents on its band arrays' PVs. The
+ * read cache keeps none: its LV is `lvcreate -l 100%PVS` on its own slices
+ * (services/ahr-cache.ts attachAhrCache) and a healthy cache PV reports
+ * `pv_free` 0 (fixtures/ahr/lvm-pvs-cached.json). Free space on any other PV of
+ * the VG (a half-attached cache slice, a PV added by hand) is somebody else's.
+ */
+export function owedLvmSteps(poolName: string, read: PoolBandPvs): OwedLvm {
+  const nothing = 'planned and ran nothing'
+  if (read.status !== 'read') {
+    return { status: 'refused', sentence: `${pvsUnreadSentence(poolName, read)} Without that report ANAS cannot tell which LVM steps the expansion of pool '${poolName}' still owes, so it ${nothing}. ${PVS_UNREAD_PATH}` }
+  }
+  const foreign = read.bands.filter((b): b is BandPv & { pv: 'other-vg' } => b.pv === 'other-vg')
+  if (foreign.length > 0)
+    return { status: 'refused', sentence: otherVgSentence(poolName, foreign, nothing) }
+  const pvCreate = read.bands.filter(b => b.pv === 'none').map(b => b.band)
+  const pvResize = read.bands.filter(b => (b.pv === 'no-vg' || b.pv === 'pool-vg') && b.underSized).map(b => b.band)
+  const vgExtend = read.bands.filter(b => b.pv === 'none' || b.pv === 'no-vg').map(b => b.band)
+  const inVg = read.bands.filter((b): b is BandPv & { pv: 'pool-vg' } => b.pv === 'pool-vg')
+  let lvExtend = pvCreate.length > 0 || pvResize.length > 0 || vgExtend.length > 0
+  if (!lvExtend) {
+    const unread = inVg.filter(b => b.freeBytes === null)
+    if (unread.length > 0) {
+      return { status: 'refused', sentence: `LVM did not report the free space of the physical volume on ${unread.map(b => bandArrayName(poolName, b)).join(' or ')}, `
+        + `so ANAS cannot tell whether the volume of pool '${poolName}' still has space to take, and it ${nothing}. Run 'pvs -o +pv_free' on the node to see the report, then Resume the expansion.` }
+    }
+    lvExtend = inVg.reduce((sum, b) => sum + (b.freeBytes ?? 0), 0) >= VG_FREE_EPSILON_BYTES
+  }
+  if (lvExtend && read.strayFree.length > 0) {
+    const named = read.strayFree.map(p => `${p.name} (${p.freeBytes === null ? 'free space not reported' : `${fmtBytes(p.freeBytes)} free`})`)
+    const many = read.strayFree.length > 1
+    return { status: 'refused', sentence: `Volume group '${poolName}' has free space on ${named.join(', ')}, which ${many ? 'are not band arrays' : 'is not a band array'} of the pool: `
+      + `a read-cache slice or a device somebody added by hand. The expansion's lvextend takes every free extent of the group, so ANAS ${nothing} rather than give that space to the pool volume. `
+      + `If it is the pool's read cache, detach the cache in the Hybrid RAID view and attach it again; if somebody added it by hand, remove it from the group `
+      + `(${read.strayFree.map(p => `vgreduce ${poolName} ${p.name}`).join(', ')}) or put its space to use. Then Resume the expansion.` }
+  }
+  // fs-grow on its own refuses while the VG has free space (it cannot verify
+  // lv-extend finished), so with free space on a PV that is not a band array
+  // and nothing else owed it is left unplanned: the one state where a Resume
+  // still cannot prove the filesystem fills its volume (the residual).
+  return { status: 'owed', owed: { pvCreate, pvResize, vgExtend, lvExtend, fsGrow: read.strayFree.length === 0 } }
+}
+
+/**
+ * Rule 4 (cr5.pv): the sentence that stops an expansion being reported
+ * complete while a band array of the pool has no PV, or its PV is outside the
+ * pool's VG; null when every band array's PV is in it.
+ */
+function bandPvGapSentence(poolName: string, read: PoolBandPvs): string | null {
+  if (read.status !== 'read') {
+    return `${pvsUnreadSentence(poolName, read)} Without that report ANAS cannot tell whether every band array of pool '${poolName}' has its physical volume in the pool's volume group, `
+      + `so it did not report the expansion complete. ${PVS_UNREAD_PATH}`
+  }
+  const gaps = read.bands.filter(b => b.pv !== 'pool-vg')
+  if (gaps.length === 0)
+    return null
+  const parts = gaps.map(b => b.pv === 'none'
+    ? `no physical volume on ${bandArrayName(poolName, b)}`
+    : `the physical volume on ${bandArrayName(poolName, b)} in ${b.pv === 'other-vg' ? `volume group '${b.vgName}'` : 'no volume group'}`)
+  return `ANAS did not report the expansion of pool '${poolName}' complete: LVM reports ${parts.join(' and ')}, `
+    + `so the pool volume cannot use ${gaps.length === 1 ? 'that band' : 'those bands'}. Resume the expansion: ANAS plans the LVM steps still owed from what LVM reports.`
+}
+
+/**
+ * The catch-up steps for what {@link owedLvmSteps} found (issue #13, cr5.pv):
+ * a pv-create or pv-resize per band, bottom-up, then the shared tail that
+ * turns band capacity into filesystem space. A band step brings the whole
+ * tail; without one, vg-extend comes only for a PV outside the VG,
+ * lv-extend + fs-grow only for free space the volume has not taken, and
+ * fs-grow alone when `fsGrow` asks for it.
+ *
+ * Deliberately NO reshape-wait: these bands are done reshaping; that is
+ * precisely why they were missed.
+ */
+export function pvCatchUpSteps(
+  poolName: string,
+  lvName: string,
+  owed: OwedLvmSteps,
+): Omit<AhrExpansionStep, 'index'>[] {
+  const steps: Omit<AhrExpansionStep, 'index'>[] = []
+  // Bottom-up, like every other plan.
+  const bands = [...new Set([...owed.pvCreate, ...owed.pvResize])]
+  bands.sort((a, b) => a - b)
+  for (const band of bands) {
+    if (owed.pvCreate.includes(band)) {
+      steps.push({ kind: 'pv-create', target: `md/${poolName}-r${band}`, status: 'pending', detail: 'md built the band array, but LVM reports no physical volume on it' })
+    }
+    else {
+      steps.push({ kind: 'pv-resize', target: `md/${poolName}-r${band}`, status: 'pending', detail: 'the array grew but its PV still reports the old size — capacity is stranded below LVM' })
+    }
+  }
+  const bandSteps = steps.length > 0
+  if (bandSteps || owed.vgExtend.length > 0)
+    steps.push({ kind: 'vg-extend', target: poolName, status: 'pending' })
+  if (bandSteps || owed.lvExtend)
+    steps.push({ kind: 'lv-extend', target: lvName, status: 'pending' })
+  if (bandSteps || owed.lvExtend || owed.fsGrow)
+    steps.push({ kind: 'fs-grow', target: lvName, status: 'pending' })
+  return steps
+}
+
 /**
  * The steps still owed to a pool whose arrays are mid-sync: the `reshape-wait`
  * for each affected band, then the size-dependent tail that can only deliver
@@ -723,74 +971,6 @@ export async function syncingAhrBands(executor: CommandExecutor, poolName: strin
  * Every step is detect-then-delta, so a band that is already pv-created /
  * extended costs one read and logs "already done".
  */
-/**
- * Bands whose PV has NOT been resized to cover its md array — read from system
- * truth, `pv_size < dev_size` (issue #13).
- *
- * This is the stranded-capacity signature. §2.3 planning derives array growth
- * from md state, and pv-resize steps ride array-grow steps — so a resume
- * entered AFTER the reshapes finished but BEFORE pv-resize ran sees arrays
- * already at their target width, plans no growth, and therefore plans no
- * pv-resize either. The capacity is real and reachable, the plan is empty, and
- * the #4 delivered-capacity invariant then correctly refuses to call the
- * expansion done — making every further Resume an identical instant failure.
- *
- * Deriving it from the PVs instead makes Resume self-healing and idempotent,
- * which is what §5.3's recompute-from-truth philosophy asks for: the plan
- * describes the distance between the system as it IS and as it should be, no
- * matter which step last succeeded.
- *
- * Fail-open: an unreadable `pvs`, or a report without the dev_size column,
- * yields no bands — this may never invent work it cannot justify.
- */
-export async function underSizedPvBands(executor: CommandExecutor, poolName: string, mdadmConfPath?: string): Promise<number[]> {
-  const res = await executor.exec(PVS, PVS_ARGS)
-  if (res.exitCode !== 0)
-    return []
-  const pvs = parsePvsReport(res.stdout)
-  const arrays = await resolveAhrArrays(executor, poolName, mdadmConfPath)
-  const bands: number[] = []
-  for (const [band, resolved] of arrays) {
-    const pv = pvs.find(p => p.name === resolved.dev || p.name === `/dev/md/${poolName}-r${band}`)
-    // An unread size (null) is unknown, never under-sized — the plan never
-    // invents a pv-resize it cannot justify.
-    if (!pv || pv.devSizeBytes === null || pv.devSizeBytes <= 0)
-      continue
-    if (isPvUnderSized(pv.sizeBytes, pv.devSizeBytes))
-      bands.push(band)
-  }
-  // Ascending band order — the steps must read bottom-up like every other plan.
-  bands.sort((a, b) => a - b)
-  return bands
-}
-
-/**
- * The catch-up steps for bands whose arrays are already grown but whose PVs
- * still hide the new capacity (issue #13): resize each stale PV, then the one
- * shared tail that turns reclaimed PV space into filesystem space.
- *
- * Deliberately NO reshape-wait — these bands are done reshaping; that is
- * precisely why they were missed.
- */
-export function pvCatchUpSteps(
-  poolName: string,
-  lvName: string,
-  bands: readonly number[],
-): Omit<AhrExpansionStep, 'index'>[] {
-  if (bands.length === 0)
-    return []
-  const steps: Omit<AhrExpansionStep, 'index'>[] = bands.map(band => ({
-    kind: 'pv-resize' as const,
-    target: `md/${poolName}-r${band}`,
-    status: 'pending' as const,
-    detail: 'the array grew but its PV still reports the old size — capacity is stranded below LVM',
-  }))
-  steps.push({ kind: 'vg-extend', target: poolName, status: 'pending' })
-  steps.push({ kind: 'lv-extend', target: lvName, status: 'pending' })
-  steps.push({ kind: 'fs-grow', target: lvName, status: 'pending' })
-  return steps
-}
-
 export function syncCompletionSteps(
   poolName: string,
   lvName: string,
@@ -1347,17 +1527,18 @@ async function runStep(ctx: StepContext, step: AhrExpansionStep): Promise<boolea
 
     case 'pv-create': {
       const { band } = bandFromTarget(step.target, pool.name)
-      const arrays = await resolveAhrArrays(executor, pool.name, ctx.mdadmConfPath)
-      const resolved = arrays.get(band)
-      if (!resolved)
+      const read = await readPoolBandPvs(executor, pool.name, ctx.mdadmConfPath)
+      if (read.status !== 'read')
+        throw new Error(`${pvsUnreadSentence(pool.name, read)} ANAS did not run pvcreate. ${PVS_UNREAD_PATH}`)
+      const b = read.bands.find(x => x.band === band)
+      if (!b)
         throw new Error(`array ${pool.name}-r${band} not found for pv-create`)
-      const pvs = parsePvsReport(await execChecked(executor, PVS, PVS_ARGS))
-      if (pvs.some(p => p.name === resolved.dev || p.name === `/dev/md/${pool.name}-r${band}`))
+      if (b.pv !== 'none')
         return true
       // Mixed logical block sizes across bands are legitimate on mixed media
       // (issue #8) — the create path passes the same flag; a band added by an
       // expansion must not be the one LVM refuses.
-      await execChecked(executor, PVCREATE, [...LVM_MIXED_BLOCK_ARGS, resolved.dev])
+      await execChecked(executor, PVCREATE, [...LVM_MIXED_BLOCK_ARGS, b.dev])
       return false
     }
 
@@ -1381,23 +1562,25 @@ async function runStep(ctx: StepContext, step: AhrExpansionStep): Promise<boolea
     }
 
     case 'vg-extend': {
-      // The PVs to add are exactly the plan's pv-create targets (planner-owned).
-      const createBands = ctx.plan.steps
-        .filter(s => s.kind === 'pv-create')
-        .map(s => bandFromTarget(s.target, pool.name).band)
-      const arrays = await resolveAhrArrays(executor, pool.name, ctx.mdadmConfPath)
-      const pvs = parsePvsReport(await execChecked(executor, PVS, PVS_ARGS))
-      const toAdd: string[] = []
-      for (const band of createBands) {
-        const resolved = arrays.get(band)
-        if (!resolved)
+      // cr5.pv: the PVs to add are every band array of the pool whose PV LVM
+      // reports in no VG, from the one band-PV read; each of the plan's
+      // pv-create targets must have its PV by now. A band PV of another VG is
+      // never taken (rule 2).
+      const read = await readPoolBandPvs(executor, pool.name, ctx.mdadmConfPath)
+      if (read.status !== 'read')
+        throw new Error(`${pvsUnreadSentence(pool.name, read)} ANAS did not run vgextend. ${PVS_UNREAD_PATH}`)
+      for (const step of ctx.plan.steps.filter(s => s.kind === 'pv-create')) {
+        const { band } = bandFromTarget(step.target, pool.name)
+        const b = read.bands.find(x => x.band === band)
+        if (!b)
           throw new Error(`array ${pool.name}-r${band} not found for vg-extend`)
-        const pv = pvs.find(p => p.name === resolved.dev || p.name === `/dev/md/${pool.name}-r${band}`)
-        if (!pv)
+        if (b.pv === 'none')
           throw new Error(`PV for array ${pool.name}-r${band} not found — pv-create did not complete`)
-        if (pv.vgName !== pool.name)
-          toAdd.push(resolved.dev)
       }
+      const foreign = read.bands.filter((b): b is BandPv & { pv: 'other-vg' } => b.pv === 'other-vg')
+      if (foreign.length > 0)
+        throw new Error(otherVgSentence(pool.name, foreign, 'did not run vgextend'))
+      const toAdd = read.bands.filter(b => b.pv === 'no-vg').map(b => b.dev)
       if (toAdd.length === 0)
         return true
       // cr.38: the VG named like the pool must be PROVABLY the pool's before
@@ -1641,6 +1824,21 @@ export async function executeExpansion(
   // verdict and the intent's clearing happen under them again.
   if (ctx.hooks)
     await ctx.hooks.reacquire()
+  // cr5.pv rule 4: never complete while a band array of the pool has no PV,
+  // or its PV is outside the pool's VG, however small the band (a shortfall
+  // inside plannedCapacityMarginBytes used to "complete" and strand it).
+  let gap: string | null
+  try {
+    gap = bandPvGapSentence(pool.name, await readPoolBandPvs(executor, pool.name, opts.mdadmConfPath))
+  }
+  catch (err) {
+    gap = `ANAS could not read the band arrays of pool '${pool.name}' (${err instanceof Error ? err.message : String(err)}), `
+      + `so it did not report the expansion complete. Check the arrays in /proc/mdstat, then Resume the expansion.`
+  }
+  if (gap !== null) {
+    log(`ahr.expand pool=${pool.name} status=band-pv-gap`)
+    return halt('band physical volumes', gap)
+  }
   const { before, after } = input.intent
   const delivered = await readDeliveredUsableBytes(executor, ctx.pool)
   if (delivered !== null && after.usableBytes !== null && after.usableBytes - delivered > plannedCapacityMarginBytes(input.plan)) {

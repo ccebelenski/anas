@@ -273,6 +273,13 @@ function mdstatQuadSwapped(newPartKernel: string): string {
   return MDSTAT_BASE.replace('md125 : active raid5 sda1[3]', `md125 : active raid5 ${newPartKernel}[3]`)
 }
 
+const HEALTHY_PVS = (() => {
+  const root = JSON.parse(readFileSync(join(import.meta.dirname, '../../fixtures/ahr/lvm-pvs.json'), 'utf8').replaceAll('ahr0', 'tank')) as { report: { pv: Record<string, string>[] }[] }
+  const rows = root.report[0].pv
+  rows.push({ ...rows.find(r => r.pv_name === '/dev/md126')!, pv_name: '/dev/md125', vg_name: 'quad' })
+  return JSON.stringify(root)
+})()
+
 function buildExecutor(opts: { mdstat?: string, driveReplaceOf?: string, retireTreeEmpty?: string } = {}): MockExecutor {
   // The incoming disk is the one whose slice md125 ends up carrying.
   const incoming = DISKS.find(d => d.id === opts.driveReplaceOf)
@@ -318,8 +325,12 @@ function buildExecutor(opts: { mdstat?: string, driveReplaceOf?: string, retireT
   executor.addFixture({ command: '/usr/bin/lsblk', args: [...LSBLK_ARGS], result: { stdout: inventoryLsblkJson(), stderr: '', exitCode: 0 } })
   executor.addFixture({ command: '/usr/bin/ls', args: ['-la', '/dev/disk/by-id/'], result: { stdout: BY_ID_LISTING, stderr: '', exitCode: 0 } })
   executor.addFixture({ command: '/usr/sbin/vgs', args: [...VGS_ARGS], result: { stdout: JSON.stringify({ report: [{ vg: [{ vg_name: 'tank', pv_count: '2', lv_count: '1', vg_size: String(LV_SIZE), vg_free: '0' }, { vg_name: 'quad', pv_count: '1', lv_count: '1', vg_size: String(LV_QUAD_SIZE), vg_free: '0' }] }] }), stderr: '', exitCode: 0 } })
-  // cr3 AHR-CORE-M5: pvs answers (no rows, what an unanswered pvs used to read as) — an unanswered one now makes the AHR topology unreadable.
-  executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: JSON.stringify({ report: [{ pv: [] }] }), stderr: '', exitCode: 0 } })
+  // cr3 AHR-CORE-M5: pvs answers — an unanswered one makes the AHR topology unreadable.
+  // cr5.pv: every band array is a PV of its pool's VG (a band array with no PV
+  // is a Resume's owed pv-create, and never reported complete): the healthy
+  // capture, fixtures/ahr/lvm-pvs.json with `ahr0` renamed `tank`, plus quad's
+  // one band (md126's row under md125's name, in VG `quad`: derived).
+  executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: HEALTHY_PVS, stderr: '', exitCode: 0 } })
   executor.addFixture({ command: '/usr/sbin/lvs', args: [...LVS_ARGS], result: { stdout: JSON.stringify({ report: [{ lv: [{ lv_name: 'tank-vol', vg_name: 'tank', lv_attr: '-wi-ao----', lv_size: String(LV_SIZE) }, { lv_name: 'quad-vol', vg_name: 'quad', lv_attr: '-wi-ao----', lv_size: String(LV_QUAD_SIZE) }] }] }), stderr: '', exitCode: 0 } })
   executor.addFixture({ command: '/usr/bin/findmnt', args: [...AHR_FINDMNT_ARGS], result: { stdout: JSON.stringify({ filesystems: [{ target: '/mnt/anas-ahr/tank', source: '/dev/mapper/tank-tank--vol', fstype: 'btrfs', options: 'rw,relatime' }, { target: '/mnt/anas-ahr/quad', source: '/dev/mapper/quad-quad--vol', fstype: 'btrfs', options: 'rw,relatime' }] }), stderr: '', exitCode: 0 } })
   executor.addFixture({ command: '/usr/bin/btrfs', args: ['filesystem', 'usage', '-b', '/mnt/anas-ahr/tank'], result: { stdout: BTRFS_USAGE, stderr: '', exitCode: 0 } })

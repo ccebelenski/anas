@@ -72,11 +72,23 @@ function exportFor(name: string, level: string, devices: number, uuid: string): 
   return `MD_LEVEL=${level}\nMD_DEVICES=${devices}\nMD_METADATA=1.2\nMD_UUID=${uuid}\nMD_DEVNAME=${name}\nMD_NAME=anas-test:${name}\n`
 }
 
+const HEALTHY_PVS = readFileSync(join(import.meta.dirname, '../../fixtures/ahr/lvm-pvs.json'), 'utf8').replaceAll('ahr0', 'tank')
+
 function buildExecutor(mdstat: string): MockExecutor {
   const executor = new MockExecutor()
   executor.addFixture({ command: '/usr/bin/cat', args: [...MDSTAT_CAT_ARGS], result: { stdout: mdstat, stderr: '', exitCode: 0 } })
   executor.addFixture({ command: '/usr/sbin/mdadm', args: ['--detail', '--export', '/dev/md127'], result: { stdout: exportFor('tank-r1', 'raid5', 3, 'aaaaaaaa:aaaaaaaa:aaaaaaaa:aaaaaaaa'), stderr: '', exitCode: 0 } })
   executor.addFixture({ command: '/usr/sbin/mdadm', args: ['--detail', '--export', '/dev/md126'], result: { stdout: exportFor('tank-r2', 'raid1', 2, 'bbbbbbbb:bbbbbbbb:bbbbbbbb:bbbbbbbb'), stderr: '', exitCode: 0 } })
+  // cr5.pv: a Resume reads the pool's band PVs (an unreadable report halts
+  // it). A test that registers no `pvs` of its own gets the healthy two-band
+  // capture (fixtures/ahr/lvm-pvs.json, VG `ahr0` renamed `tank`).
+  const base = executor.exec.bind(executor)
+  executor.exec = async (command, args, opts) => {
+    const result = await base(command, args, opts)
+    return command === '/usr/sbin/pvs' && result.exitCode === 127 && result.stderr.startsWith('mock: command not found')
+      ? { stdout: HEALTHY_PVS, stderr: '', exitCode: 0 }
+      : result
+  }
   return executor
 }
 
@@ -200,12 +212,24 @@ describe('resumeExpansion — the shared §5.3 recompute-and-continue core', () 
     assert.equal((await readIntent('tank', dir))?.state, 'running')
   })
 
+  it('a pool that is not mounted gets no lone fs-grow: btrfs resizes only a mounted filesystem, and the step would only halt the Resume', async () => {
+    const executor = buildExecutor(MDSTAT_IDLE)
+    const { queue } = stubJobQueue()
+    const intent = mkIntent()
+    await writeIntent('tank', intent, { dir })
+    const result = await resumeExpansion({ pool: { ...mkPool(), mounted: false }, intent, executor, jobQueue: queue, diskCache: new DiskIdentityCache(executor), intentDir: dir, identity: IDENTITY })
+    assert.equal(result.ok, true, result.ok ? '' : result.message)
+    if (result.ok)
+      assert.deepEqual(result.bundle.plan.steps, [])
+  })
+
   it('with every array idle the recomputed plan is unchanged (no invented work)', async () => {
     const { result } = await resume(buildExecutor(MDSTAT_IDLE))
     assert.equal(result.ok, true, result.ok ? '' : result.message)
     if (!result.ok)
       return
-    assert.deepEqual(result.bundle.plan.steps, [])
+    // cr5.pv fold 1: a Resume always checks that the filesystem fills its volume; the step no-ops when it does.
+    assert.deepEqual(result.bundle.plan.steps.map(s => `${s.kind} ${s.target}`), ['fs-grow tank-vol'])
   })
 
   // -----------------------------------------------------------------------
@@ -275,7 +299,8 @@ describe('resumeExpansion — the shared §5.3 recompute-and-continue core', () 
       assert.equal(result.ok, true, result.ok ? '' : result.message)
       if (!result.ok)
         return
-      assert.deepEqual(result.bundle.plan.steps, [])
+      // cr5.pv fold 1: a Resume always checks that the filesystem fills its volume; the step no-ops when it does.
+      assert.deepEqual(result.bundle.plan.steps.map(s => `${s.kind} ${s.target}`), ['fs-grow tank-vol'])
     })
 
     it('PVs that already cover their arrays add nothing (idempotent, no busywork)', async () => {
@@ -287,14 +312,18 @@ describe('resumeExpansion — the shared §5.3 recompute-and-continue core', () 
       assert.equal(result.ok, true, result.ok ? '' : result.message)
       if (!result.ok)
         return
-      assert.deepEqual(result.bundle.plan.steps, [])
+      // cr5.pv fold 1: a Resume always checks that the filesystem fills its volume; the step no-ops when it does.
+      assert.deepEqual(result.bundle.plan.steps.map(s => `${s.kind} ${s.target}`), ['fs-grow tank-vol'])
     })
 
     it('a mid-reshape resume is not double-planned — the in-flight tail already covers it', async () => {
       // Both augmentations could fire here; the pv one must defer to the sync
       // one, which already plans a pv-resize for that band.
+      // cr5.pv: r2's PV is listed too (whole, in the VG); a band array with
+      // no PV is an owed pv-create now.
       const executor = withPvs(buildExecutor(MDSTAT_RESHAPING), [
         { name: '/dev/md127', size: 4 * GIB, devSize: 6 * GIB },
+        { name: '/dev/md126', size: GIB, devSize: GIB },
       ])
       const { result } = await resume(executor)
       assert.equal(result.ok, true, result.ok ? '' : result.message)
@@ -311,14 +340,15 @@ describe('resumeExpansion — the shared §5.3 recompute-and-continue core', () 
       assert.equal(result.bundle.plan.steps.filter(s => s.kind === 'pv-resize').length, 1)
     })
 
-    it('an unreadable pvs leaves the plan alone — fail-open, never a blocked resume', async () => {
+    // cr5.pv rule 5 inverted this pin: it was fail-open ("never a blocked
+    // resume"), and an unread report must never say "nothing owed".
+    it('an unreadable pvs halts the Resume — fail closed, nothing planned (cr5.pv)', async () => {
       const executor = buildExecutor(MDSTAT_IDLE)
       executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: '', stderr: 'pvs: command failed', exitCode: 5 } })
-      const { result } = await resume(executor)
-      assert.equal(result.ok, true, result.ok ? '' : result.message)
-      if (!result.ok)
-        return
-      assert.deepEqual(result.bundle.plan.steps, [])
+      const { result, submitted } = await resume(executor)
+      assert.equal(result.ok, false)
+      assert.match(result.ok ? '' : result.message, /^ANAS could not read LVM's physical volumes: 'pvs' exited 5 \(pvs: command failed\)\./)
+      assert.deepEqual(submitted, [])
     })
   })
 
@@ -436,6 +466,129 @@ describe('resumeExpansion — the shared §5.3 recompute-and-continue core', () 
       const { result, submitted } = await resumeWithW(halfJoinedWorld(capture('blkid-p-blank-partition.txt')))
       assert.equal(result.ok, true, result.ok ? '' : result.message)
       assert.deepEqual(submitted, ['ahr.expand.resume'])
+    })
+  })
+
+  /**
+   * cr5.pv (review 2026-11-28 ahr-change 5, reproduced on the stunt node
+   * 2026-11-30): an expansion that halted between a new band's build and the
+   * filesystem growth was planned NOTHING by every Resume, because the planner
+   * plans pv-create and vg-extend only for a band it creates in this plan.
+   * The LVM reports are the captures of that pool in its three states
+   * (fixtures/ahr/lvm-expand-halted.PROVENANCE.md; `gtexpand` renamed `tank`,
+   * md127 = band 1, md126 = band 2, the kernel names of this harness).
+   */
+  describe('cr5.pv: a Resume halted between a band\'s build and the filesystem growth', () => {
+    const FIXTURES = join(import.meta.dirname, '../../fixtures/ahr')
+    const captured = (name: string) => readFileSync(join(FIXTURES, name), 'utf8')
+    const pvsIn = (state: 'p1' | 'p2' | 'p3') => captured(`lvm-expand-halted-${state}-pvs.json`)
+    /** The cache slice row of fixtures/ahr/lvm-pvs-cached.json (pv_free 0), its VG renamed `tank`. */
+    const cachePv = () => ({ ...(JSON.parse(captured('lvm-pvs-cached.json')) as { report: { pv: Record<string, string>[] }[] }).report[0].pv.find(r => r.pv_name === '/dev/sdd1')!, vg_name: 'tank' })
+    /** A captured report with rows added or changed (each test says which, and why). */
+    const editRows = (json: string, edit: (rows: Record<string, string>[]) => void) => {
+      const root = JSON.parse(json) as { report: { pv: Record<string, string>[] }[] }
+      edit(root.report[0].pv)
+      return JSON.stringify(root)
+    }
+    function inState(pvs: { stdout: string, stderr?: string, exitCode?: number }): MockExecutor {
+      const executor = buildExecutor(MDSTAT_IDLE)
+      executor.addFixture({ command: '/usr/sbin/pvs', args: [...PVS_ARGS], result: { stdout: pvs.stdout, stderr: pvs.stderr ?? '', exitCode: pvs.exitCode ?? 0 } })
+      return executor
+    }
+    const planOf = (result: Awaited<ReturnType<typeof resume>>['result']) => {
+      assert.equal(result.ok, true, result.ok ? '' : result.message)
+      return result.ok ? result.bundle.plan.steps.map(s => `${s.kind} ${s.target}`) : []
+    }
+    const refusalOf = async (result: Awaited<ReturnType<typeof resume>>['result'], submitted: string[]) => {
+      assert.equal(result.ok, false)
+      assert.deepEqual(submitted, [], 'nothing submitted')
+      assert.equal((await readIntent('tank', dir))?.state, 'halted', 'the intent stays halted')
+      return result.ok ? '' : `${result.reason}: ${result.message}`
+    }
+
+    it('P1 (band 2 built, no PV on it): pv-create r2, vg-extend, lv-extend, fs-grow', async () => {
+      const { result, submitted } = await resume(inState({ stdout: pvsIn('p1') }))
+      assert.deepEqual(planOf(result), ['pv-create md/tank-r2', 'vg-extend tank', 'lv-extend tank-vol', 'fs-grow tank-vol'])
+      assert.deepEqual(submitted, ['ahr.expand.resume'])
+    })
+
+    it('P2 (the PV exists, outside the VG): vg-extend, lv-extend, fs-grow', async () => {
+      const { result } = await resume(inState({ stdout: pvsIn('p2') }))
+      assert.deepEqual(planOf(result), ['vg-extend tank', 'lv-extend tank-vol', 'fs-grow tank-vol'])
+    })
+
+    it('P3 (in the VG, the volume not extended): lv-extend, fs-grow; the new PV\'s 3.94 MiB extent rounding is not an under-sized PV', async () => {
+      const { result } = await resume(inState({ stdout: pvsIn('p3') }))
+      assert.deepEqual(planOf(result), ['lv-extend tank-vol', 'fs-grow tank-vol'])
+    })
+
+    it('rule 2: a PV of ANOTHER volume group on a band array is never taken; the Resume halts naming it', async () => {
+      // P2's capture with md126's PV put in a VG `other` (derived: not captured).
+      const pvs = editRows(pvsIn('p2'), (rows) => {
+        rows.find(r => r.pv_name === '/dev/md126')!.vg_name = 'other'
+      })
+      const { result, submitted } = await resume(inState({ stdout: pvs }))
+      assert.equal(await refusalOf(result, submitted), 'plan-error: '
+      + `LVM reports the physical volume on band array md/tank-r2 (/dev/md126) in volume group 'other', not in the pool's volume group 'tank'. `
+      + `ANAS never takes a physical volume out of another volume group, so it planned and ran nothing. `
+      + `Check with 'pvs': if that volume group keeps nothing on the band array, remove the physical volume from it (vgreduce other /dev/md126), then Resume the expansion; otherwise Abandon the expansion.`)
+    })
+
+    it('rule 3: a healthy read cache keeps no free space, so P3 beside the captured cache PV still plans lv-extend', async () => {
+      const pvs = editRows(pvsIn('p3'), rows => rows.push(cachePv()))
+      const { result } = await resume(inState({ stdout: pvs }))
+      assert.deepEqual(planOf(result), ['lv-extend tank-vol', 'fs-grow tank-vol'])
+    })
+
+    it('rule 3: free space on a PV of the pool VG that is NOT a band array halts instead of extending', async () => {
+      // The captured cache slice row with 1 GiB left free (derived: a half-attached cache).
+      const pvs = editRows(pvsIn('p3'), rows => rows.push({ ...cachePv(), pv_free: String(GIB) }))
+      const { result, submitted } = await resume(inState({ stdout: pvs }))
+      assert.equal(await refusalOf(result, submitted), 'plan-error: '
+      + `Volume group 'tank' has free space on /dev/sdd1 (1 GiB free), which is not a band array of the pool: a read-cache slice or a device somebody added by hand. `
+      + `The expansion's lvextend takes every free extent of the group, so ANAS planned and ran nothing rather than give that space to the pool volume. `
+      + `If it is the pool's read cache, detach the cache in the Hybrid RAID view and attach it again; if somebody added it by hand, remove it from the group (vgreduce tank /dev/sdd1) or put its space to use. Then Resume the expansion.`)
+    })
+
+    it('rule 3: free space only off the band arrays, nothing else owed: nothing planned and no halt (not the expansion\'s space)', async () => {
+      // The healthy stage-0 capture (fixtures/ahr/lvm-pvs.json, `ahr0` renamed `tank`) with the
+      // cache slice row left 1 GiB free (derived).
+      const pvs = editRows(captured('lvm-pvs.json').replaceAll('ahr0', 'tank'), rows => rows.push({ ...cachePv(), pv_free: String(GIB) }))
+      const { result } = await resume(inState({ stdout: pvs }))
+      assert.deepEqual(planOf(result), [])
+    })
+
+    it('rule 5: pvs exits non-zero: the Resume halts naming the command; nothing is planned or submitted', async () => {
+      const { result, submitted } = await resume(inState({ stdout: '', stderr: '  Locking failed\nmore', exitCode: 5 }))
+      assert.equal(await refusalOf(result, submitted), 'plan-error: '
+      + `ANAS could not read LVM's physical volumes: 'pvs' exited 5 (Locking failed). `
+      + `Without that report ANAS cannot tell which LVM steps the expansion of pool 'tank' still owes, so it planned and ran nothing. `
+      + `Run 'pvs' on the node to see why, fix it, then Resume the expansion.`)
+    })
+
+    it('fold 1: P3 after lvextend by hand (no free space left, filesystem not grown): the plan is fs-grow alone', async () => {
+      // P3's capture with both band PVs' free space taken by the lvextend (derived).
+      const pvs = editRows(pvsIn('p3'), (rows) => {
+        for (const r of rows) r.pv_free = '0'
+      })
+      const { result } = await resume(inState({ stdout: pvs }))
+      assert.deepEqual(planOf(result), ['fs-grow tank-vol'])
+    })
+
+    it('fold 1 (review F1): a pvs report with no rows is not "every band has no PV": the Resume halts naming pvs', async () => {
+      const { result, submitted } = await resume(inState({ stdout: JSON.stringify({ report: [{ pv: [] }] }) }))
+      assert.equal(await refusalOf(result, submitted), 'plan-error: '
+      + `ANAS could not read LVM's physical volumes: 'pvs' answered, but its report shows none of the band arrays of pool 'tank' (/dev/md127, /dev/md126) in volume group 'tank', and the pool's volume sits on at least one of them. `
+      + `Without that report ANAS cannot tell which LVM steps the expansion of pool 'tank' still owes, so it planned and ran nothing. `
+      + `Run 'pvs' on the node to see why, fix it, then Resume the expansion.`)
+    })
+
+    it('rule 5: pvs answers with no report: the Resume halts naming the command', async () => {
+      const { result, submitted } = await resume(inState({ stdout: 'not json' }))
+      assert.equal(await refusalOf(result, submitted), 'plan-error: '
+      + `ANAS could not read LVM's physical volumes: 'pvs' answered with no report ANAS can read. `
+      + `Without that report ANAS cannot tell which LVM steps the expansion of pool 'tank' still owes, so it planned and ran nothing. `
+      + `Run 'pvs' on the node to see why, fix it, then Resume the expansion.`)
     })
   })
 

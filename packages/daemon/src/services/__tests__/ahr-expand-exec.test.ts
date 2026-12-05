@@ -194,6 +194,9 @@ function memberStates(): void {
   process.env.ANAS_SELFHEAL_KERNEL_ROOT = root
 }
 
+/** The healthy stage-0 capture (fixtures/ahr/lvm-pvs.json, VG `ahr0` renamed `tank`): md126 and md127 in the VG, nothing free. */
+const HEALTHY_PVS = readFileSync(join(import.meta.dirname, '../../fixtures/ahr/lvm-pvs.json'), 'utf8').replaceAll('ahr0', 'tank')
+
 /** Register the baseline tank world on a fresh MockExecutor. */
 function world(opts: { mdstat?: string | string[], r2Export?: string, pins?: [string, string][] } = {}): MockExecutor {
   pinConf(opts.pins ?? [['tank-r1', R1_UUID], ['tank-r2', R2_UUID], ['tank-r3', R3_UUID]])
@@ -215,7 +218,37 @@ function world(opts: { mdstat?: string | string[], r2Export?: string, pins?: [st
   // Command-only, so arg-specific realpath fixtures in individual tests still win.
   executor.addFixture({ command: '/usr/bin/partx', result: { stdout: '', stderr: '', exitCode: 0 } })
   executor.addFixture({ command: '/usr/bin/realpath', result: { stdout: '/dev/sdt1\n', stderr: '', exitCode: 0 } })
+  // cr5.pv: every run ends by reading the pool's band PVs (a band array with
+  // no PV, or one outside the VG, is never reported complete). A test that
+  // registers no `pvs` of its own gets the healthy two-band capture.
+  const base = executor.exec.bind(executor)
+  executor.exec = async (command, args, opts) => {
+    const result = await base(command, args, opts)
+    return command === '/usr/sbin/pvs' && result.exitCode === 127 && result.stderr.startsWith('mock: command not found')
+      ? { stdout: HEALTHY_PVS, stderr: '', exitCode: 0 }
+      : result
+  }
   return executor
+}
+
+/** {@link HEALTHY_PVS} with band 3's PV (md125) in the VG too: md126's row under md125's name (derived). */
+function healthyPvsWithR3(): string {
+  const root = JSON.parse(HEALTHY_PVS) as { report: { pv: Record<string, string>[] }[] }
+  const rows = root.report[0].pv
+  rows.push({ ...rows.find(r => r.pv_name === '/dev/md126')!, pv_name: '/dev/md125' })
+  return JSON.stringify(root)
+}
+
+/**
+ * cr5.pv rule 4: a plan of array-create (or pv-create) alone leaves the new
+ * band array with no PV (or its PV outside the VG), so the run never reports
+ * complete. The step itself is done; the only thing that stopped the run is
+ * the band-PV check at completion.
+ */
+function assertStoppedOnlyByR3Gap(outcome: { ok: boolean, error?: string, steps: AhrExpansionStep[] }): void {
+  assert.equal(outcome.ok, false)
+  assert.deepEqual(outcome.steps.map(s => s.status), outcome.steps.map(() => 'done'), outcome.error)
+  assert.match(outcome.error ?? '', /^ANAS did not report the expansion of pool 'tank' complete: LVM reports (no physical volume on|the physical volume on) band array md\/tank-r3 \(\/dev\/md125\)(, | in no volume group)/)
 }
 
 function pband(band: number, startBytes: number, endBytes: number, memberCount: number, level: ArrayLevel | null): AhrPreviewBand {
@@ -745,6 +778,7 @@ unused devices: <none>
     it('skips an array that already exists', async () => {
       const executor = world({ mdstat: MDSTAT_WITH_R3 })
       executor.addFixture({ command: MDADM, args: ['--detail', '--export', '/dev/md125'], result: { stdout: exportFor('tank-r3', 'raid1', 2, R3_UUID), stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: healthyPvsWithR3(), stderr: '', exitCode: 0 } })
       const outcome = await run(executor, mkPlan([B1, B2, B3], [{ kind: 'array-create', target: 'md/tank-r3' }]), [X, Y, Z])
       assert.equal(outcome.ok, true, outcome.error)
       assert.deepEqual(mutatingCalls(executor), [])
@@ -769,7 +803,7 @@ unused devices: <none>
       executor.addFixture({ command: '/usr/sbin/update-initramfs', result: { stdout: '', stderr: '', exitCode: 0 } })
 
       const outcome = await run(executor, mkPlan([B1_GROWN, B2_CONVERTED, B3], [{ kind: 'array-create', target: 'md/tank-r3' }]), [X, Y, Z, W, V])
-      assert.equal(outcome.ok, true, outcome.error)
+      assertStoppedOnlyByR3Gap(outcome)
       const create = executor.calls.find(c => c.command === MDADM && c.args[0] === '--create')!
       assert.deepEqual(create.args, [
         '--create',
@@ -813,7 +847,7 @@ unused devices: <none>
         () => {},
         { intentDir: dir, pollIntervalMs: 1, log: line => lines.push(line) },
       )
-      assert.equal(outcome.ok, true, outcome.error)
+      assertStoppedOnlyByR3Gap(outcome)
       assert.ok(lines.includes('ahr.expand pool=tank warn=update-initramfs-failed detail=boom'), 'the existing log line, word for word')
       assert.ok((await readFile(join(dir, 'mdadm.conf'), 'utf8')).includes(R3_UUID), 'the new array is pinned')
       const notify = executor.calls.find(c => c.command === PERL && c.args[3] === 'AHR expansion: the initramfs was not refreshed')
@@ -849,7 +883,7 @@ unused devices: <none>
         () => {},
         { intentDir: dir, pollIntervalMs: 1, log: () => {}, mdadmConfPath: givenConf },
       )
-      assert.equal(outcome.ok, true, outcome.error)
+      assertStoppedOnlyByR3Gap(outcome)
       assert.ok((await readFile(givenConf, 'utf8')).includes(R3_UUID), 'the pin landed in the path the job was handed')
       assert.equal(await readFile(envConf, 'utf8'), '', 'the env conf was not the file written')
     })
@@ -890,7 +924,7 @@ unused devices: <none>
       const lines: string[] = []
       const executor = arrayCreateWorld(MDSTAT_WITH_R3, { examineR3: true })
       const outcome = await createStepRun(executor, lines)
-      assert.equal(outcome.ok, true, outcome.error)
+      assertStoppedOnlyByR3Gap(outcome)
       assert.ok(!executor.calls.some(c => c.command === MDADM && c.args[0] === '--create'), 'the live array is not re-created')
       assert.ok((await readFile(join(dir, 'mdadm.conf'), 'utf8')).includes(R3_UUID), 'the missing pin is written')
       assert.equal(executor.calls.filter(c => c.command === '/usr/sbin/update-initramfs').length, 1, 'one reload for the pin that moved')
@@ -901,7 +935,7 @@ unused devices: <none>
       const lines: string[] = []
       const executor = arrayCreateWorld(MDSTAT_WITH_R3, { examineR3: true, initramfs: 1 })
       const outcome = await createStepRun(executor, lines)
-      assert.equal(outcome.ok, true, outcome.error)
+      assertStoppedOnlyByR3Gap(outcome)
       assert.ok(lines.includes('ahr.expand pool=tank warn=update-initramfs-failed detail=boom'), 'the existing log line, word for word')
       assert.equal(
         executor.calls.filter(c => c.command === PERL && c.args[3] === 'AHR expansion: the initramfs was not refreshed').length,
@@ -930,7 +964,7 @@ unused devices: <none>
       const resumeLines: string[] = []
       const resume = arrayCreateWorld(MDSTAT_WITH_R3, { examineR3: true })
       const resumed = await createStepRun(resume, resumeLines, halted!)
-      assert.equal(resumed.ok, true, resumed.error)
+      assertStoppedOnlyByR3Gap(resumed)
       assert.ok(!resume.calls.some(c => c.command === MDADM && c.args[0] === '--create'), 'the live array is not re-created')
       assert.ok((await readFile(join(dir, 'mdadm.conf'), 'utf8')).includes(R3_UUID), 'the resume completes the pin')
     })
@@ -971,24 +1005,27 @@ unused devices: <none>
         executor.addFixture({ command: MDADM, args: ['--detail', '--export', '/dev/md125'], result: { stdout: exportFor('tank-r3', 'raid1', 2, R3_UUID), stderr: '', exitCode: 0 } })
         return executor
       }
+      // cr5.pv: the report shows the rest of the pool (r1, r2 in the VG), so
+      // the completion check sees what a whole plan leaves.
+      const rest = [{ name: '/dev/md127', vg: 'tank', size: R1_BYTES }, { name: '/dev/md126', vg: 'tank', size: GIB }]
       // Already a PV → skip.
       let executor = withR3()
-      executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: pvsJson([{ name: '/dev/md125', vg: null, size: GIB }]), stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: pvsJson([...rest, { name: '/dev/md125', vg: null, size: GIB }]), stderr: '', exitCode: 0 } })
       let outcome = await run(executor, mkPlan([B1, B2, B3], [{ kind: 'pv-create', target: 'md/tank-r3' }]), [X, Y, Z])
-      assert.equal(outcome.ok, true, outcome.error)
+      assertStoppedOnlyByR3Gap(outcome)
       assert.deepEqual(mutatingCalls(executor), [])
       // Not yet a PV → pvcreate on the resolved kernel device.
       executor = withR3()
-      executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: pvsJson([]), stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: pvsJson(rest), stderr: '', exitCode: 0 } })
       executor.addFixture({ command: '/usr/sbin/pvcreate', result: { stdout: '', stderr: '', exitCode: 0 } })
       outcome = await run(executor, mkPlan([B1, B2, B3], [{ kind: 'pv-create', target: 'md/tank-r3' }]), [X, Y, Z])
-      assert.equal(outcome.ok, true, outcome.error)
+      assertStoppedOnlyByR3Gap(outcome)
       assert.deepEqual(mutatingCalls(executor).map(c => [c.command, ...c.args]), [['/usr/sbin/pvcreate', ...LVM_MIXED_BLOCK_ARGS, '/dev/md125']])
     })
 
     it('pv-resize skips when the PV already matches the array size', async () => {
       const executor = world()
-      executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: pvsJson([{ name: '/dev/md127', vg: 'tank', size: R1_BYTES }]), stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: pvsJson([{ name: '/dev/md127', vg: 'tank', size: R1_BYTES }, { name: '/dev/md126', vg: 'tank', size: GIB }]), stderr: '', exitCode: 0 } })
       const outcome = await run(executor, mkPlan([B1, B2], [{ kind: 'pv-resize', target: 'md/tank-r1' }]), [X, Y, Z])
       assert.equal(outcome.ok, true, outcome.error)
       assert.deepEqual(mutatingCalls(executor), [])
@@ -996,7 +1033,7 @@ unused devices: <none>
 
     it('pv-resize resizes a lagging PV', async () => {
       const executor = world()
-      executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: pvsJson([{ name: '/dev/md127', vg: 'tank', size: R1_BYTES - 2 * GIB }]), stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: pvsJson([{ name: '/dev/md127', vg: 'tank', size: R1_BYTES - 2 * GIB }, { name: '/dev/md126', vg: 'tank', size: GIB }]), stderr: '', exitCode: 0 } })
       executor.addFixture({ command: '/usr/sbin/pvresize', result: { stdout: '', stderr: '', exitCode: 0 } })
       const outcome = await run(executor, mkPlan([B1, B2], [{ kind: 'pv-resize', target: 'md/tank-r1' }]), [X, Y, Z])
       assert.equal(outcome.ok, true, outcome.error)
@@ -1013,7 +1050,7 @@ unused devices: <none>
       const plan = mkPlan([B1, B2, B3], [{ kind: 'pv-create', target: 'md/tank-r3' }, { kind: 'vg-extend', target: 'tank' }])
       // Already in the VG → both steps no-ops.
       let executor = base()
-      executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: pvsJson([{ name: '/dev/md125', vg: 'tank', size: GIB }]), stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: pvsJson([{ name: '/dev/md127', vg: 'tank', size: R1_BYTES }, { name: '/dev/md126', vg: 'tank', size: GIB }, { name: '/dev/md125', vg: 'tank', size: GIB }]), stderr: '', exitCode: 0 } })
       let outcome = await run(executor, plan, [X, Y, Z])
       assert.equal(outcome.ok, true, outcome.error)
       assert.deepEqual(mutatingCalls(executor), [])
@@ -1023,7 +1060,8 @@ unused devices: <none>
       executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: pvsJson([{ name: '/dev/md/tank-r1', vg: 'tank', size: 2 * GIB }, { name: '/dev/md/tank-r2', vg: 'tank', size: GIB }, { name: '/dev/md125', vg: null, size: GIB }]), stderr: '', exitCode: 0 } })
       executor.addFixture({ command: '/usr/sbin/vgs', result: { stdout: vgsJson(0), stderr: '', exitCode: 0 } })
       outcome = await run(executor, plan, [X, Y, Z])
-      assert.equal(outcome.ok, true, outcome.error)
+      // The static report still shows r3 outside the VG after vgextend.
+      assertStoppedOnlyByR3Gap(outcome)
       assert.deepEqual(mutatingCalls(executor).map(c => [c.command, ...c.args]), [['/usr/sbin/vgextend', ...LVM_MIXED_BLOCK_ARGS, 'tank', '/dev/md125']])
     })
 
@@ -1037,8 +1075,10 @@ unused devices: <none>
       const plan = mkPlan([B1, B2, B3], [{ kind: 'pv-create', target: 'md/tank-r3' }, { kind: 'vg-extend', target: 'tank' }])
       const outcome = await run(executor, plan, [X, Y, Z])
       assert.equal(outcome.ok, false)
-      assert.match(outcome.error ?? '', /volume group 'tank' has no physical volume that is this pool's own array/)
-      assert.deepEqual(mutatingCalls(executor).filter(c => c.command === '/usr/sbin/vgextend'), [], 'the VG was never extended')
+      // cr5.pv fold 1 (review F1): no band array of the pool is a PV of `tank`, so
+      // the band-PV read refuses before requirePoolVg is reached (pv-create, step 1).
+      assert.match(outcome.error ?? '', /^ANAS could not read LVM's physical volumes: 'pvs' answered, but its report shows none of the band arrays of pool 'tank' \(\/dev\/md127, \/dev\/md126, \/dev\/md125\) in volume group 'tank'/)
+      assert.deepEqual(mutatingCalls(executor).filter(c => ['/usr/sbin/vgextend', '/usr/sbin/pvcreate'].includes(c.command)), [], 'the VG was never extended, no PV created')
     })
 
     it('lv-extend consumes free space; skips when nothing is free', async () => {
@@ -1227,7 +1267,7 @@ unused devices: <none>
 
     /** The LVM/fs tail's fixtures: PV still at the OLD array size. */
     function withTailFixtures(executor: MockExecutor, opts: { lvBytes: number, pvs?: { name: string, vg: string | null, size: number }[] }): MockExecutor {
-      executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: pvsJson(opts.pvs ?? [{ name: '/dev/md127', vg: 'tank', size: R1_BYTES }]), stderr: '', exitCode: 0 } })
+      executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: pvsJson(opts.pvs ?? [{ name: '/dev/md127', vg: 'tank', size: R1_BYTES }, { name: '/dev/md126', vg: 'tank', size: 1047552 * 1024 }]), stderr: '', exitCode: 0 } })
       executor.addFixture({ command: '/usr/sbin/pvresize', result: { stdout: '', stderr: '', exitCode: 0 } })
       // lv-extend sees free space; fs-grow (next read) must see it consumed.
       executor.addFixture({ command: '/usr/sbin/vgs', results: [
@@ -1489,6 +1529,181 @@ unused devices: <none>
       await writeIntent('tank', intent, { dir })
       const outcome = await run(executor, mkPlan([B1, B2], []), [X, Y, Z], intent)
       assert.equal(outcome.ok, true, outcome.error)
+      assert.equal(await readIntent('tank', dir), null)
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // cr5.pv: the LVM steps of an expansion halted between a band's build and the
+  // filesystem growth. The LVM reports are the stunt-node captures of that
+  // pool in its three states (fixtures/ahr/lvm-expand-halted.PROVENANCE.md:
+  // `gtexpand` renamed `tank`; md127 = band 1, md126 = band 2, this world's
+  // kernel names). The state AFTER `lvextend` was not captured: the chain test
+  // derives it from P3 and says so.
+  // -------------------------------------------------------------------------
+  describe('cr5.pv: the LVM steps a halted expansion still owes', () => {
+    const FIXTURES = join(import.meta.dirname, '../../fixtures/ahr')
+    const lvm = (state: 'p1' | 'p2' | 'p3', cmd: 'pvs' | 'vgs' | 'lvs') => readFileSync(join(FIXTURES, `lvm-expand-halted-${state}-${cmd}.json`), 'utf8')
+    const ok = (stdout: string) => ({ stdout, stderr: '', exitCode: 0 })
+    const P1_LV_BYTES = 2139095040 // lvs in P1-P3: the volume before any lv-extend
+    /** The topology read names each band's kernel device, which is how the captures name the PVs. */
+    const livePool = (): AhrPool => ({ ...mkPool(), arrays: mkPool().arrays.map(a => ({ ...a, kernelName: a.band === 1 ? 'md127' : 'md126' })) })
+    const runOn = (executor: MockExecutor, plan: AhrExpansionPlan, afterUsableBytes: number) =>
+      executeExpansion(
+        executor,
+        { pool: livePool(), intent: mkIntent([X, Y, Z], { after: { ...CAP, usableBytes: afterUsableBytes } }), plan },
+        (m) => { progress.push(m) },
+        { intentDir: dir, pollIntervalMs: 1, log: () => {} },
+      )
+    /**
+     * The world whose LVM reports follow what the run did: it starts in the
+     * captured state `start` and moves on as LVM would, P1 -> (pvcreate) P2 ->
+     * (vgextend) P3 -> (lvextend) grown. The grown state was not captured: it
+     * is P3 with vg_free 0 and the LV as big as the VG (derived).
+     */
+    function lvmWorld(start: 'p1' | 'p2' | 'p3'): MockExecutor {
+      const executor = world()
+      const grown = {
+        vgs: lvm('p3', 'vgs').replace('"vg_free":"6421479424"', '"vg_free":"0"'),
+        lvs: lvm('p3', 'lvs').replace('"lv_size":"2139095040"', '"lv_size":"8560574464"'),
+      }
+      const reports: Record<string, 'pvs' | 'vgs' | 'lvs'> = { '/usr/sbin/pvs': 'pvs', '/usr/sbin/vgs': 'vgs', '/usr/sbin/lvs': 'lvs' }
+      for (const cmd of [...Object.keys(reports), '/usr/sbin/pvcreate', '/usr/sbin/vgextend', '/usr/sbin/lvextend'])
+        executor.addFixture({ command: cmd, result: ok('') })
+      const ran = (cmd: string) => executor.calls.some(c => c.command === cmd)
+      const base = executor.exec.bind(executor)
+      executor.exec = async (command, args, opts) => {
+        const result = await base(command, args, opts)
+        const report = reports[command]
+        if (!report)
+          return result
+        if (ran('/usr/sbin/lvextend') && report !== 'pvs')
+          return ok(grown[report])
+        const state = ran('/usr/sbin/vgextend') ? 'p3' : ran('/usr/sbin/pvcreate') ? 'p2' : start
+        return ok(lvm(state, report))
+      }
+      executor.addFixture({ command: '/usr/bin/findmnt', result: ok(JSON.stringify({ filesystems: [{ target: '/mnt/anas-ahr/tank', source: '/dev/mapper/tank-tank--vol', fstype: 'btrfs', options: 'rw,relatime' }] })) })
+      executor.addFixture({ command: '/usr/bin/btrfs', args: ['filesystem', 'usage', '-b', '/mnt/anas-ahr/tank'], result: ok(btrfsUsageJson(P1_LV_BYTES)) })
+      executor.addFixture({ command: '/usr/bin/btrfs', result: ok('') })
+      return executor
+    }
+    const tail = (kinds: AhrExpansionStep['kind'][]) => mkPlan([B1, B2], kinds.map(kind => ({
+      kind,
+      target: kind === 'pv-create' ? 'md/tank-r2' : kind === 'vg-extend' ? 'tank' : 'tank-vol',
+    })))
+
+    it('P2: vg-extend adds the band array whose PV is outside the VG, with no pv-create in the plan', async () => {
+      const executor = lvmWorld('p2')
+      await writeIntent('tank', mkIntent([X, Y, Z]), { dir })
+      const outcome = await runOn(executor, tail(['vg-extend']), P1_LV_BYTES)
+      assert.equal(outcome.ok, true, outcome.error)
+      assert.deepEqual(mutatingCalls(executor).map(c => [c.command, ...c.args]), [['/usr/sbin/vgextend', ...LVM_MIXED_BLOCK_ARGS, 'tank', '/dev/md126']])
+    })
+
+    it('rule 2: vg-extend never takes a band array\'s PV out of another volume group; it halts naming it', async () => {
+      const executor = world()
+      // P2's capture with md126's PV put in a VG `other` (derived: not captured).
+      executor.addFixture({ command: '/usr/sbin/pvs', result: ok(lvm('p2', 'pvs').replace('"pv_name":"/dev/md126", "vg_name":""', '"pv_name":"/dev/md126", "vg_name":"other"')) })
+      executor.addFixture({ command: '/usr/sbin/vgs', result: ok(lvm('p2', 'vgs')) })
+      executor.addFixture({ command: '/usr/sbin/vgextend', result: ok('') })
+      await writeIntent('tank', mkIntent([X, Y, Z]), { dir })
+      const outcome = await runOn(executor, tail(['vg-extend', 'lv-extend', 'fs-grow']), P1_LV_BYTES)
+      assert.equal(outcome.ok, false)
+      assert.equal(outcome.error, `LVM reports the physical volume on band array md/tank-r2 (/dev/md126) in volume group 'other', not in the pool's volume group 'tank'. `
+      + `ANAS never takes a physical volume out of another volume group, so it did not run vgextend. `
+      + `Check with 'pvs': if that volume group keeps nothing on the band array, remove the physical volume from it (vgreduce other /dev/md126), then Resume the expansion; otherwise Abandon the expansion.`)
+      assert.deepEqual(mutatingCalls(executor), [])
+      assert.equal((await readIntent('tank', dir))?.state, 'halted')
+    })
+
+    it('rule 4 (the small-band case): a band array with no PV is never reported complete, even inside the capacity margin', async () => {
+      const executor = world()
+      executor.addFixture({ command: '/usr/sbin/pvs', result: ok(lvm('p1', 'pvs')) })
+      executor.addFixture({ command: '/usr/sbin/lvs', result: ok(lvm('p1', 'lvs')) })
+      const intent = mkIntent([X, Y, Z], { after: { ...CAP, usableBytes: P1_LV_BYTES + 512 * MIB } })
+      await writeIntent('tank', intent, { dir })
+      // 512 MiB short: inside plannedCapacityMarginBytes, so only rule 4 stops it.
+      const outcome = await executeExpansion(executor, { pool: livePool(), intent, plan: mkPlan([B1, B2], []) }, () => {}, { intentDir: dir, pollIntervalMs: 1, log: () => {} })
+      assert.equal(outcome.ok, false)
+      assert.equal(outcome.error, `ANAS did not report the expansion of pool 'tank' complete: LVM reports no physical volume on band array md/tank-r2 (/dev/md126), `
+      + `so the pool volume cannot use that band. Resume the expansion: ANAS plans the LVM steps still owed from what LVM reports.`)
+      assert.equal((await readIntent('tank', dir))?.state, 'halted')
+      assert.equal(notifyCalls(executor, 'info').length, 0, 'completion is NOT declared')
+    })
+
+    it('rule 4: a band array whose PV is in no volume group is never reported complete', async () => {
+      const executor = world()
+      executor.addFixture({ command: '/usr/sbin/pvs', result: ok(lvm('p2', 'pvs')) })
+      executor.addFixture({ command: '/usr/sbin/lvs', result: ok(lvm('p2', 'lvs')) })
+      await writeIntent('tank', mkIntent([X, Y, Z]), { dir })
+      const outcome = await runOn(executor, mkPlan([B1, B2], []), P1_LV_BYTES)
+      assert.equal(outcome.ok, false)
+      assert.equal(outcome.error, `ANAS did not report the expansion of pool 'tank' complete: LVM reports the physical volume on band array md/tank-r2 (/dev/md126) in no volume group, `
+      + `so the pool volume cannot use that band. Resume the expansion: ANAS plans the LVM steps still owed from what LVM reports.`)
+    })
+
+    it('rule 4 + 5: an unreadable pvs at completion is never "nothing owed": the expansion halts naming the command', async () => {
+      const executor = world()
+      executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: '', stderr: '  Locking failed\n', exitCode: 5 } })
+      executor.addFixture({ command: '/usr/sbin/lvs', result: ok(lvm('p3', 'lvs')) })
+      await writeIntent('tank', mkIntent([X, Y, Z]), { dir })
+      const outcome = await runOn(executor, mkPlan([B1, B2], []), P1_LV_BYTES)
+      assert.equal(outcome.ok, false)
+      assert.equal(outcome.error, `ANAS could not read LVM's physical volumes: 'pvs' exited 5 (Locking failed). `
+      + `Without that report ANAS cannot tell whether every band array of pool 'tank' has its physical volume in the pool's volume group, so it did not report the expansion complete. `
+      + `Run 'pvs' on the node to see why, fix it, then Resume the expansion.`)
+      assert.equal((await readIntent('tank', dir))?.state, 'halted')
+    })
+
+    /**
+     * Fold 1: lv-extend ran (by hand here) and fs-grow did not. The reads after
+     * lvextend are derived from P3 (vg_free 0, the LV as big as the VG, both band
+     * PVs full); `btrfs filesystem usage -b` is the captured
+     * fixtures/ahr/btrfs-usage.txt with its `Device size` set to the size under
+     * test (derived).
+     */
+    function afterLvextendWorld(fsDeviceBytes: number): MockExecutor {
+      const executor = world()
+      const full = lvm('p3', 'pvs').replace('"pv_free":"2139095040"', '"pv_free":"0"').replace('"pv_free":"4282384384"', '"pv_free":"0"')
+      executor.addFixture({ command: '/usr/sbin/pvs', result: ok(full) })
+      executor.addFixture({ command: '/usr/sbin/vgs', result: ok(lvm('p3', 'vgs').replace('"vg_free":"6421479424"', '"vg_free":"0"')) })
+      executor.addFixture({ command: '/usr/sbin/lvs', result: ok(lvm('p3', 'lvs').replace('"lv_size":"2139095040"', '"lv_size":"8560574464"')) })
+      executor.addFixture({ command: '/usr/bin/findmnt', result: ok(JSON.stringify({ filesystems: [{ target: '/mnt/anas-ahr/tank', source: '/dev/mapper/tank-tank--vol', fstype: 'btrfs', options: 'rw,relatime' }] })) })
+      const usage = readFileSync(join(FIXTURES, 'btrfs-usage.txt'), 'utf8').replace(/(Device size:\s+)\d+/, `$1${fsDeviceBytes}`)
+      executor.addFixture({ command: '/usr/bin/btrfs', args: ['filesystem', 'usage', '-b', '/mnt/anas-ahr/tank'], result: ok(usage) })
+      executor.addFixture({ command: '/usr/bin/btrfs', result: ok('') })
+      return executor
+    }
+
+    it('fold 1: the fs-grow a Resume plans alone grows a filesystem still at its old size, then completes', async () => {
+      const executor = afterLvextendWorld(P1_LV_BYTES)
+      await writeIntent('tank', mkIntent([X, Y, Z]), { dir })
+      const outcome = await runOn(executor, tail(['fs-grow']), 8 * GIB)
+      assert.equal(outcome.ok, true, outcome.error)
+      assert.deepEqual(mutatingCalls(executor).map(c => [c.command, ...c.args]), [['/usr/bin/btrfs', 'filesystem', 'resize', 'max', '/mnt/anas-ahr/tank']])
+      assert.equal(await readIntent('tank', dir), null)
+    })
+
+    it('fold 1: the same fs-grow on a filesystem that already fills its volume is a no-op, and the run completes', async () => {
+      const executor = afterLvextendWorld(8560574464)
+      await writeIntent('tank', mkIntent([X, Y, Z]), { dir })
+      const outcome = await runOn(executor, tail(['fs-grow']), 8 * GIB)
+      assert.equal(outcome.ok, true, outcome.error)
+      assert.deepEqual(mutatingCalls(executor), [])
+      assert.equal(await readIntent('tank', dir), null)
+    })
+
+    it('rule 1: the plan a Resume derives in P1 runs pv-create, vg-extend, lv-extend, fs-grow and completes', async () => {
+      const executor = lvmWorld('p1')
+      await writeIntent('tank', mkIntent([X, Y, Z]), { dir })
+      const outcome = await runOn(executor, tail(['pv-create', 'vg-extend', 'lv-extend', 'fs-grow']), 8 * GIB)
+      assert.equal(outcome.ok, true, outcome.error)
+      assert.deepEqual(mutatingCalls(executor).map(c => [c.command, ...c.args]), [
+        ['/usr/sbin/pvcreate', ...LVM_MIXED_BLOCK_ARGS, '/dev/md126'],
+        ['/usr/sbin/vgextend', ...LVM_MIXED_BLOCK_ARGS, 'tank', '/dev/md126'],
+        ['/usr/sbin/lvextend', ...LVM_MIXED_BLOCK_ARGS, '-l', '+100%FREE', '/dev/tank/tank-vol'],
+        ['/usr/bin/btrfs', 'filesystem', 'resize', 'max', '/mnt/anas-ahr/tank'],
+      ])
       assert.equal(await readIntent('tank', dir), null)
     })
   })

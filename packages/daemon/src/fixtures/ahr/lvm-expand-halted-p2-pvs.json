@@ -1,0 +1,13 @@
+  {
+      "report": [
+          {
+              "pv": [
+                  {"pv_name":"/dev/md126", "vg_name":"", "pv_fmt":"lvm2", "pv_attr":"---", "pv_size":"2143223808", "pv_free":"2143223808", "dev_size":"2143223808"},
+                  {"pv_name":"/dev/md127", "vg_name":"tank", "pv_fmt":"lvm2", "pv_attr":"a--", "pv_size":"6421479424", "pv_free":"4282384384", "dev_size":"6426525696"}
+              ]
+          }
+      ]
+      ,
+      "log": [
+      ]
+  }

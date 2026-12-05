@@ -9,7 +9,7 @@ import { isComposableDisk } from '@anas/shared'
 import { collectDisks } from '../routes/disks.js'
 import { guarded } from '../safety/guard.js'
 import { inventoryUnreadableMessage, isDiskStatusUnknown } from './ahr-disk-recheck.js'
-import { executeExpansion, executeReplace, expansionHotSpares, haltWithFailure, projectExistingBands, pvCatchUpSteps, readDiskTree, syncCompletionSteps, syncingAhrBands, underSizedPvBands } from './ahr-expand-exec.js'
+import { executeExpansion, executeReplace, expansionHotSpares, haltWithFailure, owedLvmSteps, projectExistingBands, pvCatchUpSteps, readDiskTree, readPoolBandPvs, syncCompletionSteps, syncingAhrBands } from './ahr-expand-exec.js'
 import { matchPartitionLabel } from './ahr-geometry.js'
 import { ahrGuard, bandLostRefusal, expansionStateRefusal, poolArrayUuids, replaceShortBandRefusal } from './ahr-guard.js'
 import { classifyPartition, readAhrPoolIdentity } from './ahr-identity.js'
@@ -228,30 +228,48 @@ async function withInFlightSyncSteps(executor: CommandExecutor, pool: AhrPool, b
 }
 
 /**
- * Add the pv-resize catch-up for bands whose reshape ALREADY finished but whose
- * PV was never resized (issue #13).
+ * Add the LVM catch-up a Resume owes, derived from what LVM reports for the
+ * pool's band arrays (issue #13, cr5.pv; {@link owedLvmSteps}): a pv-create
+ * for a band array with no PV, a pv-resize for a PV smaller than its grown
+ * array, a vg-extend for a PV outside the pool's VG, and the lv-extend +
+ * fs-grow for free space on the band PVs the volume has not taken.
  *
  * The sibling of {@link withInFlightSyncSteps}, for the window just after it:
- * that one covers "the sync is still running, its tail is still owed", this one
- * covers "the sync ended, the tail was never delivered". Both exist because
- * §2.3 planning reads md state, and md state alone cannot distinguish an
- * expansion that finished from one that stopped one step short of finishing.
+ * that one covers "the sync is still running, its tail is still owed", this
+ * one covers "the sync ended (or the band was built), the tail was never
+ * delivered". Both exist because §2.3 planning reads md state and plans
+ * pv-create and vg-extend only for a band it creates in this plan, and md
+ * state alone cannot tell an expansion that finished from one that stopped
+ * short of the filesystem.
  *
- * Bands already carrying a pv-resize in the plan are skipped — a fresh expand
- * plans its own, and duplicating them would only re-run a no-op step.
+ * A band step the plan already carries is not planned again. Without a new
+ * band step, a vg-extend, lv-extend or fs-grow the plan already has is not
+ * planned again either; a new band step brings the whole tail again after it
+ * by design, because the plan's earlier vg-extend ran before that band had
+ * its PV (review F3).
+ * Returns the refusal sentence instead when the read failed or the catch-up
+ * may not run (fail closed: nothing is planned from it).
  */
-async function withPvCatchUpSteps(executor: CommandExecutor, pool: AhrPool, bundle: PlanBundle, mdadmConfPath?: string): Promise<PlanBundle> {
-  const planned = new Set(bundle.plan.steps.filter(s => s.kind === 'pv-resize').map(s => s.target))
-  const bands = (await underSizedPvBands(executor, pool.name, mdadmConfPath))
-    .filter(band => !planned.has(`md/${pool.name}-r${band}`))
-  if (bands.length === 0)
+async function withLvmCatchUpSteps(executor: CommandExecutor, pool: AhrPool, bundle: PlanBundle, mdadmConfPath?: string): Promise<PlanBundle | { refused: string }> {
+  const answer = owedLvmSteps(pool.name, await readPoolBandPvs(executor, pool.name, mdadmConfPath))
+  if (answer.status === 'refused')
+    return { refused: answer.sentence }
+  const steps = bundle.plan.steps
+  const planned = (kind: string, band?: number) => steps.some(s => s.kind === kind && (band === undefined || s.target === `md/${pool.name}-r${band}`))
+  const catchUp = pvCatchUpSteps(pool.name, pool.lv.name, {
+    pvCreate: answer.owed.pvCreate.filter(band => !planned('pv-create', band)),
+    pvResize: answer.owed.pvResize.filter(band => !planned('pv-resize', band)),
+    vgExtend: planned('vg-extend') ? [] : answer.owed.vgExtend,
+    lvExtend: answer.owed.lvExtend && !planned('lv-extend'),
+    // btrfs resizes only a mounted filesystem: on a pool that is not mounted
+    // the step could only halt the Resume (a replace's, too), so it is left
+    // out and the next Resume of a mounted pool answers.
+    fsGrow: answer.owed.fsGrow && !planned('fs-grow') && pool.mounted === true,
+  })
+  if (catchUp.length === 0)
     return bundle
-  const base = bundle.plan.steps.length
-  const steps = [
-    ...bundle.plan.steps,
-    ...pvCatchUpSteps(pool.name, pool.lv.name, bands).map((s, i) => ({ ...s, index: base + i })),
-  ]
-  return { ...bundle, plan: { ...bundle.plan, steps } }
+  const base = steps.length
+  return { ...bundle, plan: { ...bundle.plan, steps: [...steps, ...catchUp.map((s, i) => ({ ...s, index: base + i }))] } }
 }
 
 /** Collaborators the driving job needs (shared by every expansion caller). */
@@ -507,11 +525,21 @@ export async function resumeExpansion(input: ResumeExpansionInput): Promise<Resu
     // might declare itself complete mid-reshape.
     return { ok: false, reason: 'plan-error', message: `could not read md sync state: ${err instanceof Error ? err.message : String(err)}` }
   }
-  // …and with the pv-resize catch-up for reshapes that finished but never had
-  // their capacity handed up to LVM (issue #13). Fail-open by construction:
-  // underSizedPvBands returns [] when it cannot read, so an unreadable `pvs`
-  // leaves the plan exactly as it was rather than blocking a resume.
-  bundle = await withPvCatchUpSteps(executor, pool, bundle, input.mdadmConfPath)
+  // And with the LVM steps the pool's band arrays still owe (issue #13,
+  // cr5.pv). Fail closed: an unreadable `pvs` plans nothing and halts the
+  // Resume with the sentence that names it, as does a band PV of another VG.
+  let caughtUp: PlanBundle | { refused: string }
+  try {
+    caughtUp = await withLvmCatchUpSteps(executor, pool, bundle, input.mdadmConfPath)
+  }
+  catch (err) {
+    // The band arrays could not be resolved (an unreadable mdstat): the same
+    // refusal as the md sync-state read above.
+    return { ok: false, reason: 'plan-error', message: `could not read the pool's band arrays: ${err instanceof Error ? err.message : String(err)}` }
+  }
+  if ('refused' in caughtUp)
+    return { ok: false, reason: 'plan-error', message: caughtUp.refused }
+  bundle = caughtUp
 
   const running: AhrExpansionIntent = { ...intent, state: 'running' }
   try {
