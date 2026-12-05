@@ -13,8 +13,8 @@ import {
   rcloneFailureMessage,
   rcloneRunCompleted,
   readCloudSourceView,
-  snapshotSyncRefusal,
   sourceNotAnsweringRefusal,
+  syncRefusal,
 } from './cloud-runner.js'
 import { RCLONE, remoteSecretValues } from './rclone-config.js'
 import { assertNoSecretValues, maskSecretValues } from './secret-argv.js'
@@ -317,7 +317,10 @@ export async function runPreview(
   // run's sentence. The look needs no boundary walk: the excludes come from
   // the complete reads.
   const view = await readCloudSourceView(executor, task.source, deps.realSource ?? task.source, deps.consistencyOptions ?? {}, { walk: false })
-  const refusedSync = snapshotSyncRefusal(view, task.source, task.mode)
+  // cr5.cs: a live-mode sync the run would refuse (a mount configured below
+  // the source is not there) fails the look with the run's sentence, judged
+  // on the source guard's facts as they are now.
+  const refusedSync = syncRefusal(view, await readSourceGuardFacts(executor, deps.fstabPath, [task.source]), task.source, task.mode)
   if (refusedSync)
     throw new Error(refusedSync)
   const args = buildRcloneArgs(task, deps.paths.configFile, source, {

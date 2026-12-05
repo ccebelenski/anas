@@ -14,6 +14,7 @@ import { cloudPreviewDeps, previewCloudSync, PreviewRefusal, resolveSourceChecke
 import { buildRcloneArgs, nestedFilesystemExcludes, nestedProgressLine, rcloneGlobLiteral, readExcludedNested, runCloudSync, ZFS_FILESYSTEMS_ARGS } from '../cloud-runner.js'
 import { RCLONE } from '../rclone-config.js'
 import { sharePathProbeArgs } from '../share-path.js'
+import { ZFS_MOUNT_FACTS_ARGS } from '../source-guard.js'
 import { passThroughRealpath } from './cloud-realpath-passthrough.js'
 
 /**
@@ -324,6 +325,9 @@ describe('cr3 CLOUD-H3: a snapshot-mode run leaves the nested filesystems out', 
       h.mock.addFixture({ command: FINDMNT, args: ['--json'], result: { stdout: findmntJson([{ target: join(h.source, 'photos'), source: 'tank/pictures/photos', fstype: 'zfs' }]), stderr: '', exitCode: 0 } })
       h.mock.addFixture({ command: TIMEOUT, argsMatch: args => args.includes(FIND), result: { stdout: `50\t${h.source}\n51\t${join(h.source, 'photos')}\n`, stderr: '', exitCode: 0 } })
       h.mock.addFixture({ command: RCLONE, result: { stdout: '', stderr: `${FINAL_STATS}\n`, exitCode: 0 } })
+      // cr5.cs: the source guard's ZFS mount facts agree with the table — the
+      // nested dataset is mounted (a live sync refuses when they cannot be read).
+      h.mock.addFixture({ command: ZFS, args: [...ZFS_MOUNT_FACTS_ARGS], result: { stdout: `tank/pictures/photos\t${join(h.source, 'photos')}\ton\tyes\n`, stderr: '', exitCode: 0 } })
       const result = await runCloudSync(h.mock, runDeps(h, { mode: 'sync' }), () => {})
       assert.equal(result.consistency.consistency, 'live')
       const call = h.mock.calls.find(c => c.command === RCLONE)!

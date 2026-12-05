@@ -21,6 +21,7 @@ import { CATALOG_SHELL_TIMEOUT_S } from '../../services/backup-catalog.js'
 import { PREVIEW_TIMEOUT_S } from '../../services/cloud-preview.js'
 import { RCLONE, rcloneBaseArgs } from '../../services/rclone-config.js'
 import { PROBE_TIMEOUT_S } from '../../services/rclone-probe.js'
+import { ZFS_MOUNT_FACTS_ARGS } from '../../services/source-guard.js'
 import { RCLONE_NOT_INSTALLED, UNSAVED_TEST_OPERATION } from '../cloud.js'
 import { settleJobs } from './settle-jobs.js'
 
@@ -235,6 +236,9 @@ describe('cr.48 the cloud reads as jobs (preview, remote test)', () => {
     const mock = mockOf(server)
     mock.clearFixtures()
     mock.addFixture({ command: '/usr/bin/findmnt', result: { stdout: READABLE_MOUNT_TABLE, stderr: '', exitCode: 0 } })
+    // cr5.cs: a live-mode sync refuses when the source guard's ZFS mount
+    // facts could not be read; this node has no pool (`zfs list` exit 0).
+    mock.addFixture({ command: '/usr/sbin/zfs', args: [...ZFS_MOUNT_FACTS_ARGS], result: { stdout: '', stderr: '', exitCode: 0 } })
     passThroughRealpath(mock)
     mock.addFixture({ command: RCLONE, args: ['version'], result: { stdout: 'rclone v1.60.1\n', stderr: '', exitCode: 0 } })
     mock.addFixture({ command: RCLONE, args: [...rcloneBaseArgs(configFile), 'config', 'providers'], result: { stdout: '[]', stderr: '', exitCode: 0 } })

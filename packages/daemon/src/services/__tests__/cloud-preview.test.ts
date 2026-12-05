@@ -17,6 +17,7 @@ import {
 } from '../cloud-preview.js'
 import { RCLONE_LOG_ARGS, RcloneLogReader } from '../cloud-runner.js'
 import { RCLONE } from '../rclone-config.js'
+import { ZFS_MOUNT_FACTS_ARGS } from '../source-guard.js'
 import { passThroughRealpath } from './cloud-realpath-passthrough.js'
 
 /**
@@ -107,6 +108,9 @@ async function harness(opts: { findmnt?: string, fstab?: string, source?: 'dir' 
   await writeFile(fstab, opts.fstab ?? 'UUID=deadbeef / ext4 defaults 0 1\n', 'utf-8')
   const mock = new MockExecutor()
   mock.addFixture({ command: FINDMNT, args: ['--json'], result: { stdout: opts.findmnt ?? findmntJson(), stderr: '', exitCode: 0 } })
+  // cr5.cs: a live-mode sync refuses when the source guard's ZFS mount facts
+  // could not be read; this node has no pool (`zfs list` exit 0).
+  mock.addFixture({ command: ZFS, args: [...ZFS_MOUNT_FACTS_ARGS], result: { stdout: '', stderr: '', exitCode: 0 } })
   // cr3 (second review): the preview resolves its source CHECKED.
   passThroughRealpath(mock)
   return {

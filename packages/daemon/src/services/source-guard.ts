@@ -96,10 +96,14 @@ export interface SourceGuardFacts {
    */
   mountTableUnavailable: boolean
   /**
-   * The ZFS mount facts could not be read (`zfs list` failed). While true a
-   * path below a live ZFS mount is not provably mounted and is refused.
+   * The ZFS mount facts could not be read (`zfs list` failed, answered a row
+   * that does not parse, or the command is missing while ZFS is mounted).
+   * While true a path below a live ZFS mount is not provably mounted and is
+   * refused.
    */
   zfsFactsUnavailable: boolean
+  /** cr5.cs fold 1: why the ZFS mount facts could not be read, when {@link zfsFactsUnavailable}. */
+  zfsFactsProblem?: string
   /**
    * cr3.backup (handed by the cloud builder): /etc/fstab exists but could not
    * be read — the reason. Absent when it was read, or is simply not there.
@@ -110,6 +114,9 @@ export interface SourceGuardFacts {
   fstabUnavailable?: string
 }
 
+/** The ZFS mount facts read: one tab-separated row per filesystem (exported for the test worlds that answer it). */
+export const ZFS_MOUNT_FACTS_ARGS = ['list', '-H', '-p', '-t', 'filesystem', '-o', 'name,mountpoint,canmount,mounted'] as const
+
 /** One row of `zfs list -H -p -t filesystem -o name,mountpoint,canmount,mounted`. */
 interface ZfsMountRow {
   name: string
@@ -118,27 +125,58 @@ interface ZfsMountRow {
   mounted: boolean
 }
 
-const CANMOUNT_VALUES = new Set(['on', 'off', 'noauto'])
+const CANMOUNT_VALUES: ReadonlySet<string> = new Set(['on', 'off', 'noauto'])
 
 /**
- * Parse the ZFS mount facts. Total: a line that is not exactly the four
- * columns with a path mountpoint and the known property words is skipped —
- * `legacy` / `none` mountpoints are not ZFS-managed mounts (a legacy one is an
- * fstab line, and the fstab half covers it).
+ * THE shape check for a `zfs list -H -t filesystem -o name,mountpoint,canmount`
+ * answer, with `,mounted` when `withMounted` (cr5.cs fold 1: the cloud
+ * runner's complete nested read, cr3 second review E1, and the source guard's
+ * mount facts share it). Every non-empty line must be exactly the columns
+ * asked for: a name, a mountpoint (a path, or a word such as `legacy` or
+ * `none`), a canmount ZFS knows and, when asked, `yes` or `no`. A line that
+ * is not such a row means the answer is not the whole list — a FAILED read,
+ * never a short one: the problem names the line.
  */
-export function parseZfsMountFacts(text: string): ZfsMountRow[] {
-  const rows: ZfsMountRow[] = []
+export function checkZfsFilesystemRows(text: string, withMounted: boolean): { rows: string[][] } | { problem: string } {
+  const columns = withMounted ? 4 : 3
+  const rows: string[][] = []
   for (const line of text.split('\n')) {
-    const cols = line.split('\t')
-    if (cols.length !== 4)
+    if (line === '')
       continue
-    const [name, mountpoint, canmount, mounted] = cols.map(c => c.trim())
-    if (!name || !mountpoint.startsWith('/') || !CANMOUNT_VALUES.has(canmount) || (mounted !== 'yes' && mounted !== 'no'))
-      continue
-    rows.push({ name, mountpoint, canmount, mounted: mounted === 'yes' })
+    const f = line.split('\t')
+    if (f.length !== columns || f[0] === '' || f[1] === '' || !CANMOUNT_VALUES.has(f[2]!) || (withMounted && f[3] !== 'yes' && f[3] !== 'no'))
+      return { problem: `zfs list answered a row that does not parse: ${JSON.stringify(line.slice(0, 120))}` }
+    rows.push(f)
   }
-  return rows
+  return { rows }
 }
+
+/**
+ * Parse the ZFS mount facts through {@link checkZfsFilesystemRows}: a line
+ * that is not a row fails the whole answer. Rows whose mountpoint is not a
+ * path (`legacy`, `none`) are real rows that name no ZFS-managed mount (a
+ * legacy one is an fstab line, and the fstab half covers it) and are left out.
+ */
+export function parseZfsMountFacts(text: string): { rows: ZfsMountRow[] } | { problem: string } {
+  const checked = checkZfsFilesystemRows(text, true)
+  if ('problem' in checked)
+    return checked
+  return {
+    rows: checked.rows
+      .filter(f => f[1]!.startsWith('/'))
+      .map(([name, mountpoint, canmount, mounted]) => ({ name: name!, mountpoint: mountpoint!, canmount: canmount!, mounted: mounted === 'yes' })),
+  }
+}
+
+/**
+ * What the ZFS mount facts read answered (cr5.cs fold 1), one code per
+ * outcome: the text; `absent` — the `zfs` command does not exist (spawn
+ * ENOENT), so the node has no ZFS datasets; or `unreadable` with why.
+ */
+export type ZfsMountRead
+  = | { code: 'ok', text: string }
+    | { code: 'absent' }
+    | { code: 'unreadable', problem: string }
 
 /**
  * Build the facts from the texts. PURE, so every case in the matrix (source
@@ -149,8 +187,12 @@ export function parseZfsMountFacts(text: string): ZfsMountRow[] {
 export function buildSourceGuardFacts(
   fstabText: string,
   findmntText: string,
-  /** `zfs list` output; null = the read FAILED (not "no datasets"). */
-  zfsText: string | null = '',
+  /**
+   * The ZFS mount facts: what the read answered ({@link ZfsMountRead}), or its
+   * text alone (the read answered), or null (the read FAILED, not "no
+   * datasets").
+   */
+  zfsRead: ZfsMountRead | string | null = '',
   realpaths: Map<string, string> = new Map(),
   /** cr3.backup: why /etc/fstab could not be read (absent = it was, or it does not exist). */
   fstabUnavailable?: string,
@@ -169,7 +211,22 @@ export function buildSourceGuardFacts(
       fstype: e.fstype,
       disabled: e.disabled === true,
     }))
-  const zfs: UnmountedMount[] = parseZfsMountFacts(zfsText ?? '').map(r => ({
+  const read: ZfsMountRead = zfsRead === null
+    ? { code: 'unreadable', problem: 'zfs list failed' }
+    : typeof zfsRead === 'string' ? { code: 'ok', text: zfsRead } : zfsRead
+  const parsed = read.code === 'ok' ? parseZfsMountFacts(read.text) : { rows: [] }
+  // Fail closed: a read that failed, an answer with a row that does not
+  // parse, and a missing command on a node whose mount table shows ZFS
+  // mounted (ZFS is there; only its tool is not) are all unreadable. A
+  // missing command with no ZFS mounted is a node without ZFS: no datasets.
+  const zfsProblem = read.code === 'unreadable'
+    ? read.problem
+    : 'problem' in parsed
+      ? parsed.problem
+      : read.code === 'absent' && nodes.some(n => n.fstype === 'zfs')
+        ? `${ZFS} is missing while the mount table shows ZFS filesystems mounted`
+        : undefined
+  const zfs: UnmountedMount[] = ('rows' in parsed && zfsProblem === undefined ? parsed.rows : []).map(r => ({
     mountpoint: r.mountpoint,
     source: r.name,
     fstype: 'zfs',
@@ -185,24 +242,32 @@ export function buildSourceGuardFacts(
     // at least `/` mounted, so zero rows can only mean the read failed — and
     // without it EVERY path would look like it sits on an unmounted `/`.
     mountTableUnavailable: nodes.length === 0,
-    zfsFactsUnavailable: zfsText === null,
+    zfsFactsUnavailable: zfsProblem !== undefined,
+    ...(zfsProblem !== undefined ? { zfsFactsProblem: zfsProblem } : {}),
     ...(fstabUnavailable !== undefined ? { fstabUnavailable } : {}),
   }
 }
 
 /**
- * `zfs list` for the mount facts; null when the read failed. A node without a
- * single pool answers exit 0 with nothing, which is "no datasets", not a
- * failure. (A node without ZFS at all has no live ZFS mount either, so the
- * unavailable verdict never fires there.)
+ * `zfs list` for the mount facts, one code per outcome ({@link ZfsMountRead}).
+ * A node without a single pool answers exit 0 with nothing: `ok` with no
+ * rows, "no datasets". A node without the `zfs` command (spawn ENOENT) is
+ * `absent`: it has no datasets either, unless its mount table shows ZFS
+ * mounted ({@link buildSourceGuardFacts} judges that). Any other spawn
+ * failure and a non-zero exit are `unreadable`, with why.
  */
-async function readZfsMountText(executor: CommandExecutor): Promise<string | null> {
+async function readZfsMountText(executor: CommandExecutor): Promise<ZfsMountRead> {
   try {
-    const r = await executor.exec(ZFS, ['list', '-H', '-p', '-t', 'filesystem', '-o', 'name,mountpoint,canmount,mounted'])
-    return r.exitCode === 0 ? r.stdout : null
+    const r = await executor.exec(ZFS, [...ZFS_MOUNT_FACTS_ARGS])
+    if (r.exitCode === 0)
+      return { code: 'ok', text: r.stdout }
+    const said = r.stderr.trim().split('\n')[0]
+    return { code: 'unreadable', problem: `zfs list exited ${r.exitCode}${said ? `: ${said}` : ''}` }
   }
-  catch {
-    return null
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT')
+      return { code: 'absent' }
+    return { code: 'unreadable', problem: `zfs list could not run: ${err instanceof Error ? err.message : String(err)}` }
   }
 }
 
@@ -283,7 +348,7 @@ export async function readSourceGuardFacts(
   // The fstab read stays first (the others do not depend on it, but a list of
   // paths is known before any of them starts).
   const unique = [...new Set(paths)]
-  const [findmntText, zfsText, resolved] = await Promise.all([
+  const [findmntText, zfsRead, resolved] = await Promise.all([
     readFindmnt(executor),
     readZfsMountText(executor),
     Promise.all(unique.map(async p => ({ path: p, real: await resolvePath(executor, p) }))),
@@ -293,7 +358,7 @@ export async function readSourceGuardFacts(
     if (real && real !== path)
       realpaths.set(path, real)
   }
-  return buildSourceGuardFacts(fstabText, findmntText, zfsText, realpaths, fstabUnavailable)
+  return buildSourceGuardFacts(fstabText, findmntText, zfsRead, realpaths, fstabUnavailable)
 }
 
 /**
@@ -331,21 +396,94 @@ function deepestConfigured(path: string, facts: SourceGuardFacts, skipNeverMount
   return best
 }
 
+/**
+ * The verdict for ONE mountpoint and every entry configured at it: the
+ * not-there mount (`named`, with what the kernel has there instead), or null
+ * when it is there. Several configurations may name one mountpoint (two boot
+ * environments both `mountpoint=/`, an fstab line and a dataset): the
+ * mountpoint is there when ANY of them is what the kernel has.
+ */
+function notThereAt(entries: UnmountedMount[], named: UnmountedMount, facts: SourceGuardFacts): UnmountedMount | null {
+  const live = liveAtTarget(facts.live, entries[0].mountpoint)
+  if (entries.some(e => configuredIsThere(e, live)))
+    return null
+  return live.real
+    ? { ...named, mountedSource: live.real.source, mountedFstype: live.real.fstype }
+    : named
+}
+
 /** The not-there mount for one written-or-resolved path, or null. */
 function unmountedFor(path: string, facts: SourceGuardFacts, skipNeverMounted: boolean): UnmountedMount | null {
   const entries = deepestConfigured(path, facts, skipNeverMounted)
   if (entries.length === 0)
     return null
-  const live = liveAtTarget(facts.live, entries[0].mountpoint)
-  // Several configurations may name one mountpoint (two boot environments
-  // both `mountpoint=/`, an fstab line and a dataset): the mountpoint is
-  // there when ANY of them is what the kernel has.
-  if (entries.some(e => configuredIsThere(e, live)))
-    return null
-  const named = entries.find(e => e.origin !== 'zfs') ?? entries[0]
-  return live.real
-    ? { ...named, mountedSource: live.real.source, mountedFstype: live.real.fstype }
-    : named
+  return notThereAt(entries, entries.find(e => e.origin !== 'zfs') ?? entries[0], facts)
+}
+
+/**
+ * Does the system mount this configured entry by itself? An fstab entry among
+ * the configured ones does (a `noauto` line never got there; a disabled line
+ * stays configured, see {@link buildSourceGuardFacts}); a ZFS dataset only
+ * with `canmount=on` — `noauto` waits for somebody to mount it and `off` is
+ * never mounted, so ANAS cannot know that either should be there now.
+ */
+function mountedByConfiguration(entry: UnmountedMount): boolean {
+  return entry.origin !== 'zfs' || entry.canmount === 'on'
+}
+
+/** What {@link unmountedMountsBelow} answers: one code per outcome. */
+export type MountsBelowVerdict
+  = | { code: 'all-there' }
+    | { code: 'not-there', mounts: UnmountedMount[] }
+    | { code: 'unreadable', what: string }
+
+/**
+ * cr5.cs: every mount the system's configuration puts strictly BELOW `path`
+ * that is not there right now — the question {@link unmountedMountFor} does
+ * not ask (it answers for the mountpoint CONTAINING the path). A run that
+ * reads `path` live sees each one as an empty directory (or as a different
+ * filesystem); for an rclone `sync` that is a delete of its copy at the
+ * destination.
+ *
+ * Counted: every configured mountpoint below the path at which the system
+ * mounts something by itself ({@link mountedByConfiguration}); it is there
+ * when any entry configured at it is what the kernel has (an armed automount
+ * counts). The path is judged as written and, when the facts carry it, as it
+ * resolves. A mount AT the path is not below it.
+ *
+ * Fail closed: any of the three reads that failed (the fstab, the mount
+ * table, the ZFS mount facts) answers `unreadable` with the read named —
+ * without it a missing mount below the path cannot be ruled out.
+ */
+export function unmountedMountsBelow(path: string, facts: SourceGuardFacts): MountsBelowVerdict {
+  const what = unreadableFactsWhat(facts) ?? (facts.zfsFactsUnavailable ? zfsFactsUnreadableWhat(facts.zfsFactsProblem) : null)
+  if (what !== null)
+    return { code: 'unreadable', what }
+  const real = facts.realpaths.get(path)
+  const roots = real ? [path, real] : [path]
+  const byMountpoint = new Map<string, UnmountedMount[]>()
+  for (const entry of facts.configured) {
+    if (!roots.some(r => isPathWithin(r, entry.mountpoint) && !sameConfigPath(r, entry.mountpoint)))
+      continue
+    const key = configPathKey(entry.mountpoint)
+    byMountpoint.set(key, [...(byMountpoint.get(key) ?? []), entry])
+  }
+  const mounts: UnmountedMount[] = []
+  for (const entries of byMountpoint.values()) {
+    const counted = entries.filter(mountedByConfiguration)
+    if (counted.length === 0)
+      continue
+    const missing = notThereAt(entries, counted.find(e => e.origin !== 'zfs') ?? counted[0], facts)
+    if (missing)
+      mounts.push(missing)
+  }
+  mounts.sort((a, b) => (a.mountpoint < b.mountpoint ? -1 : a.mountpoint > b.mountpoint ? 1 : 0))
+  return mounts.length ? { code: 'not-there', mounts } : { code: 'all-there' }
+}
+
+/** The note a refusal adds for an fstab entry that is disabled (one wording for every sentence that names one). */
+export function fstabDisabledNote(mount: UnmountedMount): string {
+  return mount.disabled ? ' (its /etc/fstab entry is disabled)' : ''
 }
 
 /**
@@ -477,7 +615,7 @@ export function unmountedSourceRefusal(path: string, mount: UnmountedMount): str
       + `the directory would be empty or a different filesystem, so the run is refused instead of reading through it. `
       + `Mount ${mount.source} and run it again.`
   }
-  const disabled = mount.disabled ? ' (its /etc/fstab entry is disabled)' : ''
+  const disabled = fstabDisabledNote(mount)
   if (mount.mountedSource) {
     return `${where} a mount defined in /etc/fstab as ${mount.source} (${mount.fstype}), but ${mount.mountedSource} (${mount.mountedFstype ?? 'unknown type'}) is mounted there instead${disabled} - `
       + `the run would read a different filesystem than the one configured, so it is refused. `
@@ -557,9 +695,10 @@ export function unreadableFactsWhat(facts: SourceGuardFacts): string | null {
  * function feeds {@link unreadableFactsRefusal}, and treating a failed `zfs
  * list` as a whole-facts failure there would refuse every path on a ZFS-root
  * node, including paths on no ZFS at all, which is not what the guard does.
+ * `problem` (cr5.cs fold 1) is the read's own reason, when the caller has it.
  */
-export function zfsFactsUnreadableWhat(): string {
-  return 'the ZFS mount facts could not be read (zfs list failed)'
+export function zfsFactsUnreadableWhat(problem = 'zfs list failed'): string {
+  return `the ZFS mount facts could not be read (${problem})`
 }
 
 /** {@link guardSourcePath} with its own fact read — the one-shot form. */

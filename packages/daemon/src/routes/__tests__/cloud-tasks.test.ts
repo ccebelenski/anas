@@ -14,6 +14,7 @@ import { passThroughRealpath } from '../../services/__tests__/cloud-realpath-pas
 import { PREVIEW_TIMEOUT_S } from '../../services/cloud-preview.js'
 import { RCLONE, rcloneBaseArgs } from '../../services/rclone-config.js'
 import { sharePathProbeArgs } from '../../services/share-path.js'
+import { ZFS_MOUNT_FACTS_ARGS } from '../../services/source-guard.js'
 import { settleJobs } from './settle-jobs.js'
 
 /**
@@ -143,6 +144,9 @@ describe('cloud sync task routes (rclone.2)', () => {
     const mock = mockOf(server)
     mock.clearFixtures()
     mock.addFixture({ command: '/usr/bin/findmnt', result: { stdout: READABLE_MOUNT_TABLE, stderr: '', exitCode: 0 } })
+    // cr5.cs: a live-mode sync refuses when the source guard's ZFS mount
+    // facts could not be read; this node has no pool (`zfs list` exit 0).
+    mock.addFixture({ command: '/usr/sbin/zfs', args: [...ZFS_MOUNT_FACTS_ARGS], result: { stdout: '', stderr: '', exitCode: 0 } })
     passThroughRealpath(mock)
     const base = rcloneBaseArgs(configFile)
     // `config dump` reads the file ANAS holds, like the real binary.

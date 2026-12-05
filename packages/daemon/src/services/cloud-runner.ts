@@ -6,6 +6,7 @@ import type { SubvolumeLstat } from './access-walk.js'
 import type { AhrTopology } from './ahr-topology.js'
 import type { BackupSnapshotOptions, TakenSnapshot } from './backup-snapshots.js'
 import type { RcloneConfigPaths } from './rclone-config.js'
+import type { MountsBelowVerdict, SourceGuardFacts } from './source-guard.js'
 import { readdir, stat } from 'node:fs/promises'
 import { posix } from 'node:path'
 import { CLOUD_STATS_INTERVAL_SECS, isPathWithin } from '@anas/shared'
@@ -28,7 +29,7 @@ import { RCLONE, rcloneBaseArgs, remoteSecretValues } from './rclone-config.js'
 import { assertNoSecretValues, maskSecretValues } from './secret-argv.js'
 import { probeSharePath } from './share-path.js'
 import { formatTransientCloudSnapshot, parseTransientCloudSnapshot } from './snapshot-naming.js'
-import { guardSourcePath, readSourceGuardFacts } from './source-guard.js'
+import { checkZfsFilesystemRows, fstabDisabledNote, guardSourcePath, notThereClause, readSourceGuardFacts, unmountedMountsBelow } from './source-guard.js'
 
 /**
  * Cloud sync RUN logic (story rclone.2) — the guards, the transient snapshot,
@@ -270,7 +271,6 @@ const ZFS_SNAPDIR_RE = /(?:^|\/)\.zfs\/snapshot(?:\/|$)/
 const CONTROL_CHAR_RE = /[\x00-\x1F\x7F]/
 
 const BTRFS = '/usr/bin/btrfs'
-const ZFS_CANMOUNT_VALUES: ReadonlySet<string> = new Set(['on', 'off', 'noauto'])
 
 const ZFS = '/usr/sbin/zfs'
 /** The ZFS filesystem list the exclusion reads: name, mountpoint, canmount — tab separated (-H). */
@@ -292,16 +292,11 @@ export async function readZfsFilesystemsChecked(executor: CommandExecutor): Prom
   }
   if (r.exitCode !== 0)
     return { problem: `zfs list exited ${r.exitCode}${r.stderr.trim() ? `: ${r.stderr.trim().split('\n')[0]}` : ''}` }
-  const rows: { name: string, mountpoint: string, canmount: string }[] = []
-  for (const line of r.stdout.split('\n')) {
-    if (line === '')
-      continue
-    const f = line.split('\t')
-    if (f.length !== 3 || f[0] === '' || f[1] === '' || !ZFS_CANMOUNT_VALUES.has(f[2]!))
-      return { problem: `zfs list answered a row that does not parse: ${JSON.stringify(line.slice(0, 120))}` }
-    rows.push({ name: f[0]!, mountpoint: f[1]!, canmount: f[2]! })
-  }
-  return { rows }
+  // cr5.cs fold 1: the ONE shape check, shared with the source guard's mount facts.
+  const checked = checkZfsFilesystemRows(r.stdout, false)
+  if ('problem' in checked)
+    return checked
+  return { rows: checked.rows.map(([name, mountpoint, canmount]) => ({ name: name!, mountpoint: mountpoint!, canmount: canmount! })) }
 }
 
 /** The nested filesystems a snapshot of `real` leaves out, from the complete reads (exported for its test). */
@@ -474,14 +469,66 @@ export function nestedUnknownRefusal(source: string, why: string): string {
 }
 
 /**
- * Why a snapshot-mode SYNC of this view must not run, or null: the complete
- * nested read failed ({@link nestedUnknownRefusal}), or a nested name cannot
- * be left out. A copy never deletes and is never refused here. The run and
- * the preview ask this ONE question.
+ * cr5.cs: the refusal of a LIVE-mode sync while a mount the system's
+ * configuration puts below the source is not there (or the guard's reads
+ * could not tell), from the source guard's own verdict
+ * ({@link unmountedMountsBelow}); null when every one is there. rclone would
+ * read each missing one as an empty directory and delete its copy at the
+ * destination. ASCII only: it becomes the job error and the notification.
  */
-export function snapshotSyncRefusal(view: CloudSourceView, source: string, mode: string): string | null {
-  if (!view.snapshot || mode !== 'sync')
+export function liveSyncRefusal(source: string, verdict: MountsBelowVerdict): string | null {
+  const head = `${source} is read live and this task syncs, but`
+  const tail = 'or switch the task to copy mode, which deletes nothing.'
+  if (verdict.code === 'all-there')
     return null
+  if (verdict.code === 'unreadable') {
+    return `${head} ${verdict.what}, so ANAS cannot tell whether a mount configured below ${source} is missing. `
+      + `rclone would delete the destination's copy of a missing one, so ANAS refused the run before starting rclone. `
+      + `Run the task again once that read works, ${tail}`
+  }
+  const one = verdict.mounts.length === 1
+  const listed = verdict.mounts.map(m => `${m.mountpoint} is ${notThereClause(m)}${fstabDisabledNote(m)}`).join('; ')
+  // Fold 1 (review): a mountpoint with nothing there reads as an empty
+  // directory and is mounted; one with ANOTHER filesystem there reads as that
+  // filesystem, which is unmounted first. The consequence and the remedy are
+  // chosen per state, in this one sentence.
+  const missing = verdict.mounts.filter(m => !m.mountedSource)
+  const replaced = verdict.mounts.filter(m => m.mountedSource)
+  const reads = replaced.length === 0
+    ? `rclone would read ${one ? 'that directory' : 'those directories'} as empty and delete ${one ? 'its copy' : 'their copies'} at the destination`
+    : missing.length === 0
+      ? `rclone would read the ${one ? 'filesystem' : 'filesystems'} mounted there instead and delete at the destination each file of the ${one ? 'copy that it does' : 'copies that they do'} not hold`
+      : 'rclone would read each of those directories as it is now, empty or holding another filesystem, and delete at the destination each file of the copies that it does not find there'
+  const acts: string[] = []
+  if (replaced.length)
+    acts.push(`unmount what is mounted at ${replaced.map(m => m.mountpoint).join(', ')} and mount the configured filesystem there (or correct the configuration to name what is mounted)`)
+  if (missing.length)
+    acts.push(replaced.length ? `mount ${missing.map(m => m.mountpoint).join(', ')}` : `mount ${one ? 'it' : 'each one'}`)
+  const first: string[] = []
+  if (verdict.mounts.some(m => m.disabled))
+    first.push('enable a disabled /etc/fstab entry first')
+  if (missing.some(m => m.origin === 'zfs'))
+    first.push('for an encrypted ZFS dataset, load its key with zfs load-key first')
+  const remedy = `${acts.join('; ')}${first.length ? ` (${first.join('; ')})` : ''}`
+  return `${head} ${listed}. `
+    + `${reads}, so ANAS refused the run before starting rclone. `
+    + `${remedy.charAt(0).toUpperCase()}${remedy.slice(1)}${acts.length > 1 ? '; then run' : ' and run'} the task again, ${tail}`
+}
+
+/**
+ * Why a SYNC of this view must not run, or null — the ONE question the run
+ * and the preview ask. A copy never deletes and is never refused here.
+ *   - Snapshot mode: the complete nested read failed
+ *     ({@link nestedUnknownRefusal}), or a nested name cannot be left out.
+ *   - Live mode (cr5.cs): a mount configured below the source is not there,
+ *     or the source guard's reads could not tell ({@link liveSyncRefusal}),
+ *     judged from the source guard's facts for this source.
+ */
+export function syncRefusal(view: CloudSourceView, guardFacts: SourceGuardFacts, source: string, mode: string): string | null {
+  if (mode !== 'sync')
+    return null
+  if (!view.snapshot)
+    return liveSyncRefusal(source, unmountedMountsBelow(source, guardFacts))
   if (view.excludedUnknown !== null)
     return nestedUnknownRefusal(source, view.excludedUnknown)
   return view.unexcludable
@@ -1182,7 +1229,9 @@ export interface CloudRunDeps {
  *   3. the boundary scan and the consistency derivation, both on the source's
  *      REAL path ({@link readCloudSourceView}, cr3 CLOUD-M4); a snapshot-mode
  *      run excludes every nested filesystem (cr3 CLOUD-H3), and a snapshot-mode
- *      SYNC whose scan could not see everything is refused;
+ *      SYNC whose scan could not see everything is refused; a live-mode SYNC
+ *      is refused while a mount configured below the source is not there
+ *      (cr5.cs, {@link syncRefusal});
  *   4. the transient snapshot: sweep this task's own stale ones first, take,
  *      point rclone at the snapshot path; a `sync` judges emptiness again on
  *      the tree it will read (the snapshot root, less the excluded nested
@@ -1249,7 +1298,9 @@ export async function runCloudSync(
   // cr3 CLOUD-H3 (as corrected by the review): a snapshot-mode sync is
   // refused only when the COMPLETE nested read failed, or a nested name
   // cannot be left out. The bounded walk's caps are a display warning.
-  const refusedSync = snapshotSyncRefusal(view, task.source, task.mode)
+  // cr5.cs: a live-mode sync is refused while a mount configured below the
+  // source is not there, judged on the facts the source guard read above.
+  const refusedSync = syncRefusal(view, guardFacts, task.source, task.mode)
   if (refusedSync)
     throw new Error(refusedSync)
   if (view.snapshot && view.excludedUnknown !== null)
