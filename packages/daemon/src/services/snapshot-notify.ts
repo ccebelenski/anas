@@ -1,7 +1,9 @@
-import type { RetentionBucket, RetentionPolicy, SnapshotSchedule, SnapshotScheduleRunResult, SnapshotTarget } from '@anas/shared'
+import type { SnapshotSchedule, SnapshotScheduleRunResult, SnapshotTarget } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
+import type { KeepsSiblings, KeepsSubject } from './snapshot-retention.js'
 import type { NotifyOutcome, UnattendedNotifyBase } from './unattended-notify.js'
 import { ANAS_SNAPSHOT_NOTIFY_TEMPLATE, pveNotify } from './pve-notify.js'
+import { scheduleKeeps } from './snapshot-retention.js'
 import { PVE_OWNED_LEFT, SCHEDULE_LIST_UNREADABLE } from './snapshot-schedules.js'
 import {
   elapsedLine,
@@ -27,9 +29,6 @@ import {
  * here can carry a secret (every string comes from the schedule's own unit JSON
  * or from `zfs`/`btrfs` stderr).
  */
-
-/** Bucket order + label, oldest-to-newest, mirroring the shared RetentionBucket. */
-const BUCKETS: RetentionBucket[] = ['frequently', 'hourly', 'daily', 'weekly', 'monthly', 'yearly']
 
 /** What a finished take+prune hands back (the fire result), when it completed. */
 export type SnapshotNotifyResult = SnapshotScheduleRunResult
@@ -65,6 +64,15 @@ export interface SnapshotNotifyContext extends UnattendedNotifyBase {
   schedule: SnapshotSchedule
   /** The finished run result — absent when the run threw. */
   result?: SnapshotNotifyResult
+  /**
+   * cr5.rt fold 2: the node's schedules, so a Hybrid RAID schedule's
+   * Retention line carries the same sibling notice its row does. The body
+   * builder reads `siblings`; {@link notifyScheduleRun} fills it from
+   * `readSiblings` (the store's `readScheduleList`, which never throws) only
+   * for a Hybrid RAID schedule and only when a mail goes out.
+   */
+  siblings?: KeepsSiblings
+  readSiblings?: () => Promise<KeepsSiblings>
 }
 
 /**
@@ -102,15 +110,22 @@ export function snapshotTargetLine(target: SnapshotTarget): string {
 }
 
 /**
- * The retention policy in words (`24 hourly / 30 daily / 12 monthly`). The grid
- * renders its own compact form in browser JS (69-snapshots.js) which cannot
- * import daemon code; a mail body reads better spelled out anyway.
+ * What retention keeps of the snapshots this schedule takes, in words (cr5.rt:
+ * the retention owner's answer, the grid's Retention column spelled out). On
+ * ZFS a count for another bucket keeps none of them, so it is not listed; on a
+ * Hybrid RAID pool the line adds the owner's notice about what such a count
+ * prunes (fold 1), the count is said pool-wide, and with `siblings` the
+ * row's sibling notice rides along (fold 2).
  */
-export function retentionSummaryLine(retention: RetentionPolicy): string {
-  const parts = BUCKETS
-    .filter(b => (retention[b] ?? 0) > 0)
-    .map(b => `${retention[b]} ${b}`)
-  return parts.length ? parts.join(' / ') : 'nothing kept by policy (newest is always kept)'
+export function retentionKeepsLine(schedule: KeepsSubject, siblings?: KeepsSiblings): string {
+  const keeps = scheduleKeeps(schedule, siblings)
+  const counted = `the ${keeps.count} newest ${keeps.bucket} snapshots${
+    keeps.scope === 'pool' ? ' on this Hybrid RAID pool, whichever schedule took them' : ''}`
+  const head = keeps.ownBucket === 'counted' ? counted : keeps.warning
+  const notices = (keeps.notices ?? []).map(n => n.warning)
+  if (notices.length === 0)
+    return head
+  return [keeps.ownBucket === 'counted' ? `${head}.` : head, ...notices].join(' ')
 }
 
 /**
@@ -196,7 +211,7 @@ export function buildSnapshotNotifyBody(ctx: SnapshotNotifyContext): string {
     + `${schedule.enabled ? '' : ' (schedule disabled)'}`)
   if (excluded.length)
     lines.push(`Excluded:    ${excluded.join(', ')}`)
-  lines.push(`Retention:   ${retentionSummaryLine(schedule.retention)}`)
+  lines.push(`Retention:   ${retentionKeepsLine(schedule, ctx.siblings)}`)
   // The body ends on the facts (backup's rule) - no closing pointer to the UI.
   return lines.join('\n')
 }
@@ -217,11 +232,13 @@ export async function notifyScheduleRun(
   const outcome = snapshotNotifyOutcome(ctx)
   if (!shouldNotify(ctx.schedule.notify, outcome))
     return
+  // cr5.rt fold 2: the row's sibling notice, read only now that a mail goes out.
+  const siblings = ctx.schedule.target.kind === 'ahr' && ctx.readSiblings ? await ctx.readSiblings() : ctx.siblings
   await pveNotify(
     executor,
     notifySeverity(outcome),
     snapshotNotifyTitle(ctx.schedule, outcome),
-    buildSnapshotNotifyBody(ctx),
+    buildSnapshotNotifyBody({ ...ctx, siblings }),
     ANAS_SNAPSHOT_NOTIFY_TEMPLATE,
   )
 }

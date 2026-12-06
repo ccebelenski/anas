@@ -6,9 +6,15 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
+import { RetentionBucket, SNAPSHOT_RETENTION_PRESETS, SnapshotSchedule } from '@anas/shared'
+import { mockFixtures } from '../../fixtures/loader.js'
+import { btrfsUsageArgs } from '../../parsers/btrfs-usage.js'
+import { LVS_ARGS, VGS_ARGS } from '../../parsers/lvm-report.js'
+import { mdadmDetailExportArgs } from '../../parsers/mdadm-detail.js'
 import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
 import { createServer } from '../../server.js'
-import { parseServiceUnit } from '../../services/snapshot-schedule-units.js'
+import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS } from '../../services/ahr-topology.js'
+import { parseServiceUnit, renderServiceUnit, renderTimerUnit } from '../../services/snapshot-schedule-units.js'
 import { settleJobs } from './settle-jobs.js'
 
 const CAT = '/usr/bin/cat'
@@ -287,6 +293,284 @@ describe('snapshot schedule routes (Epic 17.3/17.4)', () => {
       parseServiceUnit(await readFile(join(dir, 'anas-snap-nightly-media.service'), 'utf-8'))?.cadence,
       'hourly',
     )
+  })
+
+  // ==========================================================================
+  //  cr5.rt — a schedule keeps what its retention says, on every cadence
+  // ==========================================================================
+  describe('the schedule\'s own retention bucket (cr5.rt)', () => {
+    const weeklyRefusal = 'ANAS would keep only the newest snapshot this schedule takes: its retention keeps 0 weekly snapshots. '
+      + 'Set "keep weekly" to how many to keep, or pick a retention preset.'
+
+    it('a create with no count for its own bucket → 400 with the way out, nothing written', async () => {
+      // The finding's shape: a weekly schedule on the old "36h / 30d / 12m".
+      const res = await create({ ...SCHEDULE, cadence: 'weekly', retention: { hourly: 36, daily: 30, monthly: 12 } })
+      assert.equal(res.statusCode, 400)
+      assert.deepEqual(res.json().error, { code: 'VALIDATION_ERROR', message: weeklyRefusal })
+      assert.deepEqual(await readdir(dir), [])
+    })
+
+    it('a create whose own bucket is 0 → 400; an own bucket of 1 is a choice → 202', async () => {
+      const zero = await create({ ...SCHEDULE, cadence: 'weekly', retention: { weekly: 0, daily: 30 } })
+      assert.equal(zero.statusCode, 400)
+      assert.equal(zero.json().error.message, weeklyRefusal)
+      const one = await create({ ...SCHEDULE, cadence: 'weekly', retention: { weekly: 1 } })
+      assert.equal(one.statusCode, 202)
+      assert.equal((await waitForJob(server, one.json().job.id)).status, 'completed')
+    })
+
+    it('every preset the dialog offers is accepted on its own cadence', async () => {
+      for (const cadence of RetentionBucket.options) {
+        for (const tier of ['minimal', 'balanced', 'aggressive'] as const) {
+          const id = `p-${cadence}-${tier}`
+          const res = await create({ ...SCHEDULE, id, cadence, retention: { [cadence]: SNAPSHOT_RETENTION_PRESETS[cadence][tier] } })
+          assert.equal(res.statusCode, 202, `${id}: ${res.body}`)
+          assert.equal((await waitForJob(server, res.json().job.id)).status, 'completed', id)
+        }
+      }
+    })
+
+    it('an update to a cadence its retention has no count for → 400, the unit untouched', async () => {
+      await waitForJob(server, (await create()).json().job.id)
+      const before = await readFile(join(dir, 'anas-snap-nightly-media.service'), 'utf-8')
+      const res = await server.inject({ method: 'PUT', url: '/v1/schedules/nightly-media', headers: JSON_HEADERS, payload: JSON.stringify({ ...SCHEDULE, cadence: 'weekly' }) })
+      assert.equal(res.statusCode, 400)
+      assert.equal(res.json().error.message, weeklyRefusal)
+      const zero = await server.inject({ method: 'PUT', url: '/v1/schedules/nightly-media', headers: JSON_HEADERS, payload: JSON.stringify({ ...SCHEDULE, retention: { daily: 0 } }) })
+      assert.equal(zero.statusCode, 400)
+      assert.match(zero.json().error.message, /keeps 0 daily snapshots/)
+      assert.equal(await readFile(join(dir, 'anas-snap-nightly-media.service'), 'utf-8'), before)
+    })
+
+    it('a schedule ALREADY stored in that shape is listed with what it really keeps and the warning; nothing rewrites it', async () => {
+      // Written as an older ANAS left it: the units are the store.
+      const stored = SnapshotSchedule.parse({ ...SCHEDULE, id: 'old-weekly', cadence: 'weekly', retention: { hourly: 36, daily: 30, monthly: 12 } })
+      await writeFile(join(dir, 'anas-snap-old-weekly.service'), renderServiceUnit(stored))
+      await writeFile(join(dir, 'anas-snap-old-weekly.timer'), renderTimerUnit(stored))
+      await waitForJob(server, (await create()).json().job.id)
+
+      const list = await server.inject({ method: 'GET', url: '/v1/schedules' })
+      const rows = (list.json() as { data: SnapshotScheduleStatus[] }).data
+      const old = rows.find(r => r.schedule.id === 'old-weekly')
+      assert.deepEqual(old?.schedule.retention, { hourly: 36, daily: 30, monthly: 12 }, 'shown as stored, never rewritten')
+      assert.deepEqual(old?.keeps, {
+        bucket: 'weekly',
+        count: 1,
+        ownBucket: 'unset',
+        scope: 'schedule',
+        warning: 'ANAS keeps only the newest snapshot this schedule takes: its retention keeps 0 weekly snapshots. '
+          + 'Edit the schedule and set "keep weekly" to how many to keep, or pick a retention preset.',
+      })
+      const good = rows.find(r => r.schedule.id === 'nightly-media')
+      assert.deepEqual(good?.keeps, { bucket: 'daily', count: 7, ownBucket: 'counted', scope: 'schedule' })
+
+      // The detail says the same.
+      const one = await server.inject({ method: 'GET', url: '/v1/schedules/old-weekly' })
+      assert.equal(one.json().data.keeps.ownBucket, 'unset')
+    })
+
+    // Fold 1 (operator ruling 2026-12-05): on a Hybrid RAID pool (no stamp) a
+    // count for another bucket prunes the pool's snapshots of that period,
+    // other schedules' included. The review's case.
+    const VAULT = { kind: 'ahr' as const, pool: 'vault' }
+    const AHR_DAILY = { ...SCHEDULE, id: 'daily-vault', name: 'Daily vault', target: VAULT, retention: { daily: 30, hourly: 36 } }
+    const AHR_HOURLY = { ...SCHEDULE, id: 'hourly-vault', name: 'Hourly vault', target: VAULT, cadence: 'hourly' as const, retention: { hourly: 48 } }
+    const ahrRefusal = 'On a Hybrid RAID pool ANAS prunes the pool\'s snapshots of every period a schedule\'s retention names, whichever schedule took them, '
+      + 'so "keep hourly" here would prune other schedules\' hourly snapshots. Remove "keep hourly" and keep only "keep daily"; give each cadence its own schedule.'
+
+    async function storeUnits(raw: unknown): Promise<void> {
+      const s = SnapshotSchedule.parse(raw)
+      await writeFile(join(dir, `anas-snap-${s.id}.service`), renderServiceUnit(s))
+      await writeFile(join(dir, `anas-snap-${s.id}.timer`), renderTimerUnit(s))
+    }
+
+    it('a Hybrid RAID create with a count for another bucket → 400 naming it, nothing written', async () => {
+      const res = await create(AHR_DAILY)
+      assert.equal(res.statusCode, 400)
+      assert.deepEqual(res.json().error, { code: 'VALIDATION_ERROR', message: ahrRefusal })
+      const zero = await create({ ...AHR_DAILY, retention: { daily: 30, hourly: 0 } })
+      assert.equal(zero.statusCode, 400, 'a present 0 prunes the pool\'s whole bucket: refused too')
+      assert.equal(zero.json().error.message, ahrRefusal)
+      assert.deepEqual(await readdir(dir), [])
+    })
+
+    it('a Hybrid RAID update that adds another bucket → 400, both unit files byte-identical', async () => {
+      await storeUnits({ ...AHR_DAILY, retention: { daily: 30 } })
+      const service = await readFile(join(dir, 'anas-snap-daily-vault.service'), 'utf-8')
+      const timer = await readFile(join(dir, 'anas-snap-daily-vault.timer'), 'utf-8')
+      const res = await server.inject({ method: 'PUT', url: '/v1/schedules/daily-vault', headers: JSON_HEADERS, payload: JSON.stringify(AHR_DAILY) })
+      assert.equal(res.statusCode, 400)
+      assert.equal(res.json().error.message, ahrRefusal)
+      assert.equal(await readFile(join(dir, 'anas-snap-daily-vault.service'), 'utf-8'), service)
+      assert.equal(await readFile(join(dir, 'anas-snap-daily-vault.timer'), 'utf-8'), timer)
+    })
+
+    it('every preset passes the retention door on a Hybrid RAID target (the next check, the pool read, answers)', async () => {
+      // A readable node with no md arrays: the target check's own 400 proves
+      // the retention gate let the body through.
+      mockOf(server).addFixture({ command: CAT, args: [...MDSTAT_CAT_ARGS], result: EMPTY_MDSTAT })
+      for (const cadence of RetentionBucket.options) {
+        for (const tier of ['minimal', 'balanced', 'aggressive'] as const) {
+          const res = await create({ ...AHR_DAILY, id: `a-${cadence}-${tier}`, cadence, retention: { [cadence]: SNAPSHOT_RETENTION_PRESETS[cadence][tier] } })
+          assert.equal(res.statusCode, 400, `${cadence}/${tier}`)
+          assert.match(res.json().error.message, /AHR pool 'vault' not found/, `${cadence}/${tier}`)
+        }
+      }
+    })
+
+    it('a ZFS create with counts for other buckets is accepted (they keep none of what it takes)', async () => {
+      const res = await create({ ...SCHEDULE, retention: { daily: 30, hourly: 36, monthly: 12 } })
+      assert.equal(res.statusCode, 202, res.body)
+      assert.equal((await waitForJob(server, res.json().job.id)).status, 'completed')
+    })
+
+    it('a Hybrid RAID schedule ALREADY stored in that shape is listed as stored, its row and its sibling\'s say what it does', async () => {
+      await storeUnits(AHR_DAILY)
+      await storeUnits(AHR_HOURLY)
+      const rows = ((await server.inject({ method: 'GET', url: '/v1/schedules' })).json() as { data: SnapshotScheduleStatus[] }).data
+      const d = rows.find(r => r.schedule.id === 'daily-vault')
+      const h = rows.find(r => r.schedule.id === 'hourly-vault')
+      assert.deepEqual(d?.schedule.retention, { daily: 30, hourly: 36 }, 'never rewritten')
+      assert.deepEqual(d?.keeps?.notices?.map(n => n.code), ['prunes-other-schedules'])
+      assert.deepEqual(h?.keeps?.notices?.map(n => n.code), ['pruned-by-other-schedule'])
+      assert.equal(h?.keeps?.scope, 'pool', 'a Hybrid RAID count is the pool\'s')
+      assert.match(h?.keeps?.notices?.[0].warning ?? '', /^Schedule 'Daily vault' also prunes this pool's hourly snapshots: .* so each run of 'Daily vault' leaves at most 36 of them\./)
+      // The detail reads the list too, and says the same.
+      const one = await server.inject({ method: 'GET', url: '/v1/schedules/hourly-vault' })
+      assert.deepEqual(one.json().data.keeps.notices.map((n: { code: string }) => n.code), ['pruned-by-other-schedule'])
+    })
+
+    // ------------------------------------------------------------------
+    //  Fold 4 (operator ruling 2026-12-06): Disable is never refused for a
+    //  retention the operator did not change. The panel's Enable/Disable PUTs
+    //  the stored schedule whole with only `enabled` flipped, so a schedule
+    //  stored before this rule with a refused retention must still switch off.
+    // ------------------------------------------------------------------
+    const OLD_WEEKLY = { ...SCHEDULE, id: 'old-weekly', cadence: 'weekly' as const, retention: { hourly: 36, daily: 30, monthly: 12 } }
+    const AHR0 = { kind: 'ahr' as const, pool: 'ahr0' }
+    const AHR0_DAILY = { ...SCHEDULE, id: 'daily-ahr0', name: 'Daily ahr0', target: AHR0, retention: { daily: 30, hourly: 36 } }
+
+    async function putSchedule(id: string, payload: unknown) {
+      return server.inject({ method: 'PUT', url: `/v1/schedules/${id}`, headers: JSON_HEADERS, payload: JSON.stringify(payload) })
+    }
+
+    /**
+     * Re-arm the live Hybrid RAID topology on the cleared mock (the stage-0
+     * `ahr0` pool, the same bytes the mock server replays), with the §12
+     * subvolume-layout mount — the stored findmnt fixture mounts `subvol=/`
+     * (flat), which the target check refuses for snapshots.
+     */
+    function armAhr0(): void {
+      const mock = mockOf(server)
+      mock.addFixture({ command: CAT, args: [...MDSTAT_CAT_ARGS], result: mockFixtures.ahrMdstat() })
+      mock.addFixture({ command: '/usr/sbin/mdadm', args: mdadmDetailExportArgs('/dev/md127'), result: mockFixtures.ahrMdadmExportR1() })
+      mock.addFixture({ command: '/usr/sbin/mdadm', args: mdadmDetailExportArgs('/dev/md126'), result: mockFixtures.ahrMdadmExportR2() })
+      mock.addFixture({ command: '/usr/bin/lsblk', args: [...AHR_LSBLK_ARGS], result: mockFixtures.ahrLsblk() })
+      mock.addFixture({ command: '/usr/bin/ls', args: ['-la', '/dev/disk/by-id/'], result: mockFixtures.diskByIdListing() })
+      mock.addFixture({ command: '/usr/sbin/vgs', args: [...VGS_ARGS], result: mockFixtures.ahrVgs() })
+      mock.addFixture({ command: '/usr/sbin/pvs', result: { stdout: JSON.stringify({ report: [{ pv: [] }] }), stderr: '', exitCode: 0 } })
+      mock.addFixture({ command: '/usr/sbin/lvs', args: [...LVS_ARGS], result: mockFixtures.ahrLvs() })
+      const layoutMount = { filesystems: [
+        { target: '/', source: '/dev/sda1', fstype: 'ext4', options: 'rw,relatime,errors=remount-ro' },
+        { target: '/mnt/anas-ahr/ahr0', source: '/dev/mapper/ahr0-ahr0--vol', fstype: 'btrfs', options: 'rw,relatime,space_cache=v2,subvolid=256,subvol=/@data' },
+      ] }
+      mock.addFixture({ command: '/usr/bin/findmnt', args: [...AHR_FINDMNT_ARGS], result: { stdout: JSON.stringify(layoutMount), stderr: '', exitCode: 0 } })
+      mock.addFixture({ command: '/usr/bin/btrfs', args: btrfsUsageArgs('/mnt/anas-ahr/ahr0'), result: mockFixtures.ahrBtrfsUsage() })
+    }
+
+    it('fold 4: disabling a stored ZFS schedule whose own bucket has no count → 202, the retention stored as it was', async () => {
+      await storeUnits(OLD_WEEKLY)
+      const res = await putSchedule('old-weekly', { ...OLD_WEEKLY, enabled: false })
+      assert.equal(res.statusCode, 202, res.body)
+      assert.equal((await waitForJob(server, res.json().job.id)).status, 'completed')
+      const unit = parseServiceUnit(await readFile(join(dir, 'anas-snap-old-weekly.service'), 'utf-8'))
+      assert.equal(unit?.enabled, false)
+      assert.deepEqual(unit?.retention, { hourly: 36, daily: 30, monthly: 12 }, 'never rewritten')
+    })
+
+    it('fold 4: disabling a stored Hybrid RAID schedule with a count for another bucket → 202', async () => {
+      armAhr0()
+      await storeUnits(AHR0_DAILY)
+      const res = await putSchedule('daily-ahr0', { ...AHR0_DAILY, enabled: false })
+      assert.equal(res.statusCode, 202, res.body)
+      assert.equal((await waitForJob(server, res.json().job.id)).status, 'completed')
+      const unit = parseServiceUnit(await readFile(join(dir, 'anas-snap-daily-ahr0.service'), 'utf-8'))
+      assert.equal(unit?.enabled, false)
+      assert.deepEqual(unit?.retention, { daily: 30, hourly: 36 }, 'never rewritten')
+    })
+
+    it('fold 4: enabling a stored bad schedule answers the same 400 as today — the exemption is only for a disable', async () => {
+      await storeUnits({ ...OLD_WEEKLY, enabled: false })
+      const zfs = await putSchedule('old-weekly', OLD_WEEKLY)
+      assert.equal(zfs.statusCode, 400)
+      assert.equal(zfs.json().error.message, weeklyRefusal)
+
+      await storeUnits({ ...AHR0_DAILY, enabled: false })
+      const ahr = await putSchedule('daily-ahr0', AHR0_DAILY)
+      assert.equal(ahr.statusCode, 400)
+      assert.equal(ahr.json().error.message, ahrRefusal)
+    })
+
+    it('fold 4: a PUT that disables AND changes the retention or cadence to a refused one → 400, the unit untouched', async () => {
+      await storeUnits(OLD_WEEKLY)
+      const before = await readFile(join(dir, 'anas-snap-old-weekly.service'), 'utf-8')
+      const res = await putSchedule('old-weekly', { ...OLD_WEEKLY, enabled: false, retention: { daily: 30, monthly: 12 } })
+      assert.equal(res.statusCode, 400)
+      assert.equal(res.json().error.message, weeklyRefusal)
+      assert.equal(await readFile(join(dir, 'anas-snap-old-weekly.service'), 'utf-8'), before)
+
+      // The cadence half on the Hybrid RAID shape: the same retention under a
+      // cadence that makes its daily count prune the pool's daily set.
+      await storeUnits(AHR0_DAILY)
+      const cad = await putSchedule('daily-ahr0', { ...AHR0_DAILY, enabled: false, cadence: 'hourly' })
+      assert.equal(cad.statusCode, 400)
+      assert.match(cad.json().error.message, /Remove "keep daily" and keep only "keep hourly"/)
+    })
+
+    it('fold 4: an already-disabled bad schedule edited only in name and notify stays writable → 202', async () => {
+      await storeUnits({ ...OLD_WEEKLY, enabled: false })
+      const zfs = await putSchedule('old-weekly', { ...OLD_WEEKLY, enabled: false, name: 'Renamed weekly', notify: 'always' })
+      assert.equal(zfs.statusCode, 202, zfs.body)
+      assert.equal((await waitForJob(server, zfs.json().job.id)).status, 'completed')
+      const unit = parseServiceUnit(await readFile(join(dir, 'anas-snap-old-weekly.service'), 'utf-8'))
+      assert.equal(unit?.name, 'Renamed weekly')
+      assert.equal(unit?.notify, 'always')
+      assert.deepEqual(unit?.retention, { hourly: 36, daily: 30, monthly: 12 })
+
+      armAhr0()
+      await storeUnits({ ...AHR0_DAILY, enabled: false })
+      const ahr = await putSchedule('daily-ahr0', { ...AHR0_DAILY, enabled: false, notify: 'always' })
+      assert.equal(ahr.statusCode, 202, ahr.body)
+      assert.equal((await waitForJob(server, ahr.json().job.id)).status, 'completed')
+    })
+
+    it('fold 4: a create is unchanged — a disabled bad body is still refused, nothing written', async () => {
+      const zfs = await create({ ...OLD_WEEKLY, enabled: false })
+      assert.equal(zfs.statusCode, 400)
+      assert.equal(zfs.json().error.message, weeklyRefusal)
+      const ahr = await create({ ...AHR0_DAILY, enabled: false })
+      assert.equal(ahr.statusCode, 400)
+      assert.equal(ahr.json().error.message, ahrRefusal)
+      assert.deepEqual(await readdir(dir), [])
+    })
+
+    it('fold 4 order: a bad-retention PUT for a schedule that does not exist answers the guard 404', async () => {
+      const res = await putSchedule('ghost', { ...OLD_WEEKLY, id: 'ghost' })
+      assert.equal(res.statusCode, 404)
+    })
+
+    it('fold 4 order: the target-move 400 comes before the retention refusal', async () => {
+      await waitForJob(server, (await create()).json().job.id)
+      const res = await putSchedule('nightly-media', {
+        ...SCHEDULE,
+        enabled: false,
+        target: { kind: 'zfs', dataset: 'testpool/other' },
+        cadence: 'weekly',
+        retention: {},
+      })
+      assert.equal(res.statusCode, 400)
+      assert.match(res.json().error.message, /cannot move it to zfs:testpool\/other/)
+    })
   })
 
   it('POST onto an AHR pool that live topology does not list → 400 (fail-open inventory never creates)', async () => {

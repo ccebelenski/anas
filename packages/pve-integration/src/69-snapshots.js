@@ -99,21 +99,65 @@
     // per-bucket expander). Common-case-first: the operator picks a preset; the
     // advanced panel exposes the raw keep-N counts and marks the choice Custom
     // once edited.
-    // Preset counts trace to real systems, not invention. 'balanced' keeps
-    // sanoid [template_production]'s proven short-term granularity (36h/30d) but a
-    // full-year monthly tail (like zfs-auto-snapshot's 12) — snapshots are CoW, so
-    // an idle monthly costs ~nothing until data diverges, cheap insurance for
-    // slow-changing data. 'aggressive' extends sanoid's factory [template_default]
-    // (48h/90d) with weekly+2yr coverage. 'minimal' is our lightweight option.
-    var PRESETS = [
-        { value: 'balanced', label: '36h / 30d / 12m (recommended)',
-            retention: { hourly: 36, daily: 30, monthly: 12 } },
-        { value: 'minimal', label: 'Minimal — 7d / 4w',
-            retention: { daily: 7, weekly: 4 } },
-        { value: 'aggressive', label: 'Aggressive — 48h / 90d / 12w / 24m',
-            retention: { hourly: 48, daily: 90, weekly: 12, monthly: 24 } },
-        { value: 'custom', label: 'Custom…', retention: null }
+    // cr5.rt: a schedule takes snapshots into its OWN cadence bucket only, so a
+    // preset is one count for that bucket — the sanoid-style multi-bucket
+    // presets kept a single snapshot on a cadence they did not name. The table
+    // is the shared SNAPSHOT_RETENTION_PRESETS (schedules.ts), copied here
+    // because the panel cannot import it; edit-retarget.harness.mjs holds the
+    // two equal. A preset sends `{ <cadence>: N }` and nothing else.
+    var RETENTION_PRESETS = {
+        frequently: { minimal: 4, balanced: 8, aggressive: 96 },
+        hourly: { minimal: 24, balanced: 36, aggressive: 48 },
+        daily: { minimal: 7, balanced: 30, aggressive: 90 },
+        weekly: { minimal: 4, balanced: 8, aggressive: 12 },
+        monthly: { minimal: 6, balanced: 12, aggressive: 24 },
+        yearly: { minimal: 2, balanced: 5, aggressive: 10 }
+    };
+    // The dialog's order: the recommended tier first, as before.
+    var PRESET_TIERS = [
+        { value: 'balanced', word: 'Recommended' },
+        { value: 'minimal', word: 'Minimal' },
+        { value: 'aggressive', word: 'Aggressive' }
     ];
+    // How much history N snapshots of a cadence span, as the label says it.
+    var SPAN_UNITS = {
+        hourly: ['hour', 'hours'],
+        daily: ['day', 'days'],
+        weekly: ['week', 'weeks'],
+        monthly: ['month', 'months'],
+        yearly: ['year', 'years']
+    };
+
+    function spanText(cadence, n) {
+        if (cadence === 'frequently') {
+            var minutes = n * 15;
+            if (minutes % 60 !== 0) {
+                return minutes + ' ' + t('minutes');
+            }
+            return spanText('hourly', minutes / 60);
+        }
+        var u = SPAN_UNITS[cadence];
+        return u ? (n + ' ' + t(n === 1 ? u[0] : u[1])) : ('' + n);
+    }
+
+    // The preset choices for a cadence, Custom last: each with the one-bucket
+    // policy it sends and the label that says what that keeps.
+    function presetsFor(cadence) {
+        var counts = RETENTION_PRESETS[cadence] || RETENTION_PRESETS.daily;
+        var cad = RETENTION_PRESETS[cadence] ? cadence : 'daily';
+        var out = [];
+        for (var i = 0; i < PRESET_TIERS.length; i++) {
+            var tier = PRESET_TIERS[i];
+            var n = counts[tier.value];
+            var retention = {};
+            retention[cad] = n;
+            out.push({ value: tier.value, retention: retention,
+                label: t(tier.word) + ' — ' + t('keep') + ' ' + n + ' ' + t(cad)
+                    + ' (' + spanText(cad, n) + ')' });
+        }
+        out.push({ value: 'custom', label: t('Custom…'), retention: null });
+        return out;
+    }
 
     function t(str) {
         return ANAS.t ? ANAS.t(str) : str;
@@ -395,13 +439,57 @@
         return '<span title="' + enc(tip) + '">' + enc(cadenceText(sched)) + '</span>';
     }
 
-    function renderRetention(v, meta, rec) {
-        var summary = retentionSummary(rec.get('retention'));
+    // Retention: what ANAS keeps of the snapshots this schedule takes — the
+    // daemon's `keeps` (cr5.rt), never derived here. A schedule whose policy
+    // has no count for its own bucket keeps only its newest: an amber pill
+    // with the daemon's sentence. On a Hybrid RAID pool the daemon adds
+    // `notices` (fold 1: what this schedule's other counts prune, or which
+    // schedule on the pool cuts this one's snapshots): an amber mark whose
+    // tip carries them. An older daemon sends no `keeps`; the cell then shows
+    // the stored policy as before.
+    function keepsNotices(keeps) {
+        var out = [];
+        var list = (keeps && keeps.notices) || [];
+        for (var i = 0; i < list.length; i++) {
+            if (list[i] && list[i].warning) { out.push('' + list[i].warning); }
+        }
+        return out;
+    }
+
+    function warnIcon(title) {
+        return '<i class="fa fa-exclamation-triangle" aria-hidden="true"'
+            + (title ? ' title="' + enc(title) + '"' : '')
+            + ' style="color:var(--anas-warn,#b06a12);margin-right:4px;"></i>';
+    }
+
+    function retentionHtml(keeps, retention) {
+        var notices = keepsNotices(keeps);
+        if (keeps && keeps.ownBucket === 'unset') {
+            return warnIcon('')
+                + softPill(t('only the newest') + ' ' + t('' + keeps.bucket), 'var(--anas-warn,#b06a12)',
+                    ['' + (keeps.warning || '')].concat(notices).join(' '));
+        }
+        if (keeps && keeps.ownBucket === 'counted') {
+            // Fold 2: on a Hybrid RAID pool the daemon says the count is the
+            // pool's (`scope: 'pool'`), whichever schedule took the snapshots.
+            return (notices.length ? warnIcon(notices.join(' ')) : '')
+                + '<span title="' + enc(t('ANAS keeps the') + ' ' + keeps.count + ' ' + t('newest') + ' '
+                + t('' + keeps.bucket) + ' ' + (keeps.scope === 'pool'
+                    ? t('snapshots on this Hybrid RAID pool, whichever schedule took them.')
+                    : t('snapshots this schedule takes.'))) + '"'
+                + ' style="font-family:monospace;font-size:0.9em;">'
+                + enc(keeps.count + ' ' + t('' + keeps.bucket)) + '</span>';
+        }
+        var summary = retentionSummary(retention);
         if (!summary) {
             return muted('&mdash;');
         }
         return '<span title="' + enc(t('keep N per period bucket (newest always kept)')) + '"'
             + ' style="font-family:monospace;font-size:0.9em;">' + enc(summary) + '</span>';
+    }
+
+    function renderRetention(v, meta, rec) {
+        return retentionHtml(rec.get('keeps'), rec.get('retention'));
     }
 
     // The one sentence a `disabled` result carries, wherever it is rendered.
@@ -582,6 +670,8 @@
             dayOfMonth: sched.dayOfMonth,
             month: sched.month,
             retention: sched.retention || {},
+            // cr5.rt: what retention keeps, from the daemon (absent from an older one).
+            keeps: status.keeps || null,
             recursive: !!sched.recursive,
             exclude: (sched.exclude || []).slice(),
             notify: notifyOf(sched),
@@ -621,6 +711,10 @@
     // shorter-month cell tip).
     ANAS.schedules.cadenceText = cadenceText;
     ANAS.schedules.renderCadence = renderCadence;
+    // cr5.rt: the preset table and the Retention cell, for edit-retarget.harness.mjs.
+    ANAS.schedules.RETENTION_PRESETS = RETENTION_PRESETS;
+    ANAS.schedules.renderRetention = renderRetention;
+    ANAS.schedules.scheduleDetailHtml = scheduleDetailHtml;
 
     // ---- Selection + toolbar state -----------------------------------------
 
@@ -892,11 +986,12 @@
         return out;
     }
 
-    // Does the given retention match a preset's counts exactly? (choose the
-    // preset selector on edit).
-    function matchPreset(retention) {
-        for (var i = 0; i < PRESETS.length; i++) {
-            var p = PRESETS[i];
+    // Does the given retention match one of this cadence's presets exactly?
+    // (choose the preset selector on edit). Anything else is Custom.
+    function matchPreset(retention, cadence) {
+        var presets = presetsFor(cadence);
+        for (var i = 0; i < presets.length; i++) {
+            var p = presets[i];
             if (!p.retention) {
                 continue;
             }
@@ -1027,7 +1122,17 @@
             defaultAhrPool = ahrPools[0] || '';
         }
 
-        var startPreset = isEdit ? matchPreset(sched.retention || {}) : 'balanced';
+        // cr5.rt: the presets are the chosen cadence's (one count for its
+        // own bucket); the selector is rebuilt when the cadence changes.
+        var startCadence = sched.cadence || 'daily';
+        var startPreset = isEdit ? matchPreset(sched.retention || {}, startCadence) : 'balanced';
+        var presetStore = Ext.create('Ext.data.Store', { fields: ['value', 'label'], data: [] });
+        var presetRows = function (cad) {
+            return presetsFor(cad).map(function (p) {
+                return { value: p.value, label: p.label };
+            });
+        };
+        presetStore.loadData(presetRows(startCadence));
 
         var win;
         try {
@@ -1149,7 +1254,7 @@
                             disabled: isEdit,
                             value: defaultAhrPool
                         },
-                        cadenceComboCfg(sched.cadence || 'daily'),
+                        cadenceComboCfg(startCadence),
                         // snaptime.2: WHEN the schedule fires. Each control
                         // shows only for the cadences that allow it (shared
                         // schedules.ts); applyFireVis re-reads that whenever
@@ -1259,9 +1364,7 @@
                             itemId: 'preset',
                             cls: 'anas-fld-sched-preset',
                             fieldLabel: t('Retention'),
-                            store: Ext.create('Ext.data.Store', { fields: ['value', 'label'], data: PRESETS.map(function (p) {
-                                return { value: p.value, label: t(p.label) };
-                            }) }),
+                            store: presetStore,
                             valueField: 'value',
                             displayField: 'label',
                             queryMode: 'local',
@@ -1390,6 +1493,37 @@
             }
         };
 
+        // cr5.rt: fill the keep-N fields with a named preset of the cadence
+        // chosen now. False for Custom (the operator's own counts stay).
+        var fillPreset = function (val) {
+            var presets = presetsFor(valOf(win, '#cadence') || startCadence);
+            for (var i = 0; i < presets.length; i++) {
+                if (presets[i].value === val && presets[i].retention) {
+                    win._suppressPresetReset = true;
+                    applyRetentionToFields(win, presets[i].retention);
+                    win._suppressPresetReset = false;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        // cr5.rt: a cadence change relabels the presets for the new bucket and,
+        // on a named preset, refills the counts for it.
+        var applyPresetCadence = function (cad) {
+            presetStore.loadData(presetRows(cad));
+            var pc = win.down('#preset');
+            var val = pc ? pc.getValue() : 'custom';
+            if (pc) {
+                // Re-set the same value so the box shows the new label; it is
+                // not a pick, so the preset listener stays out of it.
+                win._presetRelabel = true;
+                pc.setValue(val);
+                win._presetRelabel = false;
+            }
+            fillPreset(val);
+        };
+
         // snapx.1: the Exclude picker's options are the strict descendants of
         // the dataset picked right now, taken from the same dataset listing the
         // target picker reads (owned rows kept, badged). A picked dataset that
@@ -1481,26 +1615,23 @@
             // snaptime.2: the cadence decides which fire fields exist; the
             // day and the month decide whether the hint gains the shift
             // sentence.
-            win.down('#cadence').on('change', function (f) { applyFireVis(f.getValue()); });
+            win.down('#cadence').on('change', function (f) {
+                applyFireVis(f.getValue());
+                applyPresetCadence(f.getValue());
+            });
             win.down('#fireDay').on('change', function () { applyFireVis(); });
             win.down('#fireMonth').on('change', function () { applyFireVis(); });
             // Preset → fill the advanced fields; expand advanced only for Custom.
             win.down('#preset').on('change', function (f) {
+                if (win._presetRelabel) { return; }
                 var val = f.getValue();
-                var p = null;
-                for (var i = 0; i < PRESETS.length; i++) {
-                    if (PRESETS[i].value === val) { p = PRESETS[i]; break; }
-                }
                 var adv = win.down('#advanced');
                 if (val === 'custom') {
                     if (adv) { adv.expand(); }
                     return;
                 }
-                if (p && p.retention) {
-                    win._suppressPresetReset = true;
-                    applyRetentionToFields(win, p.retention);
-                    win._suppressPresetReset = false;
-                    if (adv) { adv.collapse(); }
+                if (fillPreset(val) && adv) {
+                    adv.collapse();
                 }
             });
             // Editing any keep-N field flips the preset selector to Custom.
@@ -1549,13 +1680,13 @@
                 isEdit && target.kind === 'zfs' ? relOfFull(target.dataset, defaultZfsPool) : undefined);
         }
         // Seed the retention fields from the preset (new) or the saved policy (edit).
-        win._suppressPresetReset = true;
         if (isEdit) {
+            win._suppressPresetReset = true;
             applyRetentionToFields(win, sched.retention || {});
+            win._suppressPresetReset = false;
         } else {
-            applyRetentionToFields(win, PRESETS[0].retention);
+            fillPreset(startPreset);
         }
-        win._suppressPresetReset = false;
     }
 
     function submitSchedule(win, node, grid, isEdit) {
@@ -2018,8 +2149,12 @@
             + kv(t('Identifier'), mono(s.id || ''))
             + kv(t('Target'), targetText)
             + kv(t('Cadence'), enc(cadenceText(s)))
-            + kv(t('Retention'), '<span style="font-family:monospace;font-size:0.9em;">'
-                + enc(retentionSummary(s.retention) || '—') + '</span>')
+            + kv(t('Retention'), retentionHtml(d.keeps, s.retention)
+                + ((d.keeps && d.keeps.ownBucket === 'unset') ? ['' + (d.keeps.warning || '')] : [])
+                    .concat(keepsNotices(d.keeps)).map(function (w) {
+                        return '<div style="color:var(--anas-warn,#b06a12);font-size:0.9em;margin-top:3px;">'
+                            + enc(w) + '</div>';
+                    }).join(''))
             + kv(t('Notifications'), ANAS.notifyMode.rowHtml(notifyOf(s), t('fire'), 'anas-snapshot'))
             + kv(t('Enabled'), s.enabled !== false
                 ? '<span style="color:var(--anas-ok,#1f9c56);">' + enc(t('yes')) + '</span>'
@@ -2123,6 +2258,7 @@
                 'time', 'weekday', 'dayOfMonth', 'month',
                 'lastRunResult', 'lastRunAt', 'nextRunAt', 'lastRunNote',
                 { name: 'retention', type: 'auto' },
+                { name: 'keeps', type: 'auto' },
                 { name: 'recursive', type: 'auto' },
                 { name: 'exclude', type: 'auto' },
                 { name: 'enabled', type: 'auto' },

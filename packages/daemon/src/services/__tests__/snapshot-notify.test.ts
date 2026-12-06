@@ -8,7 +8,7 @@ import {
   buildSnapshotNotifyBody,
   notifyScheduleRun,
   pruneSummaryLine,
-  retentionSummaryLine,
+  retentionKeepsLine,
   snapshotNotifyOutcome,
   snapshotNotifyTitle,
   snapshotTargetLine,
@@ -103,9 +103,30 @@ describe('snapshot schedule notifications — the mode gate (9.4)', () => {
     assert.equal(snapshotTargetLine({ kind: 'ahr', pool: 'bay1' }), 'AHR pool bay1')
   })
 
-  it('the retention summary reads in words, and says so when policy keeps nothing', () => {
-    assert.equal(retentionSummaryLine({ hourly: 24, daily: 30, monthly: 12 }), '24 hourly / 30 daily / 12 monthly')
-    assert.match(retentionSummaryLine({}), /nothing kept by policy/)
+  it('cr5.rt: the retention line says what the schedule keeps of what it takes, and warns when that is only the newest', () => {
+    // A daily schedule keeps its dailies; the 4 weekly keep none of them, so they are not listed.
+    assert.equal(retentionKeepsLine(makeSchedule({ cadence: 'daily', retention: { daily: 7, weekly: 4 } })), 'the 7 newest daily snapshots')
+    // The finding's shape: a weekly schedule on the old "36h / 30d / 12m".
+    const line = retentionKeepsLine(makeSchedule({ cadence: 'weekly', retention: { hourly: 36, daily: 30, monthly: 12 } }))
+    assert.equal(line, 'ANAS keeps only the newest snapshot this schedule takes: its retention keeps 0 weekly snapshots. '
+    + 'Edit the schedule and set "keep weekly" to how many to keep, or pick a retention preset.')
+    assert.match(line, ASCII_ONLY)
+    // Fold 1: a Hybrid RAID schedule stored with another bucket says what that count prunes.
+    const ahr = retentionKeepsLine(makeSchedule({ target: { kind: 'ahr', pool: 'vault' }, retention: { daily: 30, hourly: 36 } }))
+    assert.equal(ahr, 'the 30 newest daily snapshots on this Hybrid RAID pool, whichever schedule took them. ANAS prunes every hourly snapshot on this Hybrid RAID pool to this schedule\'s "keep hourly" count (36), '
+    + 'other schedules\' snapshots included. Edit the schedule and pick a retention preset, or set only its "keep daily" and clear every other count.')
+    assert.match(ahr, ASCII_ONLY)
+  })
+
+  it('fold 2: a Hybrid RAID schedule\'s line is pool-wide and carries the row\'s sibling notice', () => {
+    const vault = { target: { kind: 'ahr' as const, pool: 'vault' } }
+    const h = makeSchedule({ ...vault, id: 'h', name: 'Hourly 48', cadence: 'hourly', retention: { hourly: 48 }, notify: 'always' })
+    const h2 = makeSchedule({ ...vault, id: 'h2', name: 'Hourly 2', cadence: 'hourly', retention: { hourly: 2 } })
+    const siblings = { schedules: [h, h2], complete: true }
+    const line = retentionKeepsLine(h, siblings)
+    assert.ok(line.startsWith('the 48 newest hourly snapshots on this Hybrid RAID pool, whichever schedule took them. Schedule \'Hourly 2\' also takes hourly snapshots'), line)
+    assert.match(line, /so each run of 'Hourly 2' leaves at most 2 of them\./)
+    assert.match(line, ASCII_ONLY)
   })
 
   it('the prune summary counts what happened, and names held snapshots as kept', () => {
@@ -126,7 +147,7 @@ describe('snapshot schedule notifications — the body (9.4)', () => {
     assert.match(body, /Result:\s+FAILED/)
     assert.match(body, /Duration:\s+1m 35s \(job elapsed\)/)
     assert.match(body, /Cadence:\s+daily/)
-    assert.match(body, /Retention:\s+7 daily \/ 4 weekly/)
+    assert.match(body, /Retention:\s+the 7 newest daily snapshots/)
     assert.ok(body.includes('cannot create snapshot \'testpool/media@anas-daily\': out of space'))
   })
 
@@ -257,7 +278,7 @@ describe('snapshot schedule notifications — the body (9.4)', () => {
   it('the body ends on the facts — no closing pointer to the UI', () => {
     const body = buildSnapshotNotifyBody({ schedule: makeSchedule(), result: CLEAN_RUN })
     assert.ok(!body.includes('Snapshots view'), 'no editorial closing line')
-    assert.match(body.trimEnd(), /Retention:\s+7 daily \/ 4 weekly$/)
+    assert.match(body.trimEnd(), /Retention:\s+the 7 newest daily snapshots$/)
   })
 
   it('every body is pure ASCII — the delivery pipeline mangles anything else', () => {
@@ -313,6 +334,23 @@ describe('snapshot schedule notifications — emission (9.4)', () => {
     assert.equal(executor.calls.length, 1)
     assert.equal(executor.calls[0].args[2], 'warning')
     assert.equal(executor.calls[0].args[3], 'snapshot schedule \'Nightly media\' completed with warnings')
+  })
+
+  it('fold 2: a Hybrid RAID mail carries the sibling notice; the schedule list is read only when a mail goes out', async () => {
+    const vault = { target: { kind: 'ahr' as const, pool: 'vault' } }
+    const h = makeSchedule({ ...vault, id: 'h', name: 'Hourly 48', cadence: 'hourly', retention: { hourly: 48 }, notify: 'always' })
+    const h2 = makeSchedule({ ...vault, id: 'h2', name: 'Hourly 2', cadence: 'hourly', retention: { hourly: 2 } })
+    let reads = 0
+    const readSiblings = async () => {
+      reads++
+      return { schedules: [h, h2], complete: true }
+    }
+    await notifyScheduleRun(mockPerl(), { schedule: { ...h, notify: 'on-failure' }, result: CLEAN_RUN, readSiblings })
+    assert.equal(reads, 0, 'a fire that mails nothing reads nothing')
+    const executor = mockPerl()
+    await notifyScheduleRun(executor, { schedule: h, result: CLEAN_RUN, readSiblings })
+    assert.equal(reads, 1)
+    assert.ok(executor.calls[0].args[4].includes('so each run of \'Hourly 2\' leaves at most 2 of them.'), executor.calls[0].args[4])
   })
 
   it('a delivery failure is swallowed — best-effort by contract', async () => {

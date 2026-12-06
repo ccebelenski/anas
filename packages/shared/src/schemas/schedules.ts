@@ -55,7 +55,10 @@ export type SnapshotCadence = z.infer<typeof SnapshotCadence>
  * (story ident.1, audit #1): its snapshots are not candidates at all, so a
  * "minimal" policy never erases a sibling schedule's hourlies. The one
  * exception is the schedule's OWN cadence bucket, which counts as `0` when
- * absent — a schedule always bounds the snapshots it takes.
+ * absent — a schedule always bounds the snapshots it takes. Since cr5.rt the
+ * daemon refuses a create or update whose own bucket has no count above 0
+ * (it would keep only the newest); a schedule already stored that way still
+ * parses and is listed with a warning.
  */
 export const RetentionPolicy = z.object({
   frequently: z.number().int().nonnegative().optional(),
@@ -66,6 +69,76 @@ export const RetentionPolicy = z.object({
   yearly: z.number().int().nonnegative().optional(),
 })
 export type RetentionPolicy = z.infer<typeof RetentionPolicy>
+
+/**
+ * The retention presets the snapshot dialog offers, per cadence (cr5.rt). A
+ * schedule takes snapshots into its OWN cadence bucket only, and a ZFS prune
+ * reaches only the snapshots the schedule stamped, so a count for any other
+ * bucket keeps none of what the schedule takes (on AHR, which has no stamp, it
+ * prunes a sibling schedule's snapshots on the same pool instead). A preset is
+ * therefore one count: the dialog sends `{ [cadence]: N }`. The panel
+ * (69-snapshots.js) carries a copy, and edit-retarget.harness.mjs holds the
+ * two equal.
+ */
+export const SNAPSHOT_RETENTION_PRESETS = {
+  frequently: { minimal: 4, balanced: 8, aggressive: 96 },
+  hourly: { minimal: 24, balanced: 36, aggressive: 48 },
+  daily: { minimal: 7, balanced: 30, aggressive: 90 },
+  weekly: { minimal: 4, balanced: 8, aggressive: 12 },
+  monthly: { minimal: 6, balanced: 12, aggressive: 24 },
+  yearly: { minimal: 2, balanced: 5, aggressive: 10 },
+} as const satisfies Record<RetentionBucket, Record<'minimal' | 'balanced' | 'aggressive', number>>
+
+/**
+ * Something on a Hybrid RAID pool that makes a row's `count` untrue (cr5.rt
+ * fold 1). AHR has no ownership stamp, so a schedule's retention prunes every
+ * snapshot of each period it names on the pool, whichever schedule took it:
+ *   - `prunes-other-schedules`: this schedule's policy names other periods
+ *     (stored before the door refused it) and cuts other schedules' snapshots;
+ *   - `pruned-by-other-schedule`: other enabled schedules on the pool take this
+ *     schedule's period or name it, so they prune the same pool-wide set and
+ *     the pool keeps the smallest count (fold 2: by rule, whatever the counts);
+ *   - `siblings-unread`: the schedule list was not read whole, so the second
+ *     question has no answer.
+ * `warning` says what happens and the way out.
+ */
+export const RetentionNotice = z.object({
+  code: z.enum(['prunes-other-schedules', 'pruned-by-other-schedule', 'siblings-unread']),
+  warning: z.string(),
+})
+export type RetentionNotice = z.infer<typeof RetentionNotice>
+
+/**
+ * What retention keeps of the snapshots a schedule takes (cr5.rt), answered by
+ * the retention owner (daemon services/snapshot-retention.ts) so no screen
+ * derives it again. `count` is how many of the schedule's own `bucket`
+ * snapshots its own policy keeps (the newest always survives). `ownBucket` is
+ * `unset` when the policy has no count above 0 for that bucket: then each fire
+ * keeps only the newest, and `warning` says so and how to fix it. `scope` says
+ * whose snapshots the count is over (fold 2): `schedule` on ZFS (the ones this
+ * schedule stamped), `pool` on Hybrid RAID (every snapshot of that period on
+ * the pool, whichever schedule took it). `notices` (Hybrid RAID only, absent
+ * when empty) name what else on the pool prunes that set, or this schedule's
+ * counts for other periods.
+ */
+export const ScheduleRetentionKeeps = z.discriminatedUnion('ownBucket', [
+  z.object({
+    ownBucket: z.literal('counted'),
+    bucket: RetentionBucket,
+    count: z.number().int().positive(),
+    scope: z.enum(['schedule', 'pool']),
+    notices: z.array(RetentionNotice).optional(),
+  }),
+  z.object({
+    ownBucket: z.literal('unset'),
+    bucket: RetentionBucket,
+    count: z.literal(1),
+    scope: z.enum(['schedule', 'pool']),
+    warning: z.string(),
+    notices: z.array(RetentionNotice).optional(),
+  }),
+])
+export type ScheduleRetentionKeeps = z.infer<typeof ScheduleRetentionKeeps>
 
 /**
  * A snapshot schedule's target: either a ZFS dataset or an AHR pool. This is
@@ -390,6 +463,12 @@ export const SnapshotScheduleStatus = z.object({
    * use for the same fact. ADDITIVE/optional: absent when the read answered.
    */
   statusUnreadable: z.literal(true).optional(),
+  /**
+   * cr5.rt: what retention keeps of the snapshots this schedule takes — the
+   * grid's Retention column. ADDITIVE/optional (an older daemon sends none);
+   * this daemon always sends it.
+   */
+  keeps: ScheduleRetentionKeeps.optional(),
 })
 export type SnapshotScheduleStatus = z.infer<typeof SnapshotScheduleStatus>
 
@@ -414,6 +493,8 @@ export const SnapshotScheduleDetail = z.object({
    * ADDITIVE/optional.
    */
   lastRunNote: z.string().optional(),
+  /** cr5.rt: what retention keeps — the same field as {@link SnapshotScheduleStatus}. */
+  keeps: ScheduleRetentionKeeps.optional(),
   /** The last run's exit code (systemd `ExecMainStatus`); null when never run. */
   lastRunExitCode: z.number().int().nullable(),
   /** The `.service` unit file, verbatim (config-is-the-API transparency). */

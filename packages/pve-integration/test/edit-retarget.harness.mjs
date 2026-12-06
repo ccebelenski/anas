@@ -30,6 +30,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
+import { SNAPSHOT_RETENTION_PRESETS } from '@anas/shared'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const SRC = join(HERE, '..', 'src')
@@ -63,6 +64,9 @@ const state = {
   polls: [],
   /** The job the fake pollJob hands to onComplete/onFailed (null = no poll). */
   job: null,
+  /** cr5.rt fold 1: Ext.Msg.alert calls, and the fake fetch (null = none). */
+  msgAlerts: [],
+  fetch: null,
 }
 
 function reset() {
@@ -77,6 +81,8 @@ function reset() {
   state.holds = {}
   state.polls = []
   state.job = null
+  state.msgAlerts = []
+  state.fetch = null
 }
 
 // ---- ExtJS stub -------------------------------------------------------------
@@ -232,6 +238,11 @@ const Ext = {
   String: { htmlEncode: s => String(s == null ? '' : s) },
   Date: { format: (d, f) => `${d}${f}` },
   Msg: {
+    // cr5.rt fold 1: the real runJob's refusal box (10-api.js jobRejected).
+    alert(title, msg, fn) {
+      state.msgAlerts.push({ title, msg })
+      if (typeof fn === 'function') { fn() }
+    },
     confirm(title, msg, fn) {
       state.confirms.push({ title, msg })
       fn(state.confirmAnswer)
@@ -290,6 +301,9 @@ function loadUi() {
     setTimeout,
     clearTimeout,
     setInterval: () => 1,
+    // cr5.rt fold 1: the real 10-api.js client reaches the daemon through
+    // fetch; a section that runs the REAL runJob answers here.
+    fetch: (url, opts) => (state.fetch ? state.fetch(url, opts) : Promise.reject(new Error('no fetch in this section'))),
     clearInterval: () => {},
   }
   // 10-api.js first, exactly as the real page loads it: the dialogs' save gate
@@ -298,10 +312,13 @@ function loadUi() {
   // ANAS.api / runJob / pollJob / casWrite — the stub fields below are applied
   // OVER those afterwards, so the recording doubles win, as before.
   vm.runInNewContext(readFileSync(join(SRC, '10-api.js'), 'utf8'), sandbox, { filename: '10-api.js' })
+  // Kept before the recording double replaces it (cr5.rt fold 1).
+  realRunJob = win.ANAS.runJob
   Object.assign(win.ANAS, {
     views: {},
     t: s => s,
-    enc: s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;'),
+    // The real 00-core.js encoder's own fallback (Ext.String.htmlEncode's set).
+    enc: s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
     errText: e => String((e && e.message) || e),
     formatBytes: b => `${b}`,
     warn: m => state.warnings.push(m),
@@ -327,6 +344,7 @@ function loadUi() {
       field: cfg => Object.assign({ xtype: 'combobox' }, cfg),
       of: (v, d) => v || d,
       hintHtml: () => '',
+      rowHtml: () => '',
     },
     api: {
       get: (_node, path) => apiAnswer(state.get, path),
@@ -343,10 +361,14 @@ function loadUi() {
     },
   })
   vm.runInNewContext(readFileSync(join(SRC, '65-replication.js'), 'utf8'), sandbox, { filename: '65-replication.js' })
+  // cr5.rt: the REAL shared schedules helpers (the pills the Retention cell
+  // draws), loaded over the stub's two as the page loads them.
+  vm.runInNewContext(readFileSync(join(SRC, '69-schedules-common.js'), 'utf8'), sandbox, { filename: '69-schedules-common.js' })
   vm.runInNewContext(readFileSync(join(SRC, '69-snapshots.js'), 'utf8'), sandbox, { filename: '69-snapshots.js' })
   return win.ANAS
 }
 
+let realRunJob = null
 const ANAS = loadUi()
 
 /** Let every pending promise chain settle. */
@@ -1559,6 +1581,186 @@ function snapxGets() {
   const plain = Object.assign({}, row, { exclude: [] })
   const plainHtml = ANAS.schedules.renderTarget(null, {}, { get: k => plain[k] })
   ok('snapx(grid): a plain recursive row still reads (-r)', />\(-r\)</.test(plainHtml), plainHtml)
+}
+
+// =============================================================================
+//  cr5.rt — the retention presets are the chosen cadence's own bucket
+// =============================================================================
+
+// The labels the dialog offers per cadence, verbatim (Recommended, Minimal,
+// Aggressive, Custom), and the one-bucket policy each sends.
+const PRESET_LABELS = {
+  frequently: ['Recommended — keep 8 frequently (2 hours)', 'Minimal — keep 4 frequently (1 hour)', 'Aggressive — keep 96 frequently (24 hours)'],
+  hourly: ['Recommended — keep 36 hourly (36 hours)', 'Minimal — keep 24 hourly (24 hours)', 'Aggressive — keep 48 hourly (48 hours)'],
+  daily: ['Recommended — keep 30 daily (30 days)', 'Minimal — keep 7 daily (7 days)', 'Aggressive — keep 90 daily (90 days)'],
+  weekly: ['Recommended — keep 8 weekly (8 weeks)', 'Minimal — keep 4 weekly (4 weeks)', 'Aggressive — keep 12 weekly (12 weeks)'],
+  monthly: ['Recommended — keep 12 monthly (12 months)', 'Minimal — keep 6 monthly (6 months)', 'Aggressive — keep 24 monthly (24 months)'],
+  yearly: ['Recommended — keep 5 yearly (5 years)', 'Minimal — keep 2 yearly (2 years)', 'Aggressive — keep 10 yearly (10 years)'],
+}
+const TIER_ORDER = ['balanced', 'minimal', 'aggressive']
+
+/** The six keep-N fields as a policy of the counts above 0 (what retentionFromFields sends). */
+function keepFields(win) {
+  const out = {}
+  for (const b of ['frequently', 'hourly', 'daily', 'weekly', 'monthly', 'yearly']) {
+    const n = Number(win.down(`#keep-${b}`).getValue())
+    if (n > 0) { out[b] = n }
+  }
+  return out
+}
+
+// --- 24. The panel's table is the shared one --------------------------------------
+eq('rt: the panel preset table equals the shared SNAPSHOT_RETENTION_PRESETS',
+  JSON.stringify(ANAS.schedules.RETENTION_PRESETS), JSON.stringify(SNAPSHOT_RETENTION_PRESETS))
+
+// --- 25. Create: every cadence x preset fills and sends `{ cadence: N }` ----------
+for (const cadence of Object.keys(PRESET_LABELS)) {
+  for (let ti = 0; ti < TIER_ORDER.length; ti++) {
+    const tier = TIER_ORDER[ti]
+    reset()
+    state.get = schedGets()
+    const win = await openSchedule(null)
+    win.down('#name').setValue('Rt')
+    win.down('#id').setValue('rt')
+    win.down('#cadence').setValue(cadence)
+    eq(`rt(${cadence}): the presets are relabelled for the cadence`,
+      JSON.stringify(win.down('#preset').getStore().rows().map(r => r.label)),
+      JSON.stringify([...PRESET_LABELS[cadence], 'Custom…']))
+    win.down('#preset').setValue(tier)
+    const want = { [cadence]: SNAPSHOT_RETENTION_PRESETS[cadence][tier] }
+    eq(`rt(${cadence}/${tier}): the fields hold its own bucket only`, JSON.stringify(keepFields(win)), JSON.stringify(want))
+    pressSave(win)
+    const post = state.requests[0] || { body: {} }
+    eq(`rt(${cadence}/${tier}): the create sends that policy`, JSON.stringify(post.body.retention), JSON.stringify(want))
+    eq(`rt(${cadence}/${tier}): with that cadence`, post.body.cadence, cadence)
+  }
+}
+
+// --- 26. Create: the default is Recommended, and follows a cadence change ---------
+{
+  reset()
+  state.get = schedGets()
+  const win = await openSchedule(null)
+  eq('rt(create): opens on Recommended', win.down('#preset').getValue(), 'balanced')
+  eq('rt(create): a daily schedule keeps 30 daily', JSON.stringify(keepFields(win)), JSON.stringify({ daily: 30 }))
+  win.down('#cadence').setValue('weekly')
+  eq('rt(create): still Recommended after the cadence change', win.down('#preset').getValue(), 'balanced')
+  eq('rt(create): the counts follow the cadence (the finding\'s weekly keeps 8, not 1)',
+    JSON.stringify(keepFields(win)), JSON.stringify({ weekly: 8 }))
+}
+
+// --- 27. Edit: a stored preset is recognised on its cadence; anything else is Custom --
+{
+  reset()
+  state.get = schedGets()
+  const win = await openSchedule(Object.assign({}, AHR_SCHED, { cadence: 'weekly', retention: { weekly: 8 } }))
+  eq('rt(edit): a stored weekly 8 opens on Recommended', win.down('#preset').getValue(), 'balanced')
+  eq('rt(edit): with the weekly labels', win.down('#preset').getStore().rows()[0].label, PRESET_LABELS.weekly[0])
+}
+{
+  reset()
+  state.get = schedGets()
+  // The finding's stored shape: a weekly schedule on the old "36h / 30d / 12m".
+  const old = Object.assign({}, AHR_SCHED, { cadence: 'weekly', retention: { hourly: 36, daily: 30, monthly: 12 } })
+  const win = await openSchedule(old)
+  eq('rt(edit): the old shape opens on Custom', win.down('#preset').getValue(), 'custom')
+  eq('rt(edit): with the advanced counts open', win.down('#advanced').collapsed, false)
+  eq('rt(edit): showing the stored counts', JSON.stringify(keepFields(win)), JSON.stringify({ hourly: 36, daily: 30, monthly: 12 }))
+  win.down('#cadence').setValue('daily')
+  eq('rt(edit): a cadence change on Custom leaves the operator\'s counts alone',
+    JSON.stringify(keepFields(win)), JSON.stringify({ hourly: 36, daily: 30, monthly: 12 }))
+  win.down('#preset').setValue('minimal')
+  pressSave(win)
+  const put = state.requests[0] || { body: {} }
+  eq('rt(edit): picking a preset sends its one bucket', JSON.stringify(put.body.retention), JSON.stringify({ daily: 7 }))
+}
+
+// --- 28. The grid and the detail say what the daemon says the schedule keeps -----
+{
+  reset()
+  const WARN = 'ANAS keeps only the newest snapshot this schedule takes: its retention keeps 0 weekly snapshots. '
+    + 'Edit the schedule and set "keep weekly" to how many to keep, or pick a retention preset.'
+  const old = Object.assign({}, AHR_SCHED, { cadence: 'weekly', retention: { hourly: 36, daily: 30, monthly: 12 } })
+  const bad = ANAS.schedules.scheduleRow({ schedule: old, lastRunResult: 'success',
+    keeps: { bucket: 'weekly', count: 1, ownBucket: 'unset', warning: WARN } })
+  const badHtml = ANAS.schedules.renderRetention(null, {}, { get: k => bad[k] })
+  ok('rt(grid): an unset row says only the newest is kept', />only the newest weekly</.test(badHtml), badHtml)
+  ok('rt(grid): never the stored "36h / 30d / 12m"', !/36h/.test(badHtml), badHtml)
+  ok('rt(grid): its tip is the daemon\'s warning, with the way out, encoded', badHtml.includes(`title="${WARN.replace(/"/g, '&quot;')}"`), badHtml)
+  const good = ANAS.schedules.scheduleRow({ schedule: Object.assign({}, AHR_SCHED, { retention: { hourly: 36, daily: 30, monthly: 12 } }),
+    lastRunResult: 'success', keeps: { bucket: 'daily', count: 30, ownBucket: 'counted' } })
+  const goodHtml = ANAS.schedules.renderRetention(null, {}, { get: k => good[k] })
+  ok('rt(grid): a counted row says the count of its own bucket', />30 daily</.test(goodHtml), goodHtml)
+  ok('rt(grid): and not the buckets that keep none of its snapshots', !/36h|12m/.test(goodHtml), goodHtml)
+  const skew = ANAS.schedules.scheduleRow({ schedule: AHR_SCHED, lastRunResult: 'success' })
+  const skewHtml = ANAS.schedules.renderRetention(null, {}, { get: k => skew[k] })
+  ok('rt(grid): an older daemon (no keeps) shows the stored policy as before', />7d</.test(skewHtml), skewHtml)
+  const detail = ANAS.schedules.scheduleDetailHtml({ schedule: old, lastRunResult: 'success', overdue: false,
+    keeps: { bucket: 'weekly', count: 1, ownBucket: 'unset', warning: WARN }, unit: '', timer: '' })
+  ok('rt(detail): the warning is written out under Retention', detail.includes(`>${WARN.replace(/"/g, '&quot;')}</div>`), detail)
+}
+
+// --- 29. Folds 1-3: a Hybrid RAID row's pool-wide count and notices; a refused Custom save
+{
+  reset()
+  const NOTICE = 'Schedule \'Daily vault\' also prunes this pool\'s hourly snapshots: its retention has a "keep hourly" count. This schedule and \'Daily vault\' each prune '
+    + 'every hourly snapshot on the pool to their own count, whichever schedule took it, so each run of \'Daily vault\' leaves at most 36 of them. '
+    + 'Edit \'Daily vault\' and pick a retention preset, or set only its "keep daily" and clear every other count.'
+  const ENC = NOTICE.replace(/'/g, '\'').replace(/"/g, '&quot;')
+  const hourly = Object.assign({}, AHR_SCHED, { id: 'hourly-vault', cadence: 'hourly', retention: { hourly: 48 } })
+  const keeps = { bucket: 'hourly', count: 48, ownBucket: 'counted', scope: 'pool', notices: [{ code: 'pruned-by-other-schedule', warning: NOTICE }] }
+  const row = ANAS.schedules.scheduleRow({ schedule: hourly, lastRunResult: 'success', keeps })
+  const html = ANAS.schedules.renderRetention(null, {}, { get: k => row[k] })
+  ok('rt fold(grid): the row still says its own count', />48 hourly</.test(html), html)
+  ok('rt fold 2(grid): on Hybrid RAID the tip says the count is the pool\'s',
+    html.includes('title="ANAS keeps the 48 newest hourly snapshots on this Hybrid RAID pool, whichever schedule took them."'), html)
+  const zrow = ANAS.schedules.scheduleRow({ schedule: Object.assign({}, hourly, { target: { kind: 'zfs', dataset: 'tank' } }), lastRunResult: 'success',
+    keeps: { bucket: 'hourly', count: 48, ownBucket: 'counted', scope: 'schedule' } })
+  ok('rt fold 2(grid): a ZFS row keeps today\'s wording',
+    ANAS.schedules.renderRetention(null, {}, { get: k => zrow[k] }).includes('title="ANAS keeps the 48 newest hourly snapshots this schedule takes."'))
+  ok('rt fold(grid): with an amber mark whose tip is the daemon\'s notice, encoded', html.includes(`fa-exclamation-triangle" aria-hidden="true" title="${ENC}"`), html)
+  const detail = ANAS.schedules.scheduleDetailHtml({ schedule: hourly, lastRunResult: 'success', overdue: false, keeps, unit: '', timer: '' })
+  ok('rt fold(detail): the notice is written out under Retention', detail.includes(`>${ENC}</div>`), detail)
+}
+{
+  // A Custom count for another period on a Hybrid RAID create: the panel does
+  // not judge it; the daemon's 400 sentence reaches the operator through the
+  // REAL runJob's refusal box.
+  reset()
+  state.get = schedGets()
+  const REFUSAL = 'On a Hybrid RAID pool ANAS prunes the pool\'s snapshots of every period a schedule\'s retention names, whichever schedule took them, '
+    + 'so "keep hourly" here would prune other schedules\' hourly snapshots. Remove "keep hourly" and keep only "keep daily"; give each cadence its own schedule.'
+  const sent = []
+  state.fetch = (url, opts) => {
+    sent.push({ url, body: JSON.parse(opts.body) })
+    return Promise.resolve({
+      status: 400,
+      statusText: 'Bad Request',
+      headers: { get: () => null },
+      text: () => Promise.resolve(JSON.stringify({ error: { code: 'VALIDATION_ERROR', message: REFUSAL } })),
+    })
+  }
+  const recording = ANAS.runJob
+  ANAS.runJob = realRunJob
+  try {
+    const win = await openSchedule(null)
+    win.down('#targetKind').setValue('ahr')
+    win.down('#name').setValue('Daily vault')
+    win.down('#id').setValue('daily-vault')
+    win.down('#keep-hourly').setValue(36)
+    eq('rt fold(dialog): typing a count turns the preset to Custom', win.down('#preset').getValue(), 'custom')
+    pressSave(win)
+    await settle()
+  }
+  finally {
+    ANAS.runJob = recording
+  }
+  const sentRet = (sent[0] || { body: {} }).body.retention || {}
+  eq('rt fold(dialog): the panel sends the counts as typed (it decides nothing)',
+    JSON.stringify(Object.keys(sentRet).sort().map(k => [k, sentRet[k]])), JSON.stringify([['daily', 30], ['hourly', 36]]))
+  const box = state.msgAlerts[0] || { title: '', msg: '' }
+  eq('rt fold(dialog): the refusal box is the create\'s', box.title, 'Create failed')
+  eq('rt fold(dialog): it shows the daemon\'s sentence, encoded', box.msg, REFUSAL.replace(/"/g, '&quot;'))
 }
 
 // ---- Report -----------------------------------------------------------------

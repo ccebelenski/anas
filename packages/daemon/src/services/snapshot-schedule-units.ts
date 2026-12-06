@@ -1,8 +1,10 @@
 import type { DashboardWarning, SnapshotCadence, SnapshotFireShape, SnapshotSchedule, SnapshotScheduleDetail, SnapshotScheduleStatus } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
+import type { KeepsSiblings } from './snapshot-retention.js'
 import { readFile, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { SNAPSHOT_FIRE_DEFAULTS, SnapshotDayOfMonth, snapshotFireShapeIssues, SnapshotMonth, SnapshotSchedule as SnapshotScheduleSchema, TaskTimeOfDay, TaskWeekday } from '@anas/shared'
+import { scheduleKeeps } from './snapshot-retention.js'
 import { DISABLED_HISTORY_NOTE } from './systemd-status.js'
 // The unit-store plumbing (marker parse, dir listing, unlink/systemctl) is the
 // ONE shared copy in systemd-unit-store.ts — snapshot was its second hand-copy.
@@ -561,6 +563,7 @@ async function computeStatus(
   executor: CommandExecutor,
   schedule: SnapshotSchedule,
   readJournal?: () => Promise<string>,
+  siblings?: KeepsSiblings,
 ): Promise<{ status: SnapshotScheduleStatus, lastRunExitCode: number | null }> {
   // `enabled` is passed to the shared map so a DISABLED schedule whose run
   // history systemd garbage-collected reads `disabled`, not the default-valued
@@ -597,6 +600,9 @@ async function computeStatus(
       // cr3.followup: a `systemctl show` that could not answer is a failed
       // read, never the `unknown` result it derives to.
       ...(run.statusUnreadable ? { statusUnreadable: true as const } : {}),
+      // cr5.rt: the grid's Retention column, from the retention owner (fold
+      // 1: a Hybrid RAID row also hears about the pool's other schedules).
+      keeps: scheduleKeeps(schedule, siblings),
     },
     lastRunExitCode,
   }
@@ -619,8 +625,9 @@ function parseExecMainStatus(props: Record<string, string>): number | null {
 export async function deriveScheduleStatus(
   executor: CommandExecutor,
   schedule: SnapshotSchedule,
+  siblings?: KeepsSiblings,
 ): Promise<SnapshotScheduleStatus> {
-  return (await computeStatus(executor, schedule)).status
+  return (await computeStatus(executor, schedule, undefined, siblings)).status
 }
 
 /**
@@ -637,8 +644,12 @@ export async function deriveScheduleDetail(
   schedule: SnapshotSchedule,
 ): Promise<SnapshotScheduleDetail> {
   const journalRead = readRecentJournal(executor, schedule.id)
+  // cr5.rt fold 1: a Hybrid RAID row's `keeps` asks about the pool's other
+  // schedules, so the detail reads the store whole. That read never throws:
+  // what it could not read makes it incomplete, and the row then says so.
+  const siblings = schedule.target.kind === 'ahr' ? await readScheduleList(dir) : undefined
   const [{ status, lastRunExitCode }, units, journal] = await Promise.all([
-    computeStatus(executor, schedule, () => journalRead),
+    computeStatus(executor, schedule, () => journalRead, siblings),
     readScheduleUnitTexts(dir, schedule.id),
     journalRead,
   ])
@@ -681,8 +692,8 @@ export async function collectScheduleStatuses(
   executor: CommandExecutor,
   dir: string,
 ): Promise<SnapshotScheduleStatus[]> {
-  const schedules = await readAllSchedules(dir)
-  return Promise.all(schedules.map(s => deriveScheduleStatus(executor, s)))
+  const read = await readScheduleList(dir)
+  return Promise.all(read.schedules.map(s => deriveScheduleStatus(executor, s, read)))
 }
 
 // --- Dashboard warnings (17.7) ----------------------------------------------

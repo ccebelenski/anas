@@ -13,7 +13,7 @@ import { guardCheck, guardConfirm, guarded, scheduleClaim, sendRefusal } from '.
 import { readAhrPools } from '../services/ahr-topology.js'
 import { loadPveFootprint, ownershipRefusal, pveDescendantsUnlistedMessage, pveRecursiveRefusalMessage } from '../services/pve-footprint.js'
 import { notifyScheduleRun } from '../services/snapshot-notify.js'
-import { effectiveRetention } from '../services/snapshot-retention.js'
+import { effectiveRetention, retentionRefusal } from '../services/snapshot-retention.js'
 import {
   collectScheduleStatuses,
   deriveScheduleDetail,
@@ -124,6 +124,24 @@ interface AdoptedStamps {
   names: string[]
   /** dataset → how many of `names` sit on it. */
   perDataset: Map<string, number>
+}
+
+/**
+ * cr5.rt: a create or update whose retention the retention owner refuses —
+ * no count above 0 for the schedule's own cadence bucket (it would keep only
+ * its newest snapshot), or, on a Hybrid RAID pool, a count for another bucket
+ * (fold 1: it would prune other schedules' snapshots) — answers a 400 that
+ * names the bucket and the way out. The target kind is the body's; a PUT that
+ * changes it is refused above as a move. `stored` is the PUT's stored
+ * schedule (fold 4: a disable that leaves the retention untouched is not
+ * refused); a create has none. True when it answered.
+ */
+function refuseRetention(schedule: SnapshotScheduleT, reply: FastifyReply, stored?: SnapshotScheduleT): boolean {
+  const message = retentionRefusal(schedule, stored)
+  if (message === null)
+    return false
+  reply.code(400).send({ error: { code: 'VALIDATION_ERROR', message } })
+  return true
 }
 
 /** The confirm-scope string of an adopted set: the counts plus a digest of the names (the set itself is bound, not only its size). */
@@ -740,6 +758,8 @@ export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRout
       return { error: { code: 'VALIDATION_ERROR', message: `Invalid snapshot schedule: ${bodyParsed.error.issues[0]?.message}` } }
     }
     const schedule = bodyParsed.data
+    if (refuseRetention(schedule, reply))
+      return reply
 
     const identity = requireIdentity(request, reply)
     if (!identity)
@@ -834,7 +854,6 @@ export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRout
       reply.code(400)
       return { error: { code: 'VALIDATION_ERROR', message: `Schedule id in body ('${schedule.id}') does not match URL ('${id}')` } }
     }
-
     const identity = requireIdentity(request, reply)
     if (!identity)
       return
@@ -878,6 +897,17 @@ export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRout
     // The PUT contract (exclude and the fire fields kept where the body
     // omits them) — the same function the spec's scope reads.
     schedule = mergeForUpdate(schedule, stored, body)
+
+    // The retention door sits here, not on the raw body, because fold 4 asks
+    // it about the STORED schedule: cadence and retention come from the body
+    // whole (mergeForUpdate keeps only the exclude list and the fire fields),
+    // and a PUT that disables the schedule and leaves them untouched is not
+    // refused. So the door needs the guard's read: a PUT for a schedule that
+    // does not exist answers its 404 first, and an edit that moves the target
+    // answers that 400 first — both are facts about the stored schedule the
+    // body alone cannot answer.
+    if (refuseRetention(schedule, reply, stored))
+      return reply
 
     if (!(await guardTarget(schedule.target, schedule.recursive === true, reply, schedule.exclude, stored.exclude)))
       return reply
@@ -976,10 +1006,13 @@ export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRout
     // notification says why. The timer's runner gets the HTTP answer and no
     // job, so this is the only place it can be said. Best-effort; a schedule
     // that cannot be read (404 / unreadable) has no one to notify.
+    // cr5.rt fold 2: a Hybrid RAID run's mail carries its row's sibling
+    // notice; the store read never throws (an unread unit makes it incomplete).
+    const readSiblings = () => readScheduleList(systemdDir)
     const notifyRefused = async (message: string): Promise<void> => {
       const schedule = await readSchedule(systemdDir, id).catch(() => null)
       if (schedule)
-        await notifyScheduleRun(executor, { schedule, error: message, elapsedMs: 0 })
+        await notifyScheduleRun(executor, { schedule, error: message, elapsedMs: 0, readSiblings })
     }
     const spec = scheduleRunSpec(id)
     let pre: Awaited<ReturnType<typeof guardCheck<SnapshotScheduleT>>>
@@ -1011,17 +1044,17 @@ export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRout
       const startedAt = Date.now()
       try {
         const result = await fireSchedule(schedule, updateProgress)
-        await notifyScheduleRun(executor, { schedule, result, elapsedMs: Date.now() - startedAt })
+        await notifyScheduleRun(executor, { schedule, result, elapsedMs: Date.now() - startedAt, readSiblings })
         return result
       }
       catch (err) {
         const message = err instanceof Error ? err.message : String(err)
-        await notifyScheduleRun(executor, { schedule, error: message, elapsedMs: Date.now() - startedAt })
+        await notifyScheduleRun(executor, { schedule, error: message, elapsedMs: Date.now() - startedAt, readSiblings })
         throw err
       }
     }, {
       refused: async (refusal, schedule) => {
-        await notifyScheduleRun(executor, { schedule, error: refusal.message, elapsedMs: Date.now() - firedAt })
+        await notifyScheduleRun(executor, { schedule, error: refusal.message, elapsedMs: Date.now() - firedAt, readSiblings })
       },
     })
 
