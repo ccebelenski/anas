@@ -2,7 +2,7 @@ import type { RetentionBucket, RetentionPolicy, ScheduledSnapshot, SnapshotSched
 import type { TreeSnapshot } from '../snapshot-schedules.js'
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { RetentionBucket as Buckets, SNAPSHOT_RETENTION_PRESETS } from '@anas/shared'
+import { RetentionBucket as Buckets, retentionBucketWord, SNAPSHOT_RETENTION_PRESETS } from '@anas/shared'
 import { formatScheduledName } from '../snapshot-naming.js'
 import { effectiveRetention, ownBucketUnsetRefusal, planRetention, retentionRefusal, scheduleKeeps } from '../snapshot-retention.js'
 import { planZfsSchedulePrune } from '../snapshot-schedules.js'
@@ -123,8 +123,10 @@ describe('cr5.rt — a schedule whose own bucket has no count is said, never sho
         assert.equal(keeps.ownBucket, 'unset')
         assert.equal(keeps.count, 1)
         assert.equal(keeps.bucket, cadence)
-        assert.equal(keeps.warning, `ANAS keeps only the newest snapshot this schedule takes: its retention keeps 0 ${cadence} snapshots. `
-        + `Edit the schedule and set "keep ${cadence}" to how many to keep, or pick a retention preset.`)
+        // The operator word of the bucket (cr5.rt wording), not the stored key.
+        const word = retentionBucketWord(cadence)
+        assert.equal(keeps.warning, `ANAS keeps only the newest snapshot this schedule takes: its retention keeps 0 ${word} snapshots. `
+        + `Edit the schedule and set "keep ${word}" to how many to keep, or pick a retention preset.`)
       })
     }
   }
@@ -145,8 +147,9 @@ describe('cr5.rt — a schedule whose own bucket has no count is said, never sho
   })
 
   it('the refusal names the bucket and the way out', () => {
-    assert.equal(ownBucketUnsetRefusal('frequently'), 'ANAS would keep only the newest snapshot this schedule takes: its retention keeps 0 frequently snapshots. '
-    + 'Set "keep frequently" to how many to keep, or pick a retention preset.')
+    // cr5.rt wording: the operator word `15-minute`, never `frequently`.
+    assert.equal(ownBucketUnsetRefusal('frequently'), 'ANAS would keep only the newest snapshot this schedule takes: its retention keeps 0 15-minute snapshots. '
+    + 'Set "keep 15-minute" to how many to keep, or pick a retention preset.')
   })
 })
 
@@ -178,7 +181,7 @@ describe('cr5.rt fold 1 — on a Hybrid RAID pool a schedule counts only its own
       scope: 'pool',
       notices: [{
         code: 'prunes-other-schedules',
-        warning: 'ANAS prunes every hourly snapshot on this Hybrid RAID pool to this schedule\'s "keep hourly" count (36), other schedules\' snapshots included. '
+        warning: 'ANAS prunes every hourly snapshot on this Hybrid RAID pool to this schedule\'s "keep hourly" count (36). '
           + 'Edit the schedule and pick a retention preset, or set only its "keep daily" and clear every other count.',
       }],
     })
@@ -239,12 +242,11 @@ describe('cr5.rt fold 1 — on a Hybrid RAID pool a schedule counts only its own
       scope: 'pool',
       notices: [{
         code: 'pruned-by-other-schedule',
-        warning: 'Schedule \'Hourly B\' also takes hourly snapshots on this Hybrid RAID pool. This schedule and \'Hourly B\' each prune every hourly snapshot on the pool '
-          + 'to their own count, whichever schedule took it, so each run of this schedule or \'Hourly B\' leaves at most 3 of them. '
-          + 'Keep one hourly schedule per Hybrid RAID pool: delete or disable the other.',
+        warning: 'Schedule \'Hourly B\' also takes hourly snapshots on this Hybrid RAID pool. Both schedules prune the pool\'s hourly snapshots, '
+          + 'so each run leaves at most 3. Keep one hourly schedule per pool: delete or disable the other.',
       }],
     })
-    assert.match(scheduleKeeps(B, { schedules: [A, B], complete: true }).notices?.[0].warning ?? '', /so each run of this schedule or 'Hourly A' leaves at most 3 of them\./)
+    assert.match(scheduleKeeps(B, { schedules: [A, B], complete: true }).notices?.[0].warning ?? '', /so each run leaves at most 3\. Keep one hourly schedule per pool: delete or disable the other\.$/)
   })
 
   it('the review\'s 48 beside 96: the claim is about the 48-schedule\'s runs, true in every order; a burst of the 96 holds more', () => {
@@ -252,16 +254,61 @@ describe('cr5.rt fold 1 — on a Hybrid RAID pool a schedule counts only its own
     eachRunLeavesAtMost([A, B], 'a', 'b', 'hourly', 48)
     // The order that caught fold 2's "keeps 48 in total": end on a burst of the 96.
     assert.equal(poolFires([A, B], orders('a', 'b')[1], 'hourly'), 96)
-    assert.match(scheduleKeeps(A, { schedules: [A, B], complete: true }).notices?.[0].warning ?? '', /so each run of this schedule leaves at most 48 of them\. Keep one hourly schedule per Hybrid RAID pool: delete or disable the other\.$/)
-    assert.match(scheduleKeeps(B, { schedules: [A, B], complete: true }).notices?.[0].warning ?? '', /so each run of 'Hourly 48' leaves at most 48 of them\. Keep one hourly schedule per Hybrid RAID pool: delete or disable the other\.$/)
+    assert.match(scheduleKeeps(A, { schedules: [A, B], complete: true }).notices?.[0].warning ?? '', /so each run of this schedule leaves at most 48\. Keep one hourly schedule per pool: delete or disable the other\.$/)
+    assert.match(scheduleKeeps(B, { schedules: [A, B], complete: true }).notices?.[0].warning ?? '', /so each run of 'Hourly 48' leaves at most 48\. Keep one hourly schedule per pool: delete or disable the other\.$/)
+  })
+
+  // Review fold 1 (cr5.rt): the bare "each run" is false when a schedule the
+  // subject covers leaves more than the smallest count at its runs, so the
+  // sentence must name exactly the least-count runners, joined with "or".
+  it('three schedules, two least-count runners: every row names whose runs leave the count', () => {
+    const C1 = { ...H, id: 'c1', name: 'C one', retention: { hourly: 3 } }
+    const C2 = { ...H, id: 'c2', name: 'C two', retention: { hourly: 3 } }
+    const C3 = { ...H, id: 'c3', name: 'C three', retention: { hourly: 9 } }
+    const all = { schedules: [C1, C2, C3], complete: true }
+    assert.deepEqual(scheduleKeeps(C1, all).notices, [{
+      code: 'pruned-by-other-schedule',
+      warning: 'Schedule \'C two\' also takes hourly snapshots on this Hybrid RAID pool. Schedule \'C three\' also takes hourly snapshots on this Hybrid RAID pool. '
+        + 'These 3 schedules prune the pool\'s hourly snapshots, so each run of this schedule or \'C two\' leaves at most 3. '
+        + 'Keep one hourly schedule per pool: delete or disable the others.',
+    }])
+    assert.match(scheduleKeeps(C2, all).notices?.[0].warning ?? '', /so each run of this schedule or 'C one' leaves at most 3\./)
+    assert.match(scheduleKeeps(C3, all).notices?.[0].warning ?? '', /so each run of 'C one' or 'C two' leaves at most 3\./)
+    // Why the sentence must name the runners: driven through the real planner,
+    // a burst of the 9-schedule leaves more than 3 of the pool's hourlies.
+    const burst = poolTrace([C1, C2, C3], ['c1', 'c2', ...Array.from<string>({ length: 10 }).fill('c3')], 'hourly')
+    for (const step of burst.filter(x => x.id === 'c3').slice(-3))
+      assert.ok(step.left > 3, `a run of the 9 schedule left ${step.left}`)
+  })
+
+  it('the same shape with two effective 0s: each row names the runs that leave only the newest', () => {
+    const Z1 = { ...H, id: 'z1', name: 'Zero one', retention: { hourly: 0 } }
+    const Z2 = { ...H, id: 'z2', name: 'Zero two', retention: { hourly: 0 } }
+    const F = { ...H, id: 'f', name: 'Four', retention: { hourly: 4 } }
+    const all = { schedules: [Z1, Z2, F], complete: true }
+    assert.match(scheduleKeeps(Z1, all).notices?.[0].warning ?? '', /so each run of this schedule or 'Zero two' leaves only the newest\./)
+    assert.match(scheduleKeeps(Z2, all).notices?.[0].warning ?? '', /so each run of this schedule or 'Zero one' leaves only the newest\./)
+    assert.match(scheduleKeeps(F, all).notices?.[0].warning ?? '', /so each run of 'Zero one' or 'Zero two' leaves only the newest\./)
+    // The bare claim would be false: a run of the 4-schedule leaves 4.
+    const burst = poolTrace([Z1, Z2, F], ['z1', 'z2', ...Array.from<string>({ length: 5 }).fill('f')], 'hourly')
+    assert.ok(burst.at(-1)!.left > 1, JSON.stringify(burst))
+  })
+
+  it('all three schedules share the smallest count: the bare "each run" is the true sentence', () => {
+    const A = { ...H, id: 'a3', name: 'Hourly A', retention: { hourly: 3 } }
+    const B = { ...H, id: 'b3', name: 'Hourly B', retention: { hourly: 3 } }
+    const C = { ...H, id: 'c3', name: 'Hourly C', retention: { hourly: 3 } }
+    const all = { schedules: [A, B, C], complete: true }
+    for (const s of [A, B, C])
+      assert.match(scheduleKeeps(s, all).notices?.[0].warning ?? '', /These 3 schedules prune the pool's hourly snapshots, so each run leaves at most 3\./)
   })
 
   it('a stored other-bucket sibling: each of its runs leaves at most its 36, and the way out is one edit the door accepts', () => {
     eachRunLeavesAtMost([H, D], 'd', 'h', 'hourly', 36)
     assert.deepEqual(scheduleKeeps(H, LIST).notices, [{
       code: 'pruned-by-other-schedule',
-      warning: 'Schedule \'Daily vault\' also prunes this pool\'s hourly snapshots: its retention has a "keep hourly" count. This schedule and \'Daily vault\' each prune '
-        + 'every hourly snapshot on the pool to their own count, whichever schedule took it, so each run of \'Daily vault\' leaves at most 36 of them. '
+      warning: 'Schedule \'Daily vault\' also prunes this pool\'s hourly snapshots: its retention has a "keep hourly" count. Both schedules prune '
+        + 'the pool\'s hourly snapshots, so each run of \'Daily vault\' leaves at most 36. '
         + 'Edit \'Daily vault\' and pick a retention preset, or set only its "keep daily" and clear every other count.',
     }])
   })
@@ -298,9 +345,9 @@ describe('cr5.rt fold 1 — on a Hybrid RAID pool a schedule counts only its own
     const keeps = scheduleKeeps(A, { schedules: [A, B], complete: true })
     assert.equal(keeps.ownBucket, 'unset')
     assert.equal(keeps.scope, 'pool')
-    assert.equal(keeps.ownBucket === 'unset' && keeps.warning, 'ANAS keeps only the newest hourly snapshot on this Hybrid RAID pool, whichever schedule took it: this schedule\'s retention keeps 0 hourly snapshots. '
+    assert.equal(keeps.ownBucket === 'unset' && keeps.warning, 'ANAS keeps only the newest hourly snapshot on this Hybrid RAID pool, across all schedules: this schedule\'s retention keeps 0 hourly snapshots. '
     + 'Edit the schedule and set "keep hourly" to how many to keep, or pick a retention preset.')
-    assert.match(keeps.notices?.[0].warning ?? '', /so each run of this schedule or 'Hourly B' leaves only the newest of them\. Keep one hourly schedule/)
+    assert.match(keeps.notices?.[0].warning ?? '', /so each run leaves only the newest\. Keep one hourly schedule per pool: delete or disable the other\.$/)
     assert.ok(!/\(0\)/.test(JSON.stringify(keeps)))
   })
 
@@ -309,7 +356,7 @@ describe('cr5.rt fold 1 — on a Hybrid RAID pool a schedule counts only its own
     const D0 = { ...D, id: 'd0', name: 'Daily zero', retention: { daily: 2, hourly: 0 } }
     eachRunLeavesAtMost([H0, D0], 'd0', 'h0', 'hourly', 0)
     assert.match(scheduleKeeps(H0, { schedules: [H0, D0], complete: true }).notices?.[0].warning ?? '', /so each run of 'Daily zero' removes all of them\. Edit 'Daily zero' and pick a retention preset, or set only its "keep daily" and clear every other count\.$/)
-    assert.equal(scheduleKeeps(D0).notices?.[0].warning, 'ANAS removes every hourly snapshot on this Hybrid RAID pool at each run of this schedule, other schedules\' snapshots included, because its "keep hourly" is 0. '
+    assert.equal(scheduleKeeps(D0).notices?.[0].warning, 'ANAS removes every hourly snapshot on this Hybrid RAID pool at each run of this schedule, because its "keep hourly" is 0. '
     + 'Edit the schedule and pick a retention preset, or set only its "keep daily" and clear every other count.')
   })
 
@@ -336,14 +383,30 @@ describe('cr5.rt fold 1 — on a Hybrid RAID pool a schedule counts only its own
   })
 
   it('the door refuses another bucket on a Hybrid RAID schedule, a count of 0 included, and names the way out', () => {
-    const msg = 'On a Hybrid RAID pool ANAS prunes the pool\'s snapshots of every period a schedule\'s retention names, whichever schedule took them, '
-      + 'so "keep hourly" here would prune other schedules\' hourly snapshots. Remove "keep hourly" and keep only "keep daily"; give each cadence its own schedule.'
+    const msg = 'This daily schedule can set only "keep daily" on a Hybrid RAID pool. Remove "keep hourly". '
+      + 'To keep hourly snapshots, create an hourly schedule on this pool. A Hybrid RAID pool does not record which schedule took a snapshot, so that count would prune other schedules\' snapshots.'
     assert.equal(retentionRefusal(D), msg)
     assert.equal(retentionRefusal({ ...D, retention: { daily: 30, hourly: 0 } }), msg)
-    assert.equal(retentionRefusal({ ...D, retention: { daily: 30, hourly: 36, monthly: 12 } }), 'On a Hybrid RAID pool ANAS prunes the pool\'s snapshots of every period a schedule\'s retention names, whichever schedule took them, '
-    + 'so "keep hourly" and "keep monthly" here would prune other schedules\' hourly and monthly snapshots. Remove them and keep only "keep daily"; give each cadence its own schedule.')
+    assert.equal(retentionRefusal({ ...D, retention: { daily: 30, hourly: 36, monthly: 12 } }), 'This daily schedule can set only "keep daily" on a Hybrid RAID pool. Remove "keep hourly" and "keep monthly". '
+    + 'To keep hourly or monthly snapshots, create an hourly or a monthly schedule on this pool. A Hybrid RAID pool does not record which schedule took a snapshot, so those counts would prune other schedules\' snapshots.')
     // The own-bucket refusal answers first.
     assert.equal(retentionRefusal({ ...D, retention: { hourly: 36 } }), ownBucketUnsetRefusal('daily'))
+  })
+
+  // rt2 wording: the refusal's exact sentences are the operator's (one owner:
+  // retentionRefusal). These are the four shapes it is written for.
+  it('the refusal sentences are exactly the approved wording, on every shape', () => {
+    // Own cadence hourly, others daily and monthly; own cadence daily, one other.
+    assert.equal(retentionRefusal({ ...H, retention: { hourly: 24, daily: 30, monthly: 12 } }), 'This hourly schedule can set only "keep hourly" on a Hybrid RAID pool. Remove "keep daily" and "keep monthly". To keep daily or monthly snapshots, create a daily or a monthly schedule on this pool. '
+    + 'A Hybrid RAID pool does not record which schedule took a snapshot, so those counts would prune other schedules\' snapshots.')
+    assert.equal(retentionRefusal(D), 'This daily schedule can set only "keep daily" on a Hybrid RAID pool. Remove "keep hourly". To keep hourly snapshots, create an hourly schedule on this pool. '
+    + 'A Hybrid RAID pool does not record which schedule took a snapshot, so that count would prune other schedules\' snapshots.')
+    // Three others, listed in bucket order; and the frequently bucket, said
+    // by its operator word (cr5.rt wording).
+    assert.equal(retentionRefusal({ ...D, cadence: 'weekly', retention: { weekly: 4, hourly: 36, daily: 30, monthly: 12 } }), 'This weekly schedule can set only "keep weekly" on a Hybrid RAID pool. Remove "keep hourly", "keep daily" and "keep monthly". To keep hourly, daily or monthly snapshots, create an hourly, a daily or a monthly schedule on this pool. '
+    + 'A Hybrid RAID pool does not record which schedule took a snapshot, so those counts would prune other schedules\' snapshots.')
+    assert.equal(retentionRefusal({ ...D, retention: { daily: 30, frequently: 4 } }), 'This daily schedule can set only "keep daily" on a Hybrid RAID pool. Remove "keep 15-minute". To keep 15-minute snapshots, create a 15-minute schedule on this pool. '
+    + 'A Hybrid RAID pool does not record which schedule took a snapshot, so that count would prune other schedules\' snapshots.')
   })
 
   it('ZFS keeps other buckets; every preset passes the door on both filesystems', () => {
@@ -365,8 +428,8 @@ describe('cr5.rt fold 4 — a disable that leaves the cadence and retention as s
   const OTHER_WEEKLY: SnapshotSchedule = { id: 'old', name: 'Old', target: Z, cadence: 'weekly', retention: { hourly: 36, daily: 30, monthly: 12 }, enabled: true, notify: 'on-failure' }
   // The Hybrid RAID bad shape (fold 1's `D` lives in that describe).
   const POOL_DAILY: SnapshotSchedule = { id: 'pd', name: 'Pool daily', target: { kind: 'ahr', pool: 'vault' }, cadence: 'daily', retention: { daily: 30, hourly: 36 }, enabled: true, notify: 'on-failure' }
-  const otherBucketMsg = 'On a Hybrid RAID pool ANAS prunes the pool\'s snapshots of every period a schedule\'s retention names, whichever schedule took them, '
-    + 'so "keep hourly" here would prune other schedules\' hourly snapshots. Remove "keep hourly" and keep only "keep daily"; give each cadence its own schedule.'
+  const otherBucketMsg = 'This daily schedule can set only "keep daily" on a Hybrid RAID pool. Remove "keep hourly". '
+    + 'To keep hourly snapshots, create an hourly schedule on this pool. A Hybrid RAID pool does not record which schedule took a snapshot, so that count would prune other schedules\' snapshots.'
 
   it('both bad shapes disable with the stored cadence and retention; the same body enabling is refused', () => {
     assert.equal(retentionRefusal({ ...OTHER_WEEKLY, enabled: false }, OTHER_WEEKLY), null, 'ZFS: no count for its own bucket')

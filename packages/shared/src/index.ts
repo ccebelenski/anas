@@ -618,6 +618,7 @@ export {
   PRUNED_NAMES_TOTAL,
   PruneScope,
   RetentionBucket,
+  retentionBucketWord,
   RetentionNotice,
   RetentionPlan,
   RetentionPolicy,

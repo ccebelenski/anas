@@ -375,8 +375,8 @@ describe('snapshot schedule routes (Epic 17.3/17.4)', () => {
     const VAULT = { kind: 'ahr' as const, pool: 'vault' }
     const AHR_DAILY = { ...SCHEDULE, id: 'daily-vault', name: 'Daily vault', target: VAULT, retention: { daily: 30, hourly: 36 } }
     const AHR_HOURLY = { ...SCHEDULE, id: 'hourly-vault', name: 'Hourly vault', target: VAULT, cadence: 'hourly' as const, retention: { hourly: 48 } }
-    const ahrRefusal = 'On a Hybrid RAID pool ANAS prunes the pool\'s snapshots of every period a schedule\'s retention names, whichever schedule took them, '
-      + 'so "keep hourly" here would prune other schedules\' hourly snapshots. Remove "keep hourly" and keep only "keep daily"; give each cadence its own schedule.'
+    const ahrRefusal = 'This daily schedule can set only "keep daily" on a Hybrid RAID pool. Remove "keep hourly". '
+      + 'To keep hourly snapshots, create an hourly schedule on this pool. A Hybrid RAID pool does not record which schedule took a snapshot, so that count would prune other schedules\' snapshots.'
 
     async function storeUnits(raw: unknown): Promise<void> {
       const s = SnapshotSchedule.parse(raw)
@@ -434,7 +434,7 @@ describe('snapshot schedule routes (Epic 17.3/17.4)', () => {
       assert.deepEqual(d?.keeps?.notices?.map(n => n.code), ['prunes-other-schedules'])
       assert.deepEqual(h?.keeps?.notices?.map(n => n.code), ['pruned-by-other-schedule'])
       assert.equal(h?.keeps?.scope, 'pool', 'a Hybrid RAID count is the pool\'s')
-      assert.match(h?.keeps?.notices?.[0].warning ?? '', /^Schedule 'Daily vault' also prunes this pool's hourly snapshots: .* so each run of 'Daily vault' leaves at most 36 of them\./)
+      assert.match(h?.keeps?.notices?.[0].warning ?? '', /^Schedule 'Daily vault' also prunes this pool's hourly snapshots: .* so each run of 'Daily vault' leaves at most 36\./)
       // The detail reads the list too, and says the same.
       const one = await server.inject({ method: 'GET', url: '/v1/schedules/hourly-vault' })
       assert.deepEqual(one.json().data.keeps.notices.map((n: { code: string }) => n.code), ['pruned-by-other-schedule'])
@@ -524,7 +524,7 @@ describe('snapshot schedule routes (Epic 17.3/17.4)', () => {
       await storeUnits(AHR0_DAILY)
       const cad = await putSchedule('daily-ahr0', { ...AHR0_DAILY, enabled: false, cadence: 'hourly' })
       assert.equal(cad.statusCode, 400)
-      assert.match(cad.json().error.message, /Remove "keep daily" and keep only "keep hourly"/)
+      assert.match(cad.json().error.message, /This hourly schedule can set only "keep hourly" on a Hybrid RAID pool\. Remove "keep daily"\./)
     })
 
     it('fold 4: an already-disabled bad schedule edited only in name and notify stays writable → 202', async () => {

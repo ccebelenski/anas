@@ -113,9 +113,19 @@ describe('snapshot schedule notifications — the mode gate (9.4)', () => {
     assert.match(line, ASCII_ONLY)
     // Fold 1: a Hybrid RAID schedule stored with another bucket says what that count prunes.
     const ahr = retentionKeepsLine(makeSchedule({ target: { kind: 'ahr', pool: 'vault' }, retention: { daily: 30, hourly: 36 } }))
-    assert.equal(ahr, 'the 30 newest daily snapshots on this Hybrid RAID pool, whichever schedule took them. ANAS prunes every hourly snapshot on this Hybrid RAID pool to this schedule\'s "keep hourly" count (36), '
-    + 'other schedules\' snapshots included. Edit the schedule and pick a retention preset, or set only its "keep daily" and clear every other count.')
+    assert.equal(ahr, 'the 30 newest daily snapshots on this Hybrid RAID pool, across all schedules. ANAS prunes every hourly snapshot on this Hybrid RAID pool to this schedule\'s "keep hourly" count (36). '
+    + 'Edit the schedule and pick a retention preset, or set only its "keep daily" and clear every other count.')
     assert.match(ahr, ASCII_ONLY)
+  })
+
+  it('cr5.rt wording: a count of 1 reads in the singular, on ZFS and on a Hybrid RAID pool', () => {
+    assert.equal(retentionKeepsLine(makeSchedule({ cadence: 'hourly', retention: { hourly: 1 } })), 'the newest hourly snapshot')
+    assert.equal(
+      retentionKeepsLine(makeSchedule({ target: { kind: 'ahr', pool: 'vault' }, cadence: 'hourly', retention: { hourly: 1 } })),
+      'the newest hourly snapshot on this Hybrid RAID pool, across all schedules',
+    )
+    // Two keeps the plural with the number.
+    assert.equal(retentionKeepsLine(makeSchedule({ cadence: 'hourly', retention: { hourly: 2 } })), 'the 2 newest hourly snapshots')
   })
 
   it('fold 2: a Hybrid RAID schedule\'s line is pool-wide and carries the row\'s sibling notice', () => {
@@ -124,8 +134,8 @@ describe('snapshot schedule notifications — the mode gate (9.4)', () => {
     const h2 = makeSchedule({ ...vault, id: 'h2', name: 'Hourly 2', cadence: 'hourly', retention: { hourly: 2 } })
     const siblings = { schedules: [h, h2], complete: true }
     const line = retentionKeepsLine(h, siblings)
-    assert.ok(line.startsWith('the 48 newest hourly snapshots on this Hybrid RAID pool, whichever schedule took them. Schedule \'Hourly 2\' also takes hourly snapshots'), line)
-    assert.match(line, /so each run of 'Hourly 2' leaves at most 2 of them\./)
+    assert.ok(line.startsWith('the 48 newest hourly snapshots on this Hybrid RAID pool, across all schedules. Schedule \'Hourly 2\' also takes hourly snapshots'), line)
+    assert.match(line, /so each run of 'Hourly 2' leaves at most 2\./)
     assert.match(line, ASCII_ONLY)
   })
 
@@ -350,7 +360,7 @@ describe('snapshot schedule notifications — emission (9.4)', () => {
     const executor = mockPerl()
     await notifyScheduleRun(executor, { schedule: h, result: CLEAN_RUN, readSiblings })
     assert.equal(reads, 1)
-    assert.ok(executor.calls[0].args[4].includes('so each run of \'Hourly 2\' leaves at most 2 of them.'), executor.calls[0].args[4])
+    assert.ok(executor.calls[0].args[4].includes('so each run of \'Hourly 2\' leaves at most 2.'), executor.calls[0].args[4])
   })
 
   it('a delivery failure is swallowed — best-effort by contract', async () => {

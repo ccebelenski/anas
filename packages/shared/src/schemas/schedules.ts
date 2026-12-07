@@ -39,6 +39,20 @@ export const RetentionBucket = z.enum([
 export type RetentionBucket = z.infer<typeof RetentionBucket>
 
 /**
+ * The word operator text shows for a bucket (cr5.rt wording, ruling
+ * 2026-12-06): `15-minute` for `frequently` — "this frequently schedule" is
+ * not grammatical — and the key itself for the other five. A DISPLAY word
+ * only: the stored value, the enum, the snapshot name (`anas-frequently-<utc>`)
+ * and every unit file keep `frequently`. Every sentence, label and
+ * notification line that names a bucket derives its word here, and here
+ * alone; the panel's BUCKETS labels are pinned equal to it by
+ * edit-retarget.harness.mjs.
+ */
+export function retentionBucketWord(bucket: RetentionBucket): string {
+  return bucket === 'frequently' ? '15-minute' : bucket
+}
+
+/**
  * A schedule's cadence — a PLACEHOLDER descriptor for stage 1. It names the
  * bucket a fired snapshot is taken into; the timer stage will translate it to a
  * concrete systemd `OnCalendar=` expression. Modelled as the bucket enum for

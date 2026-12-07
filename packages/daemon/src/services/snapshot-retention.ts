@@ -1,5 +1,5 @@
 import type { RetentionNotice, RetentionPlan, RetentionPolicy, ScheduledSnapshot, ScheduleRetentionKeeps, SnapshotSchedule } from '@anas/shared'
-import { RetentionBucket } from '@anas/shared'
+import { RetentionBucket, retentionBucketWord } from '@anas/shared'
 import { isTransientRunSnapshot, parseScheduledName } from './snapshot-naming.js'
 
 /**
@@ -133,15 +133,18 @@ export function scheduleKeeps(schedule: KeepsSubject, siblings?: KeepsSiblings):
   const extra = notices.length ? { notices } : {}
   if (count > 0)
     return { bucket, count, ownBucket: 'counted', scope, ...extra }
+  // The operator word of the bucket (cr5.rt wording); `bucket` itself stays
+  // the stored key everywhere it is a key.
+  const word = retentionBucketWord(bucket)
   return {
     bucket,
     count: 1,
     ownBucket: 'unset',
     scope,
     warning: `${pool
-      ? `ANAS keeps only the newest ${bucket} snapshot on this Hybrid RAID pool, whichever schedule took it: this schedule's retention keeps 0 ${bucket} snapshots. `
-      : `ANAS keeps only the newest snapshot this schedule takes: its retention keeps 0 ${bucket} snapshots. `
-    }Edit the schedule and set "keep ${bucket}" to how many to keep, or pick a retention preset.`,
+      ? `ANAS keeps only the newest ${word} snapshot on this Hybrid RAID pool, across all schedules: this schedule's retention keeps 0 ${word} snapshots. `
+      : `ANAS keeps only the newest snapshot this schedule takes: its retention keeps 0 ${word} snapshots. `
+    }Edit the schedule and set "keep ${word}" to how many to keep, or pick a retention preset.`,
     ...extra,
   }
 }
@@ -167,10 +170,15 @@ export function retentionRefusal(schedule: KeepsSubject, stored?: KeepsSubject):
   const others = ahrOtherBuckets(schedule)
   if (others.length === 0)
     return null
-  const fields = andList(others.map(b => `"keep ${b}"`))
-  return 'On a Hybrid RAID pool ANAS prunes the pool\'s snapshots of every period a schedule\'s retention names, whichever schedule took them, '
-    + `so ${fields} here would prune other schedules' ${andList(others)} snapshots. `
-    + `Remove ${others.length === 1 ? fields : 'them'} and keep only "keep ${schedule.cadence}"; give each cadence its own schedule.`
+  // Operator text names every bucket by its word (cr5.rt wording); the
+  // article rides the word (`an hourly`, `a 15-minute`).
+  const words = others.map(retentionBucketWord)
+  const cadenceWord = retentionBucketWord(schedule.cadence)
+  const fields = andList(words.map(w => `"keep ${w}"`))
+  const replacements = andList(words.map(w => `${w === 'hourly' ? 'an' : 'a'} ${w}`), 'or')
+  return `This ${cadenceWord} schedule can set only "keep ${cadenceWord}" on a Hybrid RAID pool. `
+    + `Remove ${fields}. To keep ${andList(words, 'or')} snapshots, create ${replacements} schedule on this pool. `
+    + `A Hybrid RAID pool does not record which schedule took a snapshot, so ${others.length === 1 ? 'that count' : 'those counts'} would prune other schedules' snapshots.`
 }
 
 /**
@@ -187,8 +195,9 @@ function cadenceAndRetentionUnchanged(schedule: KeepsSubject, stored: KeepsSubje
 
 /** The 400 a create or update answers when {@link scheduleKeeps} is `unset` (cr5.rt). */
 export function ownBucketUnsetRefusal(bucket: RetentionBucket): string {
-  return `ANAS would keep only the newest snapshot this schedule takes: its retention keeps 0 ${bucket} snapshots. `
-    + `Set "keep ${bucket}" to how many to keep, or pick a retention preset.`
+  const word = retentionBucketWord(bucket)
+  return `ANAS would keep only the newest snapshot this schedule takes: its retention keeps 0 ${word} snapshots. `
+    + `Set "keep ${word}" to how many to keep, or pick a retention preset.`
 }
 
 /** The periods other than its own a Hybrid RAID schedule's policy names (any count); none on ZFS. */
@@ -198,9 +207,9 @@ function ahrOtherBuckets(schedule: KeepsSubject): RetentionBucket[] {
   return RetentionBucket.options.filter(b => b !== schedule.cadence && schedule.retention[b] !== undefined)
 }
 
-/** `a`, `a and b`, `a, b and c`. */
-function andList(items: string[]): string {
-  return items.length <= 1 ? (items[0] ?? '') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`
+/** `a`, `a and b`, `a, b and c`; with the join word `or`: `a or b`, `a, b or c`. */
+function andList(items: string[], join: 'and' | 'or' = 'and'): string {
+  return items.length <= 1 ? (items[0] ?? '') : `${items.slice(0, -1).join(', ')} ${join} ${items.at(-1)}`
 }
 
 /** The Hybrid RAID notices of {@link scheduleKeeps}; none on ZFS, where the stamp scopes every prune. */
@@ -226,7 +235,7 @@ function ahrNotices(schedule: KeepsSubject, count: number, siblings?: KeepsSibli
   if (!siblings.complete) {
     notices.push({
       code: 'siblings-unread',
-      warning: `ANAS could not read every snapshot schedule on this node, so it cannot tell whether another schedule on this Hybrid RAID pool prunes this pool's ${bucket} snapshots too. `
+      warning: `ANAS could not read every snapshot schedule on this node, so it cannot tell whether another schedule on this Hybrid RAID pool prunes this pool's ${retentionBucketWord(bucket)} snapshots too. `
         + 'Reload the view; the dashboard names any schedule unit ANAS cannot read.',
     })
   }
@@ -241,25 +250,26 @@ function ahrNotices(schedule: KeepsSubject, count: number, siblings?: KeepsSibli
  * `who` is "the schedule" on its own row, the sibling's label on another row.
  */
 function editToOwnCountFix(who: string, cadence: RetentionBucket): string {
-  return `Edit ${who} and pick a retention preset, or set only its "keep ${cadence}" and clear every other count.`
+  return `Edit ${who} and pick a retention preset, or set only its "keep ${retentionBucketWord(cadence)}" and clear every other count.`
 }
 
 /** What a Hybrid RAID schedule's counts for other periods do to the pool (fold 1); a 0 is said as removal, never "(0)". */
 function prunesOthersWarning(schedule: KeepsSubject, others: RetentionBucket[]): string {
-  const tail = 'other schedules\' snapshots included'
   const fix = editToOwnCountFix('the schedule', schedule.cadence)
   if (others.length === 1) {
     const b = others[0]
+    const word = retentionBucketWord(b)
     const n = schedule.retention[b] ?? 0
     return n > 0
-      ? `ANAS prunes every ${b} snapshot on this Hybrid RAID pool to this schedule's "keep ${b}" count (${n}), ${tail}. ${fix}`
-      : `ANAS removes every ${b} snapshot on this Hybrid RAID pool at each run of this schedule, ${tail}, because its "keep ${b}" is 0. ${fix}`
+      ? `ANAS prunes every ${word} snapshot on this Hybrid RAID pool to this schedule's "keep ${word}" count (${n}). ${fix}`
+      : `ANAS removes every ${word} snapshot on this Hybrid RAID pool at each run of this schedule, because its "keep ${word}" is 0. ${fix}`
   }
-  const counts = andList(others.map((b) => {
+  const words = others.map(retentionBucketWord)
+  const counts = andList(others.map((b, i) => {
     const n = schedule.retention[b] ?? 0
-    return `"keep ${b}" (${n > 0 ? n : 'none kept'})`
+    return `"keep ${words[i]}" (${n > 0 ? n : 'none kept'})`
   }))
-  return `ANAS prunes every ${andList(others)} snapshot on this Hybrid RAID pool to this schedule's ${counts} counts, ${tail}. ${fix}`
+  return `ANAS prunes every ${andList(words)} snapshot on this Hybrid RAID pool to this schedule's ${counts} counts. ${fix}`
 }
 
 /**
@@ -273,31 +283,35 @@ function prunesOthersWarning(schedule: KeepsSubject, others: RetentionBucket[]):
  * on the pool shares is told apart by its id.
  */
 function siblingWarning(bucket: RetentionBucket, count: number, pruners: KeepsSubject[], onPool: readonly KeepsSubject[]): string {
+  const word = retentionBucketWord(bucket)
   const label = (o: KeepsSubject): string =>
     onPool.filter(x => x.name === o.name).length > 1 ? `'${o.name}' (id ${o.id})` : `'${o.name}'`
   const same = pruners.filter(o => o.cadence === bucket)
   const named = pruners.filter(o => o.cadence !== bucket)
   const clauses = [
-    ...same.map(o => `Schedule ${label(o)} also takes ${bucket} snapshots on this Hybrid RAID pool.`),
-    ...named.map(o => `Schedule ${label(o)} also prunes this pool's ${bucket} snapshots: its retention has a "keep ${bucket}" count.`),
+    ...same.map(o => `Schedule ${label(o)} also takes ${word} snapshots on this Hybrid RAID pool.`),
+    ...named.map(o => `Schedule ${label(o)} also prunes this pool's ${word} snapshots: its retention has a "keep ${word}" count.`),
   ]
   const clearer = named.find(o => (o.retention[bucket] ?? 0) === 0)
   const countOf = (o: KeepsSubject): number => effectiveRetention(o)[bucket] ?? 0
   const least = Math.min(count, ...pruners.map(countOf))
-  const runners = [...(count === least ? ['this schedule'] : []), ...pruners.filter(o => countOf(o) === least).map(label)]
-  const runs = `each run of ${runners.length === 1 ? runners[0] : `${runners.slice(0, -1).join(', ')} or ${runners.at(-1)}`}`
+  // The bare "each run" is said only when every schedule the subject covers
+  // (this one and every pruner) shares the smallest count; otherwise the
+  // sentence names exactly the schedules whose run does it, joined with "or".
+  const runnerNames = [...(count === least ? ['this schedule'] : []), ...pruners.filter(o => countOf(o) === least).map(label)]
+  const runs = runnerNames.length === pruners.length + 1 ? 'each run' : `each run of ${andList(runnerNames, 'or')}`
   const outcome = clearer
     ? `so each run of ${label(clearer)} removes all of them.`
     : least > 0
-      ? `so ${runs} leaves at most ${least} of them.`
-      : `so ${runs} leaves only the newest of them.`
+      ? `so ${runs} leaves at most ${least}.`
+      : `so ${runs} leaves only the newest.`
   const fixes: string[] = []
   if (same.length)
-    fixes.push(`Keep one ${bucket} schedule per Hybrid RAID pool: delete or disable ${same.length === 1 ? 'the other' : 'the others'}.`)
+    fixes.push(`Keep one ${word} schedule per pool: delete or disable ${same.length === 1 ? 'the other' : 'the others'}.`)
   for (const o of named)
     fixes.push(editToOwnCountFix(label(o), o.cadence))
-  return `${clauses.join(' ')} This schedule and ${andList(pruners.map(label))} each prune every ${bucket} snapshot on the pool `
-    + `to their own count, whichever schedule took it, ${outcome} ${fixes.join(' ')}`
+  const subject = pruners.length === 1 ? 'Both schedules' : `These ${pruners.length + 1} schedules`
+  return `${clauses.join(' ')} ${subject} prune the pool's ${word} snapshots, ${outcome} ${fixes.join(' ')}`
 }
 
 /**

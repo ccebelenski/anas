@@ -30,7 +30,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
-import { SNAPSHOT_RETENTION_PRESETS } from '@anas/shared'
+import { RetentionBucket, retentionBucketWord, SNAPSHOT_RETENTION_PRESETS } from '@anas/shared'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const SRC = join(HERE, '..', 'src')
@@ -1590,12 +1590,12 @@ function snapxGets() {
 // The labels the dialog offers per cadence, verbatim (Recommended, Minimal,
 // Aggressive, Custom), and the one-bucket policy each sends.
 const PRESET_LABELS = {
-  frequently: ['Recommended — keep 8 frequently (2 hours)', 'Minimal — keep 4 frequently (1 hour)', 'Aggressive — keep 96 frequently (24 hours)'],
-  hourly: ['Recommended — keep 36 hourly (36 hours)', 'Minimal — keep 24 hourly (24 hours)', 'Aggressive — keep 48 hourly (48 hours)'],
-  daily: ['Recommended — keep 30 daily (30 days)', 'Minimal — keep 7 daily (7 days)', 'Aggressive — keep 90 daily (90 days)'],
-  weekly: ['Recommended — keep 8 weekly (8 weeks)', 'Minimal — keep 4 weekly (4 weeks)', 'Aggressive — keep 12 weekly (12 weeks)'],
-  monthly: ['Recommended — keep 12 monthly (12 months)', 'Minimal — keep 6 monthly (6 months)', 'Aggressive — keep 24 monthly (24 months)'],
-  yearly: ['Recommended — keep 5 yearly (5 years)', 'Minimal — keep 2 yearly (2 years)', 'Aggressive — keep 10 yearly (10 years)'],
+  frequently: ['Recommended: 8 15-minute snapshots (2 hours)', 'Minimal: 4 15-minute snapshots (1 hour)', 'Aggressive: 96 15-minute snapshots (24 hours)'],
+  hourly: ['Recommended: 36 hourly snapshots (36 hours)', 'Minimal: 24 hourly snapshots (24 hours)', 'Aggressive: 48 hourly snapshots (48 hours)'],
+  daily: ['Recommended: 30 daily snapshots (30 days)', 'Minimal: 7 daily snapshots (7 days)', 'Aggressive: 90 daily snapshots (90 days)'],
+  weekly: ['Recommended: 8 weekly snapshots (8 weeks)', 'Minimal: 4 weekly snapshots (4 weeks)', 'Aggressive: 12 weekly snapshots (12 weeks)'],
+  monthly: ['Recommended: 12 monthly snapshots (12 months)', 'Minimal: 6 monthly snapshots (6 months)', 'Aggressive: 24 monthly snapshots (24 months)'],
+  yearly: ['Recommended: 5 yearly snapshots (5 years)', 'Minimal: 2 yearly snapshots (2 years)', 'Aggressive: 10 yearly snapshots (10 years)'],
 }
 const TIER_ORDER = ['balanced', 'minimal', 'aggressive']
 
@@ -1612,6 +1612,12 @@ function keepFields(win) {
 // --- 24. The panel's table is the shared one --------------------------------------
 eq('rt: the panel preset table equals the shared SNAPSHOT_RETENTION_PRESETS',
   JSON.stringify(ANAS.schedules.RETENTION_PRESETS), JSON.stringify(SNAPSHOT_RETENTION_PRESETS))
+
+// cr5.rt wording: the panel's operator word per bucket equals the shared
+// retentionBucketWord — the 15-minute bucket reads '15-minute' here too.
+eq('rt: every panel bucket label equals the shared retentionBucketWord',
+  JSON.stringify(ANAS.schedules.BUCKETS.map(b => [b.key, b.label])),
+  JSON.stringify(RetentionBucket.options.map(k => [k, retentionBucketWord(k)])))
 
 // --- 25. Create: every cadence x preset fills and sends `{ cadence: N }` ----------
 for (const cadence of Object.keys(PRESET_LABELS)) {
@@ -1703,8 +1709,8 @@ for (const cadence of Object.keys(PRESET_LABELS)) {
 // --- 29. Folds 1-3: a Hybrid RAID row's pool-wide count and notices; a refused Custom save
 {
   reset()
-  const NOTICE = 'Schedule \'Daily vault\' also prunes this pool\'s hourly snapshots: its retention has a "keep hourly" count. This schedule and \'Daily vault\' each prune '
-    + 'every hourly snapshot on the pool to their own count, whichever schedule took it, so each run of \'Daily vault\' leaves at most 36 of them. '
+  const NOTICE = 'Schedule \'Daily vault\' also prunes this pool\'s hourly snapshots: its retention has a "keep hourly" count. Both schedules prune '
+    + 'the pool\'s hourly snapshots, so each run of \'Daily vault\' leaves at most 36. '
     + 'Edit \'Daily vault\' and pick a retention preset, or set only its "keep daily" and clear every other count.'
   const ENC = NOTICE.replace(/'/g, '\'').replace(/"/g, '&quot;')
   const hourly = Object.assign({}, AHR_SCHED, { id: 'hourly-vault', cadence: 'hourly', retention: { hourly: 48 } })
@@ -1713,7 +1719,7 @@ for (const cadence of Object.keys(PRESET_LABELS)) {
   const html = ANAS.schedules.renderRetention(null, {}, { get: k => row[k] })
   ok('rt fold(grid): the row still says its own count', />48 hourly</.test(html), html)
   ok('rt fold 2(grid): on Hybrid RAID the tip says the count is the pool\'s',
-    html.includes('title="ANAS keeps the 48 newest hourly snapshots on this Hybrid RAID pool, whichever schedule took them."'), html)
+    html.includes('title="ANAS keeps the 48 newest hourly snapshots on this Hybrid RAID pool, across all schedules."'), html)
   const zrow = ANAS.schedules.scheduleRow({ schedule: Object.assign({}, hourly, { target: { kind: 'zfs', dataset: 'tank' } }), lastRunResult: 'success',
     keeps: { bucket: 'hourly', count: 48, ownBucket: 'counted', scope: 'schedule' } })
   ok('rt fold 2(grid): a ZFS row keeps today\'s wording',
@@ -1721,6 +1727,15 @@ for (const cadence of Object.keys(PRESET_LABELS)) {
   ok('rt fold(grid): with an amber mark whose tip is the daemon\'s notice, encoded', html.includes(`fa-exclamation-triangle" aria-hidden="true" title="${ENC}"`), html)
   const detail = ANAS.schedules.scheduleDetailHtml({ schedule: hourly, lastRunResult: 'success', overdue: false, keeps, unit: '', timer: '' })
   ok('rt fold(detail): the notice is written out under Retention', detail.includes(`>${ENC}</div>`), detail)
+  // cr5.rt wording: a count of 1 reads in the singular, without the number.
+  const oneZfs = ANAS.schedules.scheduleRow({ schedule: Object.assign({}, hourly, { target: { kind: 'zfs', dataset: 'tank' } }), lastRunResult: 'success',
+    keeps: { bucket: 'hourly', count: 1, ownBucket: 'counted', scope: 'schedule' } })
+  ok('rt count 1(grid): the ZFS tip says the newest hourly snapshot in the singular',
+    ANAS.schedules.renderRetention(null, {}, { get: k => oneZfs[k] }).includes('title="ANAS keeps the newest hourly snapshot this schedule takes."'))
+  const onePool = ANAS.schedules.scheduleRow({ schedule: hourly, lastRunResult: 'success',
+    keeps: { bucket: 'hourly', count: 1, ownBucket: 'counted', scope: 'pool' } })
+  ok('rt count 1(grid): the Hybrid RAID tip says the singular with the pool tail',
+    ANAS.schedules.renderRetention(null, {}, { get: k => onePool[k] }).includes('title="ANAS keeps the newest hourly snapshot on this Hybrid RAID pool, across all schedules."'))
 }
 {
   // A Custom count for another period on a Hybrid RAID create: the panel does
@@ -1728,8 +1743,8 @@ for (const cadence of Object.keys(PRESET_LABELS)) {
   // REAL runJob's refusal box.
   reset()
   state.get = schedGets()
-  const REFUSAL = 'On a Hybrid RAID pool ANAS prunes the pool\'s snapshots of every period a schedule\'s retention names, whichever schedule took them, '
-    + 'so "keep hourly" here would prune other schedules\' hourly snapshots. Remove "keep hourly" and keep only "keep daily"; give each cadence its own schedule.'
+  const REFUSAL = 'This daily schedule can set only "keep daily" on a Hybrid RAID pool. Remove "keep hourly". '
+    + 'To keep hourly snapshots, create an hourly schedule on this pool. A Hybrid RAID pool does not record which schedule took a snapshot, so that count would prune other schedules\' snapshots.'
   const sent = []
   state.fetch = (url, opts) => {
     sent.push({ url, body: JSON.parse(opts.body) })

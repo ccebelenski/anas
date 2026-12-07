@@ -17184,7 +17184,7 @@ async function snaptimeLabelChecks() {
   // Any field set: the cadence's full form, defaults (00:00 / Mon / 1st /
   // January) filled in; monthly 31 reads systemd's own 'on the last day'.
   const cases = [
-    ['no field, frequently', { cadence: 'frequently' }, 'frequently'],
+    ['no field, frequently', { cadence: 'frequently' }, '15-minute'],
     ['no field, hourly', { cadence: 'hourly' }, 'hourly'],
     ['no field, daily', { cadence: 'daily' }, 'daily'],
     ['no field, weekly', { cadence: 'weekly' }, 'weekly'],
@@ -17219,7 +17219,7 @@ async function snaptimeLabelChecks() {
     ['yearly day only -> January', { cadence: 'yearly', dayOfMonth: 17 }, 'yearly on 17 January 00:00'],
     ['yearly time only -> 1 January', { cadence: 'yearly', time: '23:15' }, 'yearly on 1 January 23:15'],
     // The sub-hourly buckets have no fields to show; a stray one is ignored.
-    ['frequently ignores a stray time', { cadence: 'frequently', time: '01:00' }, 'frequently'],
+    ['frequently ignores a stray time', { cadence: 'frequently', time: '01:00' }, '15-minute'],
     ['hourly ignores a stray time', { cadence: 'hourly', time: '01:00' }, 'hourly'],
   ]
   for (const [label, sched, want] of cases) {

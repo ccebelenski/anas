@@ -85,15 +85,31 @@
     var ID_RE = /^[a-z0-9][\w.-]*$/i;
 
     // The six retention period buckets, in age order (shared RetentionBucket).
-    // Each carries a compact unit letter for the grid summary and the cadence label.
+    // Each carries a compact unit letter for the grid summary and the word the
+    // operator reads. `label` is the operator word (cr5.rt wording, ruling
+    // 2026-12-06): the 15-minute bucket reads '15-minute', never
+    // 'frequently' — edit-retarget.harness.mjs pins every label equal to the
+    // shared retentionBucketWord. `key` stays the stored value everywhere.
     var BUCKETS = [
-        { key: 'frequently', unit: 'fr', label: 'frequently' },
+        { key: 'frequently', unit: 'fr', label: '15-minute' },
         { key: 'hourly', unit: 'h', label: 'hourly' },
         { key: 'daily', unit: 'd', label: 'daily' },
         { key: 'weekly', unit: 'w', label: 'weekly' },
         { key: 'monthly', unit: 'm', label: 'monthly' },
         { key: 'yearly', unit: 'y', label: 'yearly' }
     ];
+
+    // The operator word of a bucket key — the ONE place here turns a key into
+    // a word: the label above, read through the key (the shared owner is
+    // retentionBucketWord in schedules.ts; the harness pins the two equal).
+    function bucketWord(key) {
+        for (var i = 0; i < BUCKETS.length; i++) {
+            if (BUCKETS[i].key === key) {
+                return t(BUCKETS[i].label);
+            }
+        }
+        return t('' + key);
+    }
 
     // Retention presets (SCHEDULES-DESIGN §Retention: a few presets + an advanced
     // per-bucket expander). Common-case-first: the operator picks a preset; the
@@ -152,7 +168,7 @@
             var retention = {};
             retention[cad] = n;
             out.push({ value: tier.value, retention: retention,
-                label: t(tier.word) + ' — ' + t('keep') + ' ' + n + ' ' + t(cad)
+                label: t(tier.word) + ': ' + n + ' ' + bucketWord(cad) + ' ' + t('snapshots')
                     + ' (' + spanText(cad, n) + ')' });
         }
         out.push({ value: 'custom', label: t('Custom…'), retention: null });
@@ -357,7 +373,7 @@
         if (!cad) {
             return '';
         }
-        var word = t(cad);
+        var word = bucketWord(cad);
         if (!fireSet(s) || !cadenceHasTime(cad)) {
             return word;
         }
@@ -466,19 +482,22 @@
         var notices = keepsNotices(keeps);
         if (keeps && keeps.ownBucket === 'unset') {
             return warnIcon('')
-                + softPill(t('only the newest') + ' ' + t('' + keeps.bucket), 'var(--anas-warn,#b06a12)',
+                + softPill(t('only the newest') + ' ' + bucketWord(keeps.bucket), 'var(--anas-warn,#b06a12)',
                     ['' + (keeps.warning || '')].concat(notices).join(' '));
         }
         if (keeps && keeps.ownBucket === 'counted') {
             // Fold 2: on a Hybrid RAID pool the daemon says the count is the
             // pool's (`scope: 'pool'`), whichever schedule took the snapshots.
+            // A count of 1 reads in the singular, without the number.
+            var one = keeps.count === 1;
+            var tail = keeps.scope === 'pool'
+                ? t(one ? 'snapshot on this Hybrid RAID pool, across all schedules.' : 'snapshots on this Hybrid RAID pool, across all schedules.')
+                : t(one ? 'snapshot this schedule takes.' : 'snapshots this schedule takes.');
             return (notices.length ? warnIcon(notices.join(' ')) : '')
-                + '<span title="' + enc(t('ANAS keeps the') + ' ' + keeps.count + ' ' + t('newest') + ' '
-                + t('' + keeps.bucket) + ' ' + (keeps.scope === 'pool'
-                    ? t('snapshots on this Hybrid RAID pool, whichever schedule took them.')
-                    : t('snapshots this schedule takes.'))) + '"'
+                + '<span title="' + enc(t('ANAS keeps the') + (one ? ' ' : ' ' + keeps.count + ' ') + t('newest') + ' '
+                + bucketWord(keeps.bucket) + ' ' + tail) + '"'
                 + ' style="font-family:monospace;font-size:0.9em;">'
-                + enc(keeps.count + ' ' + t('' + keeps.bucket)) + '</span>';
+                + enc(keeps.count + ' ' + bucketWord(keeps.bucket)) + '</span>';
         }
         var summary = retentionSummary(retention);
         if (!summary) {
@@ -713,6 +732,9 @@
     ANAS.schedules.renderCadence = renderCadence;
     // cr5.rt: the preset table and the Retention cell, for edit-retarget.harness.mjs.
     ANAS.schedules.RETENTION_PRESETS = RETENTION_PRESETS;
+    // cr5.rt wording: the bucket table (key + operator word), so the harness
+    // can pin every label equal to the shared retentionBucketWord.
+    ANAS.schedules.BUCKETS = BUCKETS;
     ANAS.schedules.renderRetention = renderRetention;
     ANAS.schedules.scheduleDetailHtml = scheduleDetailHtml;
 

@@ -2,6 +2,7 @@ import type { SnapshotSchedule, SnapshotScheduleRunResult, SnapshotTarget } from
 import type { CommandExecutor } from '../executor/types.js'
 import type { KeepsSiblings, KeepsSubject } from './snapshot-retention.js'
 import type { NotifyOutcome, UnattendedNotifyBase } from './unattended-notify.js'
+import { retentionBucketWord } from '@anas/shared'
 import { ANAS_SNAPSHOT_NOTIFY_TEMPLATE, pveNotify } from './pve-notify.js'
 import { scheduleKeeps } from './snapshot-retention.js'
 import { PVE_OWNED_LEFT, SCHEDULE_LIST_UNREADABLE } from './snapshot-schedules.js'
@@ -119,8 +120,13 @@ export function snapshotTargetLine(target: SnapshotTarget): string {
  */
 export function retentionKeepsLine(schedule: KeepsSubject, siblings?: KeepsSiblings): string {
   const keeps = scheduleKeeps(schedule, siblings)
-  const counted = `the ${keeps.count} newest ${keeps.bucket} snapshots${
-    keeps.scope === 'pool' ? ' on this Hybrid RAID pool, whichever schedule took them' : ''}`
+  // A count of 1 reads in the singular, without the number: "the newest
+  // hourly snapshot"; the scope tail rides both shapes.
+  const word = retentionBucketWord(keeps.bucket)
+  const counted = `${keeps.count === 1
+    ? `the newest ${word} snapshot`
+    : `the ${keeps.count} newest ${word} snapshots`}${
+    keeps.scope === 'pool' ? ' on this Hybrid RAID pool, across all schedules' : ''}`
   const head = keeps.ownBucket === 'counted' ? counted : keeps.warning
   const notices = (keeps.notices ?? []).map(n => n.warning)
   if (notices.length === 0)
@@ -206,7 +212,7 @@ export function buildSnapshotNotifyBody(ctx: SnapshotNotifyContext): string {
   lines.push('')
   // snapx.1: the grid's "recursive, N excluded" wording, then the names.
   const excluded = schedule.recursive ? (schedule.exclude ?? []) : []
-  lines.push(`Cadence:     ${schedule.cadence}${schedule.recursive ? ', recursive' : ''}`
+  lines.push(`Cadence:     ${retentionBucketWord(schedule.cadence)}${schedule.recursive ? ', recursive' : ''}`
     + `${excluded.length ? `, ${excluded.length} excluded` : ''}`
     + `${schedule.enabled ? '' : ' (schedule disabled)'}`)
   if (excluded.length)
