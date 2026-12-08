@@ -18,7 +18,10 @@ import { join, relative } from 'node:path'
  *    with the parser without reading the file);
  *  - a path built by joining pieces the rule's pattern does not name;
  *  - a read whose call spans lines, the variable on a line after the opening
- *    parenthesis (the scan is line by line).
+ *    parenthesis (the scan is line by line);
+ *  - a dynamic import whose path is computed at runtime
+ *    (`import('../parsers/' + name)`): only a string literal inside the
+ *    parentheses is named.
  */
 
 /** One owned fact: what re-derives it, the file allowed to, and what to do instead. */

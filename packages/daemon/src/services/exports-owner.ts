@@ -2,7 +2,7 @@ import type { NfsClient, NfsExport } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import type { ExportOnLine } from '../parsers/exports.js'
 import { sameConfigPath } from '@anas/shared'
-import { addExport, exportsOnLines, parseExportsByPath, removeExport, replaceExport } from '../parsers/exports.js'
+import { addExport, exportsOnLines, parseExports, parseExportsByPath, removeExport, replaceExport, serializeClients } from '../parsers/exports.js'
 import { ConfigBackupError, ConfigConflictError, editConfig, sha256 } from './config-writer.js'
 import { exportsFile } from './exports-file.js'
 
@@ -69,6 +69,31 @@ export type ExportGet
   = | { code: 'ok', item: ExportItem }
     | { code: 'absent' }
     | { code: 'unreadable', path: string, reason: string }
+
+/** The paths a file's text exports, one per LINE (a path on several lines appears once per line), in file order. */
+function pathsIn(text: string): string[] {
+  return parseExports(text).map(exp => exp.path)
+}
+
+/**
+ * Every path the file exports, one per LINE, from ONE read of the file: the
+ * three answers a caller branches on itself. A path named on several lines
+ * appears once per line — the folder views and the dashboard count read the
+ * file's own lines today (unlike {@link list}, which is one item per path).
+ */
+export type ExportPathsRead
+  = | { code: 'ok', paths: string[] }
+    | { code: 'absent' }
+    | { code: 'unreadable', path: string, reason: string }
+
+async function pathsOf(path: string): Promise<ExportPathsRead> {
+  const read = await exportsFile.read(path)
+  if (read.code === 'unreadable')
+    return read
+  if (read.code === 'absent')
+    return { code: 'absent' }
+  return { code: 'ok', paths: pathsIn(read.text) }
+}
 
 /** What a reload of the kernel's export table said. */
 export interface ReloadReport {
@@ -324,9 +349,12 @@ async function writeAndReload(
   let restore: RestoreReport
   try {
     // The previous bytes go back ONLY when the file is still what this job
-    // wrote (a hand edit that landed meanwhile is left alone).
+    // wrote (a hand edit that landed meanwhile is left alone). The restore
+    // writes WITHOUT a fresh backup (own.12d b): the copy the rejected write
+    // made already holds the accepted bytes, and copying the rejected text
+    // over it would destroy the one recovery copy worth keeping.
     const previous = before!
-    await editConfig(path, current => (current === writtenText ? previous : current))
+    await editConfig(path, current => (current === writtenText ? previous : current), { backup: false })
     // cr4.conf D-3b: believe the bytes, not the call.
     const now = await exportsFile.readAbsentAsEmpty(path)
     restore = now === previous
@@ -466,7 +494,10 @@ async function remove(executor: CommandExecutor, path: string, exportPath: strin
 export const nfsExports: {
   list: (path: string) => Promise<ExportsList>
   get: (path: string, exportPath: string) => Promise<ExportGet>
+  pathsOf: (path: string) => Promise<ExportPathsRead>
+  pathsIn: (text: string) => string[]
+  clientsText: (clients: NfsClient[]) => string
   create: (executor: CommandExecutor, path: string, exp: NfsExport, opts?: ChangeOptions) => Promise<ExportChange>
   replace: (executor: CommandExecutor, path: string, exportPath: string, exp: NfsExport, opts?: ChangeOptions) => Promise<ExportChange>
   remove: (executor: CommandExecutor, path: string, exportPath: string, opts?: ChangeOptions) => Promise<ExportChange>
-} = { list, get, create, replace, remove }
+} = { list, get, pathsOf, pathsIn, clientsText: serializeClients, create, replace, remove }

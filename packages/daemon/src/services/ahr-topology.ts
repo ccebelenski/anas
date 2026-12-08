@@ -32,11 +32,12 @@ import { bandLostAdvisory, bandLostCardClause } from './ahr-band-lost.js'
 import { buildAhrCacheState, cacheFailedAdvisory, foreignVgPvAdvisory } from './ahr-cache-state.js'
 import { isSubvolLayoutMount } from './ahr-fstab.js'
 import { matchPartitionLabel } from './ahr-geometry.js'
-import { canonicalMdUuid, isOwnedArray, pinnedUuids, poolBandCount, poolPvNames, readMdadmConfDoc, readMdadmConfDocStrict } from './ahr-identity.js'
+import { canonicalMdUuid, isOwnedArray, pinnedUuids, poolBandCount, poolPvNames } from './ahr-identity.js'
 import { readPoolIntent } from './ahr-intent.js'
 import { AHR_MIN_DISKS, floorToGranularity, isPvUnderSized } from './ahr-layout.js'
 import { AhrTopologyUnreadableError, firstStderrLine, readMdArrays, unreadArrayHolders } from './ahr-md.js'
 import { mdadmFile } from './mdadm-conf-file.js'
+import { mdadmConf } from './mdadm-conf-owner.js'
 import { UDEVADM } from './udev-settle.js'
 
 /**
@@ -863,19 +864,21 @@ async function buildAhrTopology(
   // ownership marker (§2.6, config-is-the-API). Read fail-open: an unreadable
   // conf means "no pins", which only ever makes ownership STRICTER (a pool
   // then needs its VG to be claimed) — never looser.
-  const strictConf = await readMdadmConfDocStrict(mdadmConfPath)
+  const confRead = await mdadmConf.read(mdadmFile.resolvedPath({ explicit: mdadmConfPath }))
   // Row 5: while an array is unread, the pins are the ONLY record of which
   // pool the failed array may belong to — a conf that exists but cannot be
   // read must not fall open to "no pins" and let a held pool vanish. The
   // file read's own failure is the sentence, naming the conf and every
   // unread array. (With nothing unread, row 5 has nothing to protect and the
-  // fail-open fallback below keeps today's behavior.)
-  if (md.unread.length > 0 && strictConf.doc === null)
-    throw new AhrConfUnreadableError(mdadmFile.resolvedPath({ explicit: mdadmConfPath }), strictConf.failure, md.unread)
-  const mdadmConfDoc = strictConf.doc ?? await readMdadmConfDoc(mdadmConfPath)
+  // fail-open below keeps today's behavior.)
+  if (md.unread.length > 0 && confRead.code === 'unreadable')
+    throw new AhrConfUnreadableError(confRead.path, confRead.reason, md.unread)
+  // An absent conf is honestly no pins; an unreadable one with nothing unread
+  // only makes ownership stricter, so it reads as no pins here too.
+  const confPins = confRead.code === 'ok' ? confRead.pins : []
   // The per-pool rule (ahr.r1 rows 6-13, the ONE owner ahr-md.ts): which
   // pool names cannot rule the unread arrays out of themselves, and why.
-  const holders = unreadArrayHolders(md, mdadmConfDoc, vgs, pvs)
+  const holders = unreadArrayHolders(md, confPins, vgs, pvs)
 
   // Group arrays by pool, bands ascending.
   const byPool = new Map<string, DiscoveredArray[]>()
@@ -925,7 +928,7 @@ async function buildAhrTopology(
     // or that are PVs of its VG, are the pool's ({@link isOwnedArray}, the ONE
     // rule destroy, the boot ladder and the expansion executor also use).
     const vg = vgs.find(v => v.name === poolName)
-    const pinnedSet = pinnedUuids(mdadmConfDoc, poolName)
+    const pinnedSet = pinnedUuids(confPins, poolName)
     const vgPvs = poolPvNames(pvs, poolName)
     const ownedEntries = arrayEntries.filter(e => isOwnedArray(
       { pool: poolName, band: e.band, uuid: e.detail.uuid, kernelName: e.mdstat.kernelName },
@@ -1148,7 +1151,7 @@ async function buildAhrTopology(
       poolName,
       lv,
       pvs,
-      bandCount: poolBandCount(poolName, arrayEntries.length, strictConf.doc),
+      bandCount: poolBandCount(poolName, arrayEntries.length, confRead.code === 'unreadable' ? null : confPins),
       partsByKernel: lsblk.partsByKernel,
       byIdMap,
       dmStatus,

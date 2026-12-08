@@ -5,10 +5,10 @@ import type { LockClaim } from '../jobs/locks.js'
 import type { JobQueue } from '../jobs/queue.js'
 import type { GroupEntry, PasswdEntry } from '../parsers/getent.js'
 import type { PassdbEntry } from '../parsers/pdbedit.js'
-import type { IdentityRefHit } from '../parsers/smb-conf.js'
 import type { ConfirmStore } from '../safety/confirm.js'
 import type { Advisory, Gate, GuardPass, GuardReads, GuardSpec, Refusal } from '../safety/guard.js'
 import type { IdKind, OwnershipReadOpts } from '../services/identity-ids.js'
+import type { IdentityRefHit } from '../services/smb-conf-owner.js'
 import { constants } from 'node:fs'
 import { access } from 'node:fs/promises'
 import {
@@ -41,12 +41,12 @@ import {
   passdbOwnedByOther,
   passdbServes,
 } from '../parsers/pdbedit.js'
-import { findIdentityReferences, SMB_OTHER_CONFIG_WARNING, smbOtherConfiguration } from '../parsers/smb-conf.js'
 import { gidClaim, guardCheck, guardConfirm, guarded, GuardRefusalError, idnameClaim, sendRefusal, uidClaim } from '../safety/guard.js'
 import { readConfig } from '../services/config-writer.js'
 import { exportsFile } from '../services/exports-file.js'
 import { ID_PICK_TRIES, idHolder, idOwnership, otherKind, pickId } from '../services/identity-ids.js'
 import { smbConfFile } from '../services/smb-conf-file.js'
+import { SMB_OTHER_CONFIG_WARNING, smbShares } from '../services/smb-conf-owner.js'
 import { requireIdentity } from './identity.js'
 
 // Command whitelist (Principle 5). Debian/PVE paths: user/group admin tools
@@ -702,7 +702,7 @@ export async function shareIdentityRoutes(
     const read = await idReads.smbConf(reads)
     if (read.code === 'unreadable')
       return { refs: [], unknown: true }
-    return { refs: read.code === 'ok' ? findIdentityReferences(read.text, name, isGroup) : [], unknown: false }
+    return { refs: read.code === 'ok' ? smbShares.identityReferences(read.text, name, isGroup) : [], unknown: false }
   }
 
   /** The hard-409 refusal for a referenced identity — ONE shape for both verbs and both doors. */
@@ -1005,7 +1005,7 @@ export async function shareIdentityRoutes(
     const [{ unknown }, read] = await Promise.all([sharesReferencing(reads, name, isGroup), idReads.smbConf(reads)])
     if (unknown)
       return [{ key: 'unreadable:smb.conf', warning: `ANAS could not read smb.conf to check for share references. If this node has SMB shares, verify none of them names ${whom ?? `this ${isGroup ? 'group' : 'user'}`} before confirming.` }]
-    return read.code === 'ok' && smbOtherConfiguration(read.text).length > 0
+    return read.code === 'ok' && smbShares.otherConfiguration(read.text).length > 0
       ? [{ key: 'unread:smb-other-config', warning: SMB_OTHER_CONFIG_WARNING }]
       : []
   }

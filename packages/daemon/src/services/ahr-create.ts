@@ -1,15 +1,13 @@
 import type { AhrType, MountEntry } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
-import type { MdadmArrayPin } from '../parsers/mdadm-conf.js'
 import type { SpecOwner } from './ahr-fstab.js'
 import type { AhrBandSlice } from './ahr-geometry.js'
 import type { AhrLayoutDisk } from './ahr-layout.js'
 import type { DiskIdentityCache } from './disk-identity-cache.js'
 import type { FstabEdit, MountChange, ReloadReport } from './fstab-owner.js'
-import type { MdadmChange } from './mdadm-conf-owner.js'
+import type { MdadmArrayPin, MdadmChange } from './mdadm-conf-owner.js'
 import { join } from 'node:path'
 import { sameConfigPath } from '@anas/shared'
-import { addMount, mountAlreadyInFstab, removeMount } from '../parsers/fstab.js'
 import { mdadmDetailExportArgs, parseMdadmDetailExport } from '../parsers/mdadm-detail.js'
 import { GuardRefusalError } from '../safety/guard.js'
 import { ROLLED_BACK_MARKER } from './ahr-create-status.js'
@@ -616,7 +614,7 @@ export async function createAhrPool(
         // An unpin that WROTE NOTHING leaves the pool's ARRAY lines in the
         // conf, and the name check reads them: a retry under the same name is
         // refused until they are gone, whatever the marker above promises.
-        if (rolled.mdadmConf.code !== 'written' && rolled.mdadmConf.code !== 'unchanged')
+        if (rolled.mdadmConf.change.code !== 'written' && rolled.mdadmConf.change.code !== 'unchanged')
           rollbackConf.push(`the name '${spec.name}' stays in use until those lines are removed`)
       }
     }
@@ -885,7 +883,7 @@ function poolMoveDecision(current: string, pool: PoolMoveFacts, newMountpoint: s
   if (moved === null)
     return { refuse: { kind: 'layout-unknown' } }
   // f. main's transform: remove the line that stood for the pool, append the moved one.
-  return { text: addMount(existing ? removeMount(current, existing.mountpoint) : current, moved), moved }
+  return { text: fstabMounts.addMount(existing ? fstabMounts.removeMount(current, existing.mountpoint) : current, moved), moved }
 }
 
 /** What every sentence about a pool move is told. */
@@ -906,7 +904,7 @@ function poolMoveRefusalError(refusal: PoolMoveRefusal, subject: PoolMoveSubject
   const moment = duringMove ? 'under-lock' : 'before'
   switch (refusal.kind) {
     case 'exists':
-      return new Error(mountAlreadyInFstab(refusal.mountpoint))
+      return new Error(fstabMounts.mountAlreadyInFstab(refusal.mountpoint))
     case 'duplicated':
       return new GuardRefusalError(duplicateKeyRefusal(refusal.mountpoint, refusal.lines, '/etc/fstab'))
     case 'other-device':

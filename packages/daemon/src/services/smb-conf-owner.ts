@@ -1,8 +1,15 @@
+import type { SmbGlobalConfig, SmbShare } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import type { SmbSection } from '../parsers/smb-conf.js'
-import { parseSmbConf, removeShare, serviceLineRanges, smbSection } from '../parsers/smb-conf.js'
+import { addMissingGrantParams, addShare, customVfsRefusal, findIdentityReferences, getShare, hasCustomVfsObjects, parseSmbConf, quotedValidUsersEditRefused, quotedValidUsersMessage, recyclePurgeTargets, removeShare, serviceLineRanges, smbOtherConfiguration, smbSection, smbSectionKey, smbSectionNameTakenMessage, smbSectionNoPathMessage, updateGlobal, updateShare } from '../parsers/smb-conf.js'
 import { ConfigBackupError, ConfigConflictError, editConfig, sha256 } from './config-writer.js'
 import { smbConfCandidateLoads, smbConfFile } from './smb-conf-file.js'
+
+/** Types a consumer's answers and inputs carry, re-exported so no consumer imports the parser for a type (own.12 b). */
+export type { IdentityRefHit, RecyclePurgeTarget, SelfServiceKeys, SmbSection } from '../parsers/smb-conf.js'
+
+/** The sentence every destructive door says when smb.conf loads other configuration (own.5); operator-approved — do not reword. */
+export { SMB_OTHER_CONFIG_WARNING } from '../parsers/smb-conf.js'
 
 /**
  * The smb.conf OWNER's operations (own.10: the owner contract of own.8's
@@ -30,9 +37,8 @@ import { smbConfCandidateLoads, smbConfFile } from './smb-conf-file.js'
  * nothing writes nothing and reloads nothing (own.5 d).
  *
  * What the CONTENT of a share is stays with the caller: `edit` is the
- * route's pure text edit built from the parser (self-service keys, grant
- * parameters, the quoted-list refusal), run under the writer's lock AFTER
- * the owner's own checks.
+ * route's pure text edit built from the owner's text edits and questions,
+ * run under the writer's lock AFTER the owner's own checks.
  *
  * Every operation answers a discriminated union on `code` and returns FACTS:
  * never an operator sentence (the route keeps those; the testparm text the
@@ -74,6 +80,12 @@ export type SharesList
 /** One section by name. `ok` can carry a pathless section; `absent` is the file holding no such section. */
 export type ShareGet
   = | { code: 'ok', item: ShareItem }
+    | { code: 'absent' }
+    | { code: 'unreadable', path: string, reason: string }
+
+/** The shares a file holds, from ONE read: ok / absent / unreadable. Distinct from {@link SharesList}: no revisions. */
+export type SharesRead
+  = | { code: 'ok', shares: SmbShare[] }
     | { code: 'absent' }
     | { code: 'unreadable', path: string, reason: string }
 
@@ -351,12 +363,28 @@ function globalSettle<R>(fact: Fact<R>): GlobalChange<R> {
   return fact
 }
 
+/** The shares this text holds — the same list GET /shares/smb answers from; a pathless section is not a share. */
+const sharesIn = (text: string): SmbShare[] => parseSmbConf(text).shares
+
+/** The `[global]` read-model of this text. */
+const global = (text: string): SmbGlobalConfig => parseSmbConf(text).global
+
+/** The shares the file holds, from ONE read (the exports `pathsOf` shape); ask this rather than {@link list}, whose items carry revisions. */
+async function sharesOf(path: string): Promise<SharesRead> {
+  const read = await smbConfFile.read(path)
+  if (read.code === 'unreadable')
+    return read
+  if (read.code === 'absent')
+    return { code: 'absent' }
+  return { code: 'ok', shares: sharesIn(read.text) }
+}
+
 /**
  * Every share in the file, one item per share, in file order. The lister is
- * the parser's own `parseSmbConf(text).shares` — the very list
- * GET /shares/smb answers from — so the owner's list and the route's list can
- * never disagree; a pathless section is not a share and is not listed (doors
- * that address it by name ask `get`, which answers its section).
+ * the owner's own `sharesIn` — the very list GET /shares/smb answers from — so
+ * the owner's list and the route's list can never disagree; a pathless section
+ * is not a share and is not listed (doors that address it by name ask `get`,
+ * which answers its section).
  */
 async function list(path: string): Promise<SharesList> {
   const read = await smbConfFile.read(path)
@@ -364,7 +392,7 @@ async function list(path: string): Promise<SharesList> {
     return read
   const text = read.code === 'ok' ? read.text : ''
   const items: ShareItem[] = []
-  for (const share of parseSmbConf(text).shares) {
+  for (const share of sharesIn(text)) {
     const item = itemFor(text, share.name)
     if (item !== null)
       items.push(item)
@@ -532,19 +560,51 @@ async function replaceGlobal<R>(
 }
 
 /**
- * The smb.conf operations. Every one takes the file's path (the owner is not
- * yet bound to it: the later binding step does that for all owners at once),
- * then the section name. `revision` and `globalRevision` are the ONE
- * derivations the route's doors bind through, so a confirm and the owner's
- * `changed` check can never hash different lines.
+ * The smb.conf operations. `revision`/`globalRevision` are the ONE derivations
+ * the route's doors bind through, so a confirm and the owner's `changed` check
+ * never hash different lines. Text questions and edits are reached here, not
+ * by importing the parser (own.12 b): a name that only forwards is the parser
+ * function itself.
  */
-export const smbShares: {
-  revision: (text: string, name: string) => string | null
-  globalRevision: (text: string) => string
-  list: (path: string) => Promise<SharesList>
-  get: (path: string, name: string) => Promise<ShareGet>
-  create: <R>(executor: CommandExecutor, path: string, name: string, edit: ShareEdit<R>, opts?: ChangeOptions) => Promise<ShareChange<R>>
-  replace: <R>(executor: CommandExecutor, path: string, name: string, edit: ShareEdit<R>, opts?: ChangeOptions) => Promise<ShareChange<R>>
-  remove: (executor: CommandExecutor, path: string, name: string, opts?: ChangeOptions) => Promise<ShareChange<never>>
-  replaceGlobal: <R>(executor: CommandExecutor, path: string, edit: ShareEdit<R>, opts?: ChangeOptions) => Promise<GlobalChange<R>>
-} = { revision: stanzaRevision, globalRevision, list, get, create, replace, remove, replaceGlobal }
+export const smbShares = {
+  revision: stanzaRevision,
+  globalRevision,
+  list,
+  get,
+  /** The shares the file holds, from one read: ok / absent / unreadable. */
+  sharesOf,
+  /** The shares this text holds, one per service Samba serves. */
+  sharesIn,
+  /** What this text holds under this name: a managed share, a pathless section, or nothing. */
+  section: smbSection,
+  /** The managed share this text holds under this name, or null. */
+  share: getShare,
+  /** The `[global]` read-model of this text. */
+  global,
+  /** The directives in this text that make Samba load configuration ANAS does not read. */
+  otherConfiguration: smbOtherConfiguration,
+  /** Every (share, parameter) pair in this text that names the account. */
+  identityReferences: findIdentityReferences,
+  /** Every recycle-purge candidate this text holds. */
+  recycleTargets: recyclePurgeTargets,
+  sectionKey: smbSectionKey,
+  hasCustomVfsObjects,
+  /** The custom-`vfs objects` refusal sentence. */
+  customVfsRefusal,
+  /** Must this edit be refused because the stanza's `valid users` list is quoted? */
+  quotedListRefused: quotedValidUsersEditRefused,
+  /** The quoted-account-list refusal sentence. */
+  quotedListMessage: quotedValidUsersMessage,
+  /** The sentence for a section of this name that has no path. */
+  noPathMessage: smbSectionNoPathMessage,
+  /** The sentence for a create onto a name a pathless section holds. */
+  nameTakenMessage: smbSectionNameTakenMessage,
+  addShare,
+  updateShare,
+  addMissingGrantParams,
+  updateGlobal,
+  create,
+  replace,
+  remove,
+  replaceGlobal,
+}

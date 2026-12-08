@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
-import { access, copyFile, open, readFile, rename, rm, stat } from 'node:fs/promises'
+import { access, copyFile, lstat, open, readFile, realpath, rename, rm, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { errorWord } from './error-word.js'
 import { withFileLock } from './file-lock.js'
@@ -146,6 +146,71 @@ export function backupPath(path: string): string {
   return `${path}.bak`
 }
 
+/**
+ * The recovery copy an edit of `path` writes: beside the file the edit writes
+ * (the symlink rule's target), or beside `path` when the target cannot be
+ * resolved. The ONE spelling of "where the writer's backup of this edit is" —
+ * a reader of the copy asks here, never `backupPath(configuredPath)`.
+ */
+export async function backupPathFor(path: string): Promise<string> {
+  const target = await writableConfPath(path)
+  return backupPath(target.code === 'writable' ? target.path : path)
+}
+
+/** The write target the symlink rule answers: the path to edit, a link it could not resolve, or a path it could not inspect. */
+export type WritablePath
+  = | { code: 'writable', path: string }
+    | { code: 'link-unresolved', path: string, reason: string }
+    | { code: 'unreadable', path: string, reason: string }
+
+/**
+ * The ONE symlink rule every config write follows (own.12d c). The atomic
+ * write renames a temp file over its path, so a SYMLINKED config file (an
+ * operator keeping it under version control, a config-management tree) was
+ * replaced by a regular file and the operator's real file silently stopped
+ * being read. The link is resolved and its TARGET is edited in its own
+ * directory — the link stays a link. A path that does not exist yet is
+ * written as is (a first write); a link whose target cannot be resolved is
+ * never written. Answered rather than thrown, so a caller that must know the
+ * write target BEFORE an irreversible act (the AHR create's pre-wipe check)
+ * can ask it first.
+ */
+export async function writableConfPath(path: string): Promise<WritablePath> {
+  let st: Awaited<ReturnType<typeof lstat>>
+  try {
+    st = await lstat(path)
+  }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT')
+      return { code: 'writable', path }
+    return { code: 'unreadable', path, reason: errorWord(err) }
+  }
+  if (!st.isSymbolicLink())
+    return { code: 'writable', path }
+  try {
+    return { code: 'writable', path: await realpath(path) }
+  }
+  catch (err) {
+    return { code: 'link-unresolved', path, reason: errorWord(err) }
+  }
+}
+
+/**
+ * Thrown by {@link editConfig} when the path is a symbolic link whose target
+ * cannot be resolved: nothing was written, nothing was backed up. The reason
+ * names the link and the errno word; the owner maps it to its own failure
+ * code (the AHR owner answers `link-unresolved` itself, before the write).
+ */
+export class ConfigLinkUnresolvedError extends Error {
+  constructor(
+    public readonly path: string,
+    public readonly reason: string,
+  ) {
+    super(`Config path '${path}' is a symbolic link whose target cannot be resolved (${reason}) — it was not written`)
+    this.name = 'ConfigLinkUnresolvedError'
+  }
+}
+
 /** Thrown when the file changed on disk between our read and write. */
 export class ConfigConflictError extends Error {
   constructor(public readonly path: string) {
@@ -190,6 +255,17 @@ export async function readConfig(path: string): Promise<string> {
   }
 }
 
+/** Options for one {@link editConfig}. */
+export interface EditConfigOptions {
+  /**
+   * false: leave the recovery copy alone instead of copying the current file
+   * over it. The restore path uses it — a write that puts the PREVIOUS bytes
+   * back must keep the accepted text in `<path>.bak`, not copy the text the
+   * service just rejected over it (own.12d b). Default true.
+   */
+  backup?: boolean
+}
+
 /**
  * Surgically edit a config file. `transform(current)` returns the new content;
  * it must preserve everything it doesn't intend to change (Principle 12).
@@ -201,11 +277,22 @@ export async function readConfig(path: string): Promise<string> {
  *
  * Resolves true when the file was written, false when the transform changed
  * nothing (own.5 d: callers that reload a service reload only on a write).
+ *
+ * The write target is the shared symlink rule's answer ({@link writableConfPath}):
+ * a linked file is edited at its resolved target (the link stays a link), and
+ * the lock, the read, the backup and the atomic write all key off that ONE
+ * path. A link whose target cannot be resolved throws
+ * {@link ConfigLinkUnresolvedError} before anything is read or written.
  */
 export async function editConfig(
   path: string,
   transform: (current: string) => string | Promise<string>,
+  opts: EditConfigOptions = {},
 ): Promise<boolean> {
+  const target = await writableConfPath(path)
+  if (target.code === 'link-unresolved')
+    throw new ConfigLinkUnresolvedError(target.path, target.reason)
+  path = target.path
   return withFileLock(path, async () => {
     const before = await readConfig(path)
     const beforeHash = sha256(before)
@@ -224,23 +311,27 @@ export async function editConfig(
     // refused (own.5 d). Only ENOENT on the existence check means "first
     // write, nothing to back up"; any other outcome of the check or of the
     // copy throws ConfigBackupError before a byte is written, so the file
-    // keeps its bytes and no temp file is left behind.
+    // keeps its bytes and no temp file is left behind. A restore that puts
+    // the previous bytes back skips it (`backup: false`), keeping the copy
+    // the original write made.
     const backup = backupPath(path)
-    let exists = true
-    try {
-      await access(path, fsConstants.F_OK)
-    }
-    catch (err: unknown) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
-        throw new ConfigBackupError(path, backup, errorWord(err))
-      exists = false
-    }
-    if (exists) {
+    if (opts.backup !== false) {
+      let exists = true
       try {
-        await copyFile(path, backup)
+        await access(path, fsConstants.F_OK)
       }
-      catch (err) {
-        throw new ConfigBackupError(path, backup, errorWord(err))
+      catch (err: unknown) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
+          throw new ConfigBackupError(path, backup, errorWord(err))
+        exists = false
+      }
+      if (exists) {
+        try {
+          await copyFile(path, backup)
+        }
+        catch (err) {
+          throw new ConfigBackupError(path, backup, errorWord(err))
+        }
       }
     }
 

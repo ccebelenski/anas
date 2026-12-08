@@ -5,9 +5,7 @@ import type { LvmPv } from '../parsers/lvm-report.js'
 import type { GuardSpec } from '../safety/guard.js'
 import type { NamedMdArray } from './ahr-identity.js'
 import type { DiskIdentityCache } from './disk-identity-cache.js'
-import { mountOptionTokens } from '../parsers/fstab.js'
 import { isLvmReport, parsePvsReport, parseVgsReport, PVS_ARGS, VGS_ARGS } from '../parsers/lvm-report.js'
-import { getProgram } from '../parsers/mdadm-conf.js'
 import { mdCannotRebuild, MDSTAT_CAT_ARGS, parseMdstat } from '../parsers/mdstat.js'
 import { guardCheck, guarded, GuardRefusalError } from '../safety/guard.js'
 import { IdentityMismatchError } from '../safety/stable-id.js'
@@ -15,11 +13,12 @@ import { cachedVgNames, notifyCacheHeldByConf, notifyCacheRecoveryFailed, recove
 import { resumeExpansion } from './ahr-expand-resume.js'
 import { isSubvolLayoutMount, mountAhrPool, readAhrPoolLine } from './ahr-fstab.js'
 import { ahrGuard } from './ahr-guard.js'
-import { isIntentStale, isOwnedArray, normalizeMdUuid, pinnedUuids, poolPvNames, readAhrPoolIdentity, readMdadmConfDoc, readNamedMdArrays } from './ahr-identity.js'
+import { isIntentStale, isOwnedArray, normalizeMdUuid, pinnedUuids, poolPvNames, readAhrPoolIdentity, readNamedMdArrays } from './ahr-identity.js'
 import { defaultAhrIntentDir, listIntents, writeIntent } from './ahr-intent.js'
 import { mdadmChangeRefusal } from './ahr-mdadm-conf.js'
 import { AhrTopologyUnreadableError, readAhrPools } from './ahr-topology.js'
 import { fstabFile } from './fstab-file.js'
+import { fstabMounts } from './fstab-owner.js'
 import { mdadmFile } from './mdadm-conf-file.js'
 import { ANAS_MD_EVENT_HOOK, mdadmConf } from './mdadm-conf-owner.js'
 import { mountTargetRefusal } from './mounts.js'
@@ -225,7 +224,7 @@ export async function rewireMdHook(
       log(`ahr.boot md-hook=unchanged reason=conf-absent path=${confPath} — there is no mdadm.conf to wire`)
       return 'conf-absent'
     }
-    const program = getProgram(conf.doc)
+    const program = conf.program
     if (program === ANAS_MD_EVENT_HOOK)
       return 'present'
     if (program !== undefined) {
@@ -323,7 +322,10 @@ export async function ahrBootScan(executor: CommandExecutor, opts: BootScanOptio
   // unreadable conf pins nothing, an unreadable `pvs` claims nothing.
   // LVM is asked only for an array the pins do not already vouch for (most
   // boots: none), and at most once.
-  const confDoc = await readMdadmConfDoc(opts.mdadmConfPath)
+  const confRead = await mdadmConf.read(mdadmFile.resolvedPath({ explicit: opts.mdadmConfPath }))
+  // An absent or unreadable conf pins nothing: the ladder never force-starts
+  // an array no pin vouches for, so no pins is the safe direction here.
+  const confPins = confRead.code === 'ok' ? confRead.pins : []
   let lvm: { pvs: LvmPv[], vgNames: Set<string> } | null = null
   const lvmFacts = async (): Promise<{ pvs: LvmPv[], vgNames: Set<string> }> => {
     if (!lvm) {
@@ -364,7 +366,7 @@ export async function ahrBootScan(executor: CommandExecutor, opts: BootScanOptio
     const detail = arr.detail
     const named = { pool: arr.pool, band: arr.band }
     const label = `${named.pool}-r${named.band}`
-    const pinned = pinnedUuids(confDoc, named.pool)
+    const pinned = pinnedUuids(confPins, named.pool)
     const facts = { pool: named.pool, band: named.band, uuid: detail.uuid, kernelName: md.kernelName }
     const vouched = detail.uuid !== null && pinned.has(normalizeMdUuid(detail.uuid))
     const owned = vouched || await lvmFacts().then(f => isOwnedArray(facts, pinned, poolPvNames(f.pvs, named.pool), f.vgNames.has(named.pool)))
@@ -632,7 +634,7 @@ export async function ahrBootScan(executor: CommandExecutor, opts: BootScanOptio
                 await mountAhrPool(executor, {
                   name: target.name,
                   mountpoint: entry.mountpoint,
-                  subvolLayout: isSubvolLayoutMount(mountOptionTokens(entry)),
+                  subvolLayout: isSubvolLayoutMount(fstabMounts.mountOptionTokens(entry)),
                 }, entry)
                 log(`ahr.boot pool=${target.name} rung=mount result=ok`)
               }

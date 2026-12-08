@@ -2,7 +2,7 @@ import type { MountEntry } from '@anas/shared'
 import type { CommandExecutor, ExecResult } from '../../executor/types.js'
 import assert from 'node:assert/strict'
 import { existsSync, writeFileSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
@@ -100,6 +100,45 @@ describe('the /etc/fstab owner', () => {
     it('get answers absent for a mountpoint the file does not mount', async () => {
       await writeFile(fstabPath, ACTIVE)
       assert.deepEqual(await fstabMounts.get(fstabPath, '/mnt/elsewhere'), { code: 'absent' })
+    })
+
+    describe('read — the whole file, three answers', () => {
+      it('an absent file is absent, never an empty one', async () => {
+        assert.deepEqual(await fstabMounts.read(fstabPath), { code: 'absent' })
+      })
+
+      it('a directory at the path is unreadable, with the path and the reason', async () => {
+        await mkdir(fstabPath)
+        const found = await fstabMounts.read(fstabPath)
+        assert.equal(found.code, 'unreadable')
+        if (found.code === 'unreadable') {
+          assert.equal(found.path, fstabPath)
+          assert.notEqual(found.reason, '')
+        }
+      })
+
+      it('every line is an entry, so a mountpoint on two lines comes back twice, in file order', async () => {
+        const text = `${ACTIVE}10.0.0.2:/export /mnt/a/ nfs defaults 0 0\n`
+        await writeFile(fstabPath, text)
+        const found = await fstabMounts.read(fstabPath)
+        assert.equal(found.code, 'ok')
+        if (found.code !== 'ok')
+          return
+        assert.equal(found.text, text)
+        assert.deepEqual(found.entries.map(e => e.mountpoint), ['/mnt/a', '/mnt/a/'])
+        assert.deepEqual(found.entries.map(e => e.spec), ['10.0.0.1:/export', '10.0.0.2:/export'])
+      })
+
+      it('an option-form disabled line and a legacy #ANAS line both come back disabled, in file order', async () => {
+        const text = `${DISABLED}#ANAS 10.0.0.3:/export /mnt/c nfs defaults 0 0\n`
+        await writeFile(fstabPath, text)
+        const found = await fstabMounts.read(fstabPath)
+        assert.equal(found.code, 'ok')
+        if (found.code !== 'ok')
+          return
+        assert.deepEqual(found.entries.map(e => e.mountpoint), ['/mnt/a', '/mnt/c'])
+        assert.deepEqual(found.entries.map(e => e.disabled), [true, true])
+      })
     })
 
     // The parser's own sameConfigPath key: a line written `/mnt/a/` is found,
@@ -671,6 +710,21 @@ describe('the /etc/fstab owner', () => {
   })
 
   describe('scrubBackup', () => {
+    // own.12d c: the writer's copy of a linked file sits beside its TARGET,
+    // so the scrub asks there — the link's own name has no backup.
+    it('a linked fstab: scrubs the TARGET\'s backup, beside the file the writer edits', async () => {
+      const real = join(dir, 'real')
+      await mkdir(real)
+      const target = join(real, 'fstab')
+      await writeFile(target, ACTIVE)
+      await symlink(target, fstabPath)
+      await writeFile(`${target}.bak`, '//host/share /mnt/a cifs user=bob,password=hunter2 0 0\n')
+      const result = await fstabMounts.scrubBackup(fstabPath, '//host/share /mnt/a cifs user=bob,password=hunter2 0 0', null, ['hunter2'])
+      assert.deepEqual(result, { code: 'clean' })
+      assert.equal(await readFile(`${target}.bak`, 'utf8'), '', 'the secret left the target\'s recovery copy')
+      assert.equal(existsSync(`${fstabPath}.bak`), false, 'no copy was invented beside the link')
+    })
+
     it('answers no-backup when there is no backup copy', async () => {
       await writeFile(fstabPath, ACTIVE)
       assert.deepEqual(await fstabMounts.scrubBackup(fstabPath, 'old line', null, []), { code: 'no-backup' })
@@ -742,6 +796,35 @@ describe('the /etc/fstab owner', () => {
       if (result.code === 'write-failed')
         assert.match(result.reason, /ENOTDIR/)
       assert.equal(await readFile(plain, 'utf8'), 'x', 'the regular file keeps its bytes')
+    })
+  })
+
+  // own.12d c: the config writer's symlink rule is every file's rule.
+  describe('the symlink rule', () => {
+    it('edits a link to a file in another directory: the link stays a link, the target holds the new text', async () => {
+      const real = join(dir, 'real')
+      await mkdir(real)
+      const target = join(real, 'fstab')
+      await writeFile(target, ACTIVE)
+      await symlink(target, fstabPath)
+      const result = await fstabMounts.create(recorder().executor, fstabPath, parsedEntry('10.0.0.9:/export /mnt/b nfs ro 0 0\n', '/mnt/b'))
+      assert.equal(result.code, 'written')
+      assert.equal((await lstat(fstabPath)).isSymbolicLink(), true, 'the link was not replaced by a regular file')
+      assert.equal(await readFile(target, 'utf8'), `${ACTIVE}10.0.0.9:/export /mnt/b nfs ro 0 0\n`, 'the target was edited')
+      assert.equal(existsSync(`${fstabPath}.bak`), false, 'the backup sits beside the target, not beside the link')
+      assert.equal(await readFile(`${target}.bak`, 'utf8'), ACTIVE, 'the recovery copy is the target\'s')
+    })
+
+    it('a dangling link is never written, and the answer names the link', async () => {
+      const real = join(dir, 'real')
+      await mkdir(real)
+      const target = join(real, 'missing')
+      await symlink(target, fstabPath)
+      const result = await fstabMounts.create(recorder().executor, fstabPath, parsedEntry(ACTIVE, '/mnt/a'))
+      assert.equal(result.code, 'write-failed')
+      if (result.code === 'write-failed')
+        assert.ok(result.reason.includes(fstabPath), `the reason names the link (got ${result.reason})`)
+      assert.equal(existsSync(target), false, 'nothing appeared at the link target')
     })
   })
 })

@@ -12,7 +12,6 @@ import { dirname, join, relative, resolve as resolvePath } from 'node:path'
 import { AhrCreateRequest, AhrMirrorReconcileRequest, AhrMountpointRequest, AhrParityRewriteRequest, AhrRepairRequest, AhrScrubJobDetail, configPathKey, isComposableDisk, PoolName } from '@anas/shared'
 import { currentLane } from '../executor/deadline.js'
 import { parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
-import { hasMount } from '../parsers/fstab.js'
 import { parseVgsReport, VGS_ARGS } from '../parsers/lvm-report.js'
 import { ahrnameClaim, diskClaim, guardCheck, guardConfirm, guarded, mountClaim, sendRefusal } from '../safety/guard.js'
 import { changeAhrMountpoint, createAhrPool, remountAhrPool } from '../services/ahr-create.js'
@@ -32,6 +31,7 @@ import { attributeScrub, pathExists, runningAhrCheck, scrubAhrPool } from '../se
 import { topLevelMountPath } from '../services/ahr-snapshots.js'
 import { AHR_FINDMNT_ARGS } from '../services/ahr-topology.js'
 import { fstabFile } from '../services/fstab-file.js'
+import { fstabMounts } from '../services/fstab-owner.js'
 import { heldByLun, heldHolderPhrase, lioUnreadableAdvisory } from '../services/iscsi-held.js'
 import { kernelInfo } from '../services/kernel-version.js'
 import { mdadmConf } from '../services/mdadm-conf-owner.js'
@@ -546,7 +546,7 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
           ? { status: 409, code: 'CONFLICT', message: `'${mp}' is already a mountpoint. Pick an unused path` }
           : null
       },
-      async (_o, reads) => hasMount(await fstabOnce(reads), mp)
+      async (_o, reads) => fstabMounts.hasMount(await fstabOnce(reads), mp)
         ? { status: 409, code: 'CONFLICT', message: `'${mp}' is already claimed in fstab. Pick an unused path` }
         : null,
     ]
@@ -1240,12 +1240,12 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
         // failed reload no longer throws any of it away. `reload` and
         // `mdadmConf` are the service's internal facts, never part of the
         // job's body; the mdadm.conf sentences are built in ONE place.
-        const { reload, mdadmConf: mdadmChange, ...body } = result
+        const { reload, mdadmConf: mdadmUnpin, ...body } = result
         const warnings = [...(body.warnings ?? [])]
         if (!reload.ok)
           warnings.push(`systemd did not reload after the pool's /etc/fstab lines were removed from ${fstabPath} (${reload.message}) — run 'systemctl daemon-reload'`)
-        if (mdadmChange !== undefined)
-          warnings.push(...mdadmDestroyWarnings(name, mdadmConfPath, mdadmChange))
+        if (mdadmUnpin !== undefined)
+          warnings.push(...mdadmDestroyWarnings(name, mdadmConfPath, mdadmUnpin))
         warnings.push(...newAdvisories)
         return warnings.length > 0 ? { ...body, warnings } : body
       }),

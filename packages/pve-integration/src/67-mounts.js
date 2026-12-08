@@ -1022,7 +1022,16 @@
             rows += cRow;
         }
 
-        var html = '<div style="padding:10px 14px;">'
+        // ahr.ro/own.12d e: the detail says the same thing the list says once
+        // when mdadm.conf exists but cannot be read — the SAME builder
+        // (ahrConfNoticeHtml) makes the notice, so the words cannot drift.
+        // Empty when the field is absent, so the block is not drawn.
+        var html = '';
+        var ahrNotice = ahrConfNoticeHtml(d.ahrConfUnreadable);
+        if (ahrNotice) {
+            html += '<div style="padding:10px 14px 0;">' + ahrNotice + '</div>';
+        }
+        html += '<div style="padding:10px 14px;">'
             + '<table style="border-collapse:collapse;width:100%;">' + rows + '</table>';
 
         // The fstab line, verbatim — config-is-the-API transparency (Principle 13).

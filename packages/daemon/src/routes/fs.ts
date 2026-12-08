@@ -5,12 +5,10 @@ import { readdir, realpath, stat } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { AbsolutePath, forbiddenMessage, isPathWithin, privilegeSatisfied } from '@anas/shared'
 import { currentRequestAuthority } from '../jobs/authority.js'
-import { parseExports } from '../parsers/exports.js'
 import { readZfsMountpoints } from '../parsers/pve-storage.js'
-import { parseSmbConf } from '../parsers/smb-conf.js'
-import { exportsFile } from '../services/exports-file.js'
+import { nfsExports } from '../services/exports-owner.js'
 import { probeSharePath, probeSharePaths } from '../services/share-path.js'
-import { smbConfFile } from '../services/smb-conf-file.js'
+import { smbShares } from '../services/smb-conf-owner.js'
 
 // GET /v1/fs/browse?path=<abs> — read-only directory listing for the UI's
 // directory picker and gentle path validation (Epic 16.9). It lists, it never
@@ -81,14 +79,14 @@ async function realOrNearest(p: string): Promise<string> {
  */
 async function readManagedRoots(opts: FsRouteOptions, log: FastifyBaseLogger): Promise<string[]> {
   const roots: string[] = []
-  const smb = await smbConfFile.read(opts.smbConfPath)
+  const smb = await smbShares.sharesOf(opts.smbConfPath)
   if (smb.code === 'ok')
-    roots.push(...parseSmbConf(smb.text).shares.map(sh => sh.path))
+    roots.push(...smb.shares.map(sh => sh.path))
   else if (smb.code === 'unreadable')
     log.warn(`fs.browse: ${smb.path} unreadable — no SMB share roots (${smb.reason})`)
-  const exports = await exportsFile.read(opts.exportsPath)
+  const exports = await nfsExports.pathsOf(opts.exportsPath)
   if (exports.code === 'ok')
-    roots.push(...parseExports(exports.text).map(e => e.path))
+    roots.push(...exports.paths)
   else if (exports.code === 'unreadable')
     log.warn(`fs.browse: ${exports.path} unreadable — no NFS export roots (${exports.reason})`)
   const zfs = await readZfsMountpoints(opts.executor)

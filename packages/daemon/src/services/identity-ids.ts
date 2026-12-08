@@ -6,15 +6,15 @@ import type { ConfigFileRead } from './config-file-owner.js'
 import type { PveFootprint } from './pve-footprint.js'
 import { isPathWithin, SHARE_ID_MAX, SHARE_ID_MIN } from '@anas/shared'
 import { CommandTimeoutError } from '../executor/deadline.js'
-import { parseExports } from '../parsers/exports.js'
 import { isFindmntTable } from '../parsers/findmnt.js'
 import { isMutableShareId, parseGroups, parsePasswd } from '../parsers/getent.js'
-import { parseSmbConf } from '../parsers/smb-conf.js'
 import { findPathPattern, walkScopeFrom } from './access-walk.js'
 import { readAhrPools } from './ahr-topology.js'
+import { nfsExports } from './exports-owner.js'
 import { isUnwalkableKind, kindOfMount, mountIndex, normalizePath } from './nested-filesystems.js'
 import { loadPveFootprint } from './pve-footprint.js'
 import { probeSharePath } from './share-path.js'
+import { smbShares } from './smb-conf-owner.js'
 
 // ============================================================================
 // Which uid / gid a new share user or group gets (story cr.29, ruled
@@ -339,8 +339,8 @@ function readSharePaths(o: OwnershipReadOpts): Promise<string[] | { unreadable: 
       return { unreadable: '/etc/exports (the NFS export paths)' }
     // An absent file is an empty one: it names no path.
     return [
-      ...(smbConf.code === 'ok' ? parseSmbConf(smbConf.text).shares.map(s => s.path) : []),
-      ...(exportsRead.code === 'ok' ? parseExports(exportsRead.text).map(e => e.path) : []),
+      ...(smbConf.code === 'ok' ? smbShares.sharesIn(smbConf.text).map(s => s.path) : []),
+      ...(exportsRead.code === 'ok' ? nfsExports.pathsIn(exportsRead.text) : []),
     ]
   })
 }

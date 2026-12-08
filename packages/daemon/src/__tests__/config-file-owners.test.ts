@@ -11,8 +11,9 @@ import { scanOwners } from './owner-scan.js'
  * The config-file owners, enforced on the source itself: services/fstab-file.ts,
  * services/smb-conf-file.ts and services/exports-file.ts each own which file
  * theirs is (path, env override, default) and what a failed read means (the
- * three answers of services/config-file-owner.ts); parsers/fstab.ts owns what
- * an fstab text means. No other production file may re-derive an owned fact,
+ * three answers of services/config-file-owner.ts); services/fstab-owner.ts asks
+ * the parser what an fstab text means, and no other production file may. No
+ * other production file may re-derive an owned fact,
  * even while its derivation agrees: a second path to the same fact drifts the
  * moment the owner changes, so each rule below fails the suite when a line
  * outside the owner asks the owner's question, and every failure names the
@@ -77,15 +78,14 @@ const OWNERS: OwnerCase[] = [
       { name: 'read', re: /(readFile|readFileSync|readConfig|readConfigOr|open|createReadStream)\([^)]*fstab/i, home: 'services/fstab-file.ts', message: 'reads the fstab itself: use fstabFile.read (three answers) or fstabFile.readAbsentAsEmpty (services/fstab-file.ts)' },
       { name: 'handle-read', re: /\.readFile\(/, home: 'services/fstab-file.ts', message: 'reads a file through a handle: the fstab is read by fstabFile.read / fstabFile.readAbsentAsEmpty (services/fstab-file.ts)' },
       { name: 'path', re: /(\?\?|\|\||=) ["']\/etc\/fstab["']|process\.env\.ANAS_FSTAB_PATH|join\([^)]*["']fstab["']/, home: 'services/fstab-file.ts', message: 'decides the fstab path: use fstabFile.configuredPath() / fstabFile.resolvedPath() (services/fstab-file.ts)' },
-      { name: 'text', re: /serializeFstabDoc/, home: 'parsers/fstab.ts', message: 'edits the fstab document by hand: add or use a text-in, text-out function in parsers/fstab.ts' },
-      { name: 'line', re: /parseFstabDoc\(/, home: 'parsers/fstab.ts', message: 'scans the fstab document for a line: use mountLine / linesFor (parsers/fstab.ts)' },
-      { name: 'handscan', re: /[A-Za-z_$]*[fF]stab[A-Za-z_$]*\.split\(/, home: 'parsers/fstab.ts', message: 'scans the fstab text line by line: use the line queries in parsers/fstab.ts (mountLine / linesFor / hasExactLine / replaceExactLine)' },
+      { name: 'text', re: /serializeFstabDoc/, home: 'parsers/fstab.ts', message: 'edits the fstab document by hand: ask the fstab owner (services/fstab-owner.ts) for a text-in, text-out function' },
+      { name: 'line', re: /parseFstabDoc\(/, home: 'parsers/fstab.ts', message: 'scans the fstab document for a line: ask the fstab owner (services/fstab-owner.ts) — mountLine / linesFor / displayLine' },
+      { name: 'handscan', re: /[A-Za-z_$]*[fF]stab[A-Za-z_$]*\.split\(/, home: 'parsers/fstab.ts', message: 'scans the fstab text line by line: ask the fstab owner (services/fstab-owner.ts) (mountLine / linesFor / hasExactLine / replaceExactLine)' },
       { name: 'write', re: /(writeFile|writeFileSync|appendFile|appendFileSync|createWriteStream|copyFile|copyFileSync|rename|renameSync|writeFileAtomic)\([^)]*fstab/i, home: 'services/config-writer.ts', message: 'writes the fstab or its backup outside the config writer: edit through editConfig(fstabPath, edit), and a backup scrub through writeFileAtomic under withFileLock(fstabPath) (services/config-writer.ts)' },
     ],
     allows: [
       { rule: 'path', file: 'server.ts', pattern: /const envFstabPath = process\.env\.ANAS_FSTAB_PATH/, max: 1, reason: 'server.ts asks whether the operator set a path, for mock seeding' },
       { rule: 'write', file: 'server.ts', pattern: /copyFileSync\(join\(mountsFixtures, 'fstab-anas-managed'\), fstabPath\)/, max: 1, reason: 'server.ts seeds the mock-mode copy of the fstab once at startup — not an edit of the node\'s file' },
-      { rule: 'line', file: 'services/mounts.ts', max: 1, reason: 'fstabLineFor returns the display line, the first that is not a `#` comment line — a different question from `mountLine`' },
     ],
     planted: [
       { file: 'breaks-read.ts', text: 'const text = await readFile(fstabPath, \'utf8\')\n' },
@@ -125,7 +125,7 @@ const OWNERS: OwnerCase[] = [
       'breaks-text.ts text',
       'breaks-write.ts write',
     ],
-    probe: { file: 'breaks-text.ts', expected: /^breaks-text\.ts:1: .*edits the fstab document by hand: add or use a text-in, text-out function in parsers\/fstab\.ts$/ },
+    probe: { file: 'breaks-text.ts', expected: /^breaks-text\.ts:1: .*edits the fstab document by hand: ask the fstab owner \(services\/fstab-owner\.ts\) for a text-in, text-out function$/ },
   },
   {
     label: 'smb.conf',
@@ -279,6 +279,60 @@ for (const owner of OWNERS) {
       const hit = scan.hits.find(h => h.file === owner.probe.file)!
       assert.equal(hit.line, 1)
       assert.match(scan.describeHit(hit), owner.probe.expected)
+    })
+  })
+}
+
+/**
+ * The parser boundary (own.12): what an owned file's text MEANS is parsed
+ * only by that file's owner. A consumer asks the owner's question — fstab:
+ * `fstabMounts.read` (text and every entry line) and the text questions;
+ * exports: `nfsExports.pathsOf` / `pathsIn` / `clientsText`; mdadm.conf: the
+ * `read` answer's `pins` and `program`; smb.conf: `smbShares.sharesOf` /
+ * `sharesIn` and the other text questions — never the parser. No allow
+ * entries: the owner file is the only importer. The scan skips `__tests__`
+ * directories (a parser's own test may import it).
+ */
+const PARSER_BOUNDARIES: { label: string, parser: string, home: string, planted: Planted[] }[] = [
+  { label: 'fstab', parser: 'parsers/fstab.js', home: 'services/fstab-owner.ts', planted: [
+    { file: 'breaks-import.ts', text: 'import { parseFstab } from \'../parsers/fstab.js\'\n' },
+    { file: 'breaks-dynamic.ts', text: 'const late = () => import(\'../parsers/fstab.js\')\n' },
+  ] },
+  { label: 'exports', parser: 'parsers/exports.js', home: 'services/exports-owner.ts', planted: [
+    { file: 'breaks-import.ts', text: 'import { parseExports } from \'../parsers/exports.js\'\n' },
+    { file: 'breaks-dynamic.ts', text: 'const late = () => import(\'../parsers/exports.js\')\n' },
+  ] },
+  { label: 'mdadm.conf', parser: 'parsers/mdadm-conf.js', home: 'services/mdadm-conf-owner.ts', planted: [
+    { file: 'breaks-import.ts', text: 'import { getProgram } from \'../parsers/mdadm-conf.js\'\n' },
+    { file: 'breaks-dynamic.ts', text: 'const late = () => import(\'../parsers/mdadm-conf.js\')\n' },
+  ] },
+  { label: 'smb.conf', parser: 'parsers/smb-conf.js', home: 'services/smb-conf-owner.ts', planted: [
+    { file: 'breaks-import.ts', text: 'import { parseSmbConf } from \'../parsers/smb-conf.js\'\n' },
+    { file: 'breaks-dynamic.ts', text: 'const late = () => import(\'../parsers/smb-conf.js\')\n' },
+  ] },
+]
+
+for (const boundary of PARSER_BOUNDARIES) {
+  describe(`the ${boundary.label} parser is imported only by its owner`, () => {
+    const rule: OwnerRule = {
+      name: 'parser-import',
+      re: new RegExp(`(?:from\\s+['"][^'"]*|import\\s*\\(\\s*['"][^'"]*)${boundary.parser.replace(/\./g, '\\.')}['"]`),
+      home: boundary.home,
+      message: `imports ${boundary.parser} outside its owner: ask ${boundary.home}`,
+    }
+
+    it('no production file imports the parser outside its owner', () => {
+      assert.deepEqual(scanOwners(SRC, [rule], []).hits.map(h => `${h.file}:${h.line}`), [])
+    })
+
+    it('a planted static or dynamic import trips the rule, and a commented one does not', () => {
+      const root = mkdtempSync(join(tmpdir(), `parser-import-${boundary.label.replace(/\W/g, '-')}-`))
+      for (const planted of boundary.planted)
+        writeFileSync(join(root, planted.file), planted.text)
+      for (const planted of boundary.planted)
+        writeFileSync(join(root, `commented-${planted.file}`), `// ${planted.text}`)
+      const scan = scanOwners(root, [rule], [])
+      assert.deepEqual(scan.hits.map(h => h.file).sort(), boundary.planted.map(p => p.file).sort())
     })
   })
 }

@@ -81,16 +81,41 @@ export function mdadmChangeNeedsReport(change: MdadmChange): boolean {
 }
 
 /**
- * The warnings a destroy's mdadm.conf change leaves the job (the destroy is
+ * The writing line a destroy's unpin says: it names what the unpin is asked
+ * to remove — the ARRAY pins, or, with none left, only ANAS's monitor hook
+ * (own.12d a, own.12g). ONE place for the text.
+ */
+export function mdadmUnpinWritingLine(pinsAsked: number): string {
+  return pinsAsked === 0 ? 'Removing the monitor hook from mdadm.conf' : 'Unpinning arrays from mdadm.conf'
+}
+
+/**
+ * A destroy's mdadm.conf unpin: what it was ASKED to do and what the owner
+ * answered. `pinsAsked` is how many ARRAY pins the destroy asked to remove
+ * (0 = only ANAS's monitor hook was in scope), which decides whether a refusal
+ * left ARRAY pins or only the hook behind (own.12g).
+ */
+export interface MdadmUnpinReport {
+  pinsAsked: number
+  change: MdadmChange
+}
+
+/**
+ * The warnings a destroy's mdadm.conf unpin leaves the job (the destroy is
  * DONE — the pool torn down, the intent cleared): the pins that could not be
  * removed, or a reload that did not run after the text was written. Said the
  * way the fstab warning is said — joined into the completed job's warnings.
  */
-export function mdadmDestroyWarnings(name: string, confPath: string, change: MdadmChange): string[] {
+export function mdadmDestroyWarnings(name: string, confPath: string, unpin: MdadmUnpinReport): string[] {
+  const { change, pinsAsked } = unpin
   if (change.code === 'unchanged')
     return []
-  if (change.code !== 'written')
-    return [`AHR pool '${name}' is destroyed, but its ARRAY pins could not be removed from ${confPath} (${mdadmChangeRefusal(change, confPath)}) — remove the pool's ARRAY lines by hand, then run 'update-initramfs -u'`]
+  if (change.code !== 'written') {
+    const refusal = mdadmChangeRefusal(change, confPath)
+    return [pinsAsked === 0
+      ? `AHR pool '${name}' is destroyed, but ANAS could not remove its monitor hook line from ${confPath} (${refusal}) — remove the line 'PROGRAM ${ANAS_MD_EVENT_HOOK}' by hand, then run 'systemctl restart mdmonitor.service'`
+      : `AHR pool '${name}' is destroyed, but its ARRAY pins could not be removed from ${confPath} (${refusal}) — remove the pool's ARRAY lines by hand, then run 'update-initramfs -u'`]
+  }
   const warnings: string[] = []
   if (change.initramfs !== null && !change.initramfs.ok)
     warnings.push(`AHR pool '${name}' is destroyed and its ARRAY pins are removed from ${confPath}, but the initramfs was not refreshed (${change.initramfs.message}) — run 'update-initramfs -u'`)

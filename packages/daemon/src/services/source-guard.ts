@@ -4,8 +4,7 @@ import type { FindmntNode } from '../parsers/findmnt.js'
 import type { LiveAtTarget } from './mount-match.js'
 import { configPathKey, isPathWithin, sameConfigPath } from '@anas/shared'
 import { parseFindmnt } from '../parsers/findmnt.js'
-import { parseFstab } from '../parsers/fstab.js'
-import { fstabFile } from './fstab-file.js'
+import { fstabMounts } from './fstab-owner.js'
 import { liveAtTarget, specMatchesLive } from './mount-match.js'
 import { readFindmnt } from './mounts.js'
 
@@ -198,7 +197,7 @@ export function buildSourceGuardFacts(
   fstabUnavailable?: string,
 ): SourceGuardFacts {
   const nodes = parseFindmnt(findmntText)
-  const fstab: UnmountedMount[] = parseFstab(fstabText)
+  const fstab: UnmountedMount[] = fstabMounts.entries(fstabText)
     // The parser has already classified the option list (`MountCommonOptions`),
     // so `noauto` is read from its structured field — never re-parsed from
     // the raw line. On a disabled entry that field is the OPERATOR's value (a
@@ -335,7 +334,7 @@ export async function readSourceGuardFacts(
 ): Promise<SourceGuardFacts> {
   let fstabText = ''
   let fstabUnavailable: string | undefined
-  const fstab = await fstabFile.read(fstabPath)
+  const fstab = await fstabMounts.read(fstabPath)
   // An absent fstab configures nothing; an unreadable one (cr3.backup)
   // never becomes "nothing configured".
   if (fstab.code === 'ok')

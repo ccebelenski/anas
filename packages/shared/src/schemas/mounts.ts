@@ -443,8 +443,9 @@ export const MountSummary = z.object({
    * list-level fact keyed here): GET /v1/mounts could not read mdadm.conf
    * (it EXISTS — an absent conf adds nothing). Hybrid RAID pools cannot be
    * told from other mounts, so mount changes are refused until it can be
-   * read. This rides the LIST response once, never a row: the rows carry no
-   * per-row variant (a pool just reads un-tagged, the list says why once).
+   * read. This rides the LIST response once and the DETAIL object
+   * (own.12d e), never a row: the rows carry no per-row variant (a pool just
+   * reads un-tagged, the list says why once).
    */
   ahrConfUnreadable: AhrConfUnreadable.optional(),
   /**
@@ -529,6 +530,14 @@ export const MountDetail = MountSummary.extend({
   capacity: MountCapacity.optional(),
   /** CIFS credentials presence — never the secret. */
   credentials: MountCredentialsInfo.optional(),
+  /**
+   * ahr.ro/own.12d e (additive): the same `ahrConfUnreadable` fact the LIST
+   * carries — mdadm.conf exists but could not be read. The detail carries it
+   * so its own view shows the list's notice; absent when the file was read
+   * (or is absent). Declared here beside the summary's inherited copy so the
+   * detail's use of it is explicit.
+   */
+  ahrConfUnreadable: AhrConfUnreadable.optional(),
   /** Advisory strings for the UI (e.g. soft-corruption / SMB1 warnings). */
   warnings: z.array(z.string()),
 })

@@ -1,17 +1,15 @@
 import type { CommandExecutor } from '../executor/types.js'
 import { effectiveArchiveKind, isPathWithin, zvolDatasetFromPath } from '@anas/shared'
-import { parseExports } from '../parsers/exports.js'
 import { parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
-import { parseFstab } from '../parsers/fstab.js'
-import { parseSmbConf, SMB_OTHER_CONFIG_WARNING, smbOtherConfiguration } from '../parsers/smb-conf.js'
 import { parsePoolMountpoints } from '../parsers/zfs-list.js'
 import { BACKUP_UNIT_KIND, readAllTasks as readAllBackupTasks } from './backup-units.js'
 import { CLOUD_UNIT_KIND, readAllTasks as readAllCloudTasks } from './cloud-units.js'
-import { exportsFile } from './exports-file.js'
-import { fstabFile } from './fstab-file.js'
+import { nfsExports } from './exports-owner.js'
+import { fstabMounts } from './fstab-owner.js'
 import { readAllTasksChecked as readAllReplicationTasks } from './replication-units.js'
 import { readScrubSchedule, SCRUB_SERVICE_NAME } from './scrub-schedule-units.js'
 import { smbConfFile } from './smb-conf-file.js'
+import { SMB_OTHER_CONFIG_WARNING, smbShares } from './smb-conf-owner.js'
 import { readScheduleList } from './snapshot-schedule-units.js'
 import { listServiceUnitsChecked } from './systemd-unit-store.js'
 
@@ -240,26 +238,26 @@ export async function readPoolReferences(ctx: PoolReferenceContext): Promise<Poo
       unreadableSources.push({ kind: 'smb', unreadable: true })
     }
     else {
-      for (const share of parseSmbConf(smbRead.code === 'ok' ? smbRead.text : '').shares) {
+      for (const share of smbShares.sharesIn(smbRead.code === 'ok' ? smbRead.text : '')) {
         if (onPoolPath(share.path))
           refs.push({ kind: 'smb', name: share.name, path: share.path })
       }
       // own.5: the file itself was read, but it loads other configuration;
       // disclosed IN ADDITION to the references found in the main file.
-      if (smbRead.code === 'ok' && smbOtherConfiguration(smbRead.text).length > 0)
+      if (smbRead.code === 'ok' && smbShares.otherConfiguration(smbRead.text).length > 0)
         unreadableSources.push({ kind: 'smb-other-config', unreadable: true })
     }
   }
 
   if (ctx.exportsPath && wanted('nfs')) {
-    const exportsRead = await exportsFile.read(ctx.exportsPath)
+    const exportsRead = await nfsExports.pathsOf(ctx.exportsPath)
     if (exportsRead.code === 'unreadable') {
       unreadableSources.push({ kind: 'nfs', unreadable: true })
     }
     else {
-      for (const exp of parseExports(exportsRead.code === 'ok' ? exportsRead.text : '')) {
-        if (onPoolPath(exp.path))
-          refs.push({ kind: 'nfs', name: exp.path, path: exp.path })
+      for (const expPath of exportsRead.code === 'ok' ? exportsRead.paths : []) {
+        if (onPoolPath(expPath))
+          refs.push({ kind: 'nfs', name: expPath, path: expPath })
       }
     }
   }
@@ -356,9 +354,9 @@ export async function readPoolReferences(ctx: PoolReferenceContext): Promise<Poo
   // --- ANAS mounts (fstab) whose mountpoint is under the pool — never the
   // pool's own filesystem (cr.31 D3) ------------------------------------------
   if (ctx.fstabPath && wanted('mount')) {
-    const fstab = await fstabFile.read(ctx.fstabPath)
+    const fstab = await fstabMounts.read(ctx.fstabPath)
     if (fstab.code === 'ok') {
-      for (const entry of parseFstab(fstab.text)) {
+      for (const entry of fstab.entries) {
         if (onPoolPath(entry.mountpoint) && !isOwnMount(entry, ctx))
           refs.push({ kind: 'mount', name: entry.mountpoint, path: entry.mountpoint })
       }

@@ -15,8 +15,7 @@ import { configFileOwner, ConfigFileUnreadableError } from '../config-file-owner
  *  - a missing file reads as an empty one; an unreadable one throws the one
  *    error, whose fields, name and sentence are asserted here;
  *  - the path is an explicit path, else the env override, else a lazily asked
- *    mock copy, else the node's default;
- *  - the backup path is the config writer's own suffix.
+ *    mock copy, else the node's default.
  */
 
 const ENV = 'ANAS_TEST_CONFIG_PATH'
@@ -149,12 +148,5 @@ describe('the path', () => {
       else
         process.env[ENV] = saved
     }
-  })
-})
-
-describe('backupPath', () => {
-  it('names the config writer\'s backup copy beside the given file', () => {
-    assert.equal(owner.backupPath('/etc/anas-test.conf'), '/etc/anas-test.conf.bak')
-    assert.equal(owner.backupPath(join(dir, 'conf')), join(dir, 'conf.bak'))
   })
 })

@@ -16,9 +16,9 @@ import type {
 } from '@anas/shared'
 import type { CommandExecutor, ExecOptions, ExecResult } from '../executor/types.js'
 import type { FindmntNode } from '../parsers/findmnt.js'
-import type { CifsCredentialTokens } from '../parsers/fstab.js'
-import type { MdadmConfDoc } from '../parsers/mdadm-conf.js'
 import type { Gate, Refusal } from '../safety/guard.js'
+import type { CifsCredentialTokens } from './fstab-owner.js'
+import type { MdadmPin } from './mdadm-conf-owner.js'
 import { createHash } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
 import { constants as FS_CONSTANTS } from 'node:fs'
@@ -27,14 +27,13 @@ import { createConnection } from 'node:net'
 import { basename, dirname, join, normalize, resolve } from 'node:path'
 import { CIFS_CREDENTIAL_OPTION_KEYS, configPathKey, fstabOptionTokens, MountCifsSec, MountExtraOptions, MountNfsSec, nofailDefeatingOption, normalizeMountTarget, sameConfigPath } from '@anas/shared'
 import { classifyKind, effectiveMountAt, effectiveMounts, isIgnoredMount, optionsReadOnly, parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
-import { cifsAuthToken, cifsCredentialTokenScan, getMount, linesFor, parseFstab, parseFstabDoc, referencesPath } from '../parsers/fstab.js'
 import { PVE_STORAGE_CFG, readPveMountPathsStrict } from '../parsers/pve-storage.js'
 import { zodIssue } from '../validation.js'
 import { ahrLvPath } from './ahr-paths.js'
 import { duplicateKeySentence } from './config-duplicates.js'
+import { ConfigFileUnreadableError } from './config-file-owner.js'
 import { writeFileAtomic } from './config-writer.js'
-import { fstabFile } from './fstab-file.js'
-import { mountItemFor } from './fstab-owner.js'
+import { fstabMounts, mountItemFor } from './fstab-owner.js'
 import { mdadmFile } from './mdadm-conf-file.js'
 import { ahrArrayLinePool, mdadmConf } from './mdadm-conf-owner.js'
 import { liveAtTarget } from './mount-match.js'
@@ -93,7 +92,7 @@ export function buildBaseInventory(
   ahrSpecs: Set<string> = new Set(),
 ): MountSummary[] {
   const nodes = parseFindmnt(findmntText).filter(n => !isIgnoredMount(n.fstype, n.target))
-  const entries = parseFstab(fstabText)
+  const entries = fstabMounts.entries(fstabText)
   // Every key is `configPathKey(...)`: the join is by path, not by spelling, so
   // a line spelled `/mnt/x/` names the mount the kernel spells `/mnt/x`.
   const entryByMount = new Map(entries.map(e => [configPathKey(e.mountpoint), e]))
@@ -222,29 +221,16 @@ export function buildBaseInventory(
  * fail-open (an unreadable/empty conf → no pins → no AHR rows flagged, which
  * only ever makes Mounts LESS restrictive, never wrongly seizes a foreign LV).
  */
-export function ahrPinnedSpecs(doc: MdadmConfDoc): Set<string> {
+export function ahrPinnedSpecs(pins: MdadmPin[]): Set<string> {
   const specs = new Set<string>()
-  for (const line of doc) {
-    if (line.kind !== 'array')
-      continue
+  for (const pin of pins) {
     // The OWNER's one derivation of which pool an ARRAY line names (device
     // `/dev/md/<pool>-r<N>` first, `name=` second) — never a second rule here.
-    const pool = ahrArrayLinePool(line)
+    const pool = ahrArrayLinePool(pin)
     if (pool !== null)
       specs.add(ahrLvPath(pool))
   }
   return specs
-}
-
-/**
- * The ANAS-managed mdadm.conf's text for AHR pin derivation: the configured
- * file (the route's override, else the daemon's default /etc path) — '' when
- * it is absent or unreadable. The display readers keep the documented
- * fail-open; the mutation gate reads the file itself and refuses on unreadable.
- */
-async function ahrConfDoc(mdadmConfPath: string | undefined): Promise<MdadmConfDoc> {
-  const read = await mdadmConf.read(mdadmFile.resolvedPath({ explicit: mdadmConfPath }))
-  return read.code === 'ok' ? read.doc : []
 }
 
 /** The PVE storage id owning `mountpoint`, or undefined (NOTES §3 tagging). */
@@ -284,7 +270,7 @@ export function buildInventory(
   // same the verbs refuse with. The numbers come from the parser's own
   // `linesFor`, so the count is never a second scan of the file.
   for (const row of rows) {
-    const lines = linesFor(fstabText, row.mountpoint)
+    const lines = fstabMounts.linesFor(fstabText, row.mountpoint)
     if (lines.length > 1)
       row.warnings = [...(row.warnings ?? []), duplicateKeySentence(row.mountpoint, lines, '/etc/fstab')]
   }
@@ -437,21 +423,31 @@ export async function collectMountWarnings(
   executor: CommandExecutor,
   opts: { fstabPath: string, storagePath?: string, mdadmConfPath?: string },
 ): Promise<DashboardWarning[]> {
-  const [findmntText, fstabText, pveMountPaths, mdadmConfDoc] = await Promise.all([
+  const [findmntText, fstabRead, pveMountPaths, confRead] = await Promise.all([
     readFindmntTable(executor),
-    fstabFile.readAbsentAsEmpty(opts.fstabPath),
+    fstabMounts.read(opts.fstabPath),
     readPveMountPathsStrict(opts.storagePath ?? PVE_STORAGE_CFG),
-    ahrConfDoc(opts.mdadmConfPath),
+    mdadmConf.read(mdadmFile.resolvedPath({ explicit: opts.mdadmConfPath })),
   ])
+  // The dashboard read throws when the fstab is there and cannot be read (the
+  // section is then unavailable), as it always did; an absent file configures
+  // no mounts. Its read used to reject inside the Promise.all below, so this
+  // throw came before every other check — keep it first.
+  if (fstabRead.code === 'unreadable')
+    throw new ConfigFileUnreadableError(fstabRead.path, fstabRead.reason)
+  const fstabText = fstabRead.code === 'ok' ? fstabRead.text : ''
   if (findmntText === null)
     throw new Error('the kernel mount table (findmnt) could not be read')
   // cr3.mounts follow-up (4): PVE's mounts never warn from here — an
   // unreadable storage.cfg cannot say which those are, so it is a failed read.
   if (pveMountPaths === null)
     throw new Error(`PVE's storage configuration (${opts.storagePath ?? PVE_STORAGE_CFG}) could not be read`)
-  const rows = buildBaseInventory(findmntText, fstabText, pveMountPaths, ahrPinnedSpecs(mdadmConfDoc))
+  // The display readers keep the documented fail-open: an absent or unreadable
+  // conf is no pins (a pool without a readable pin is not tagged AHR); the
+  // mutation gate reads the file itself and refuses on unreadable.
+  const rows = buildBaseInventory(findmntText, fstabText, pveMountPaths, ahrPinnedSpecs(confRead.code === 'ok' ? confRead.pins : []))
   await probeInventoryHealth(executor, rows)
-  const entriesByMount = new Map(parseFstab(fstabText).map(e => [e.mountpoint, e]))
+  const entriesByMount = new Map((fstabRead.code === 'ok' ? fstabRead.entries : []).map(e => [e.mountpoint, e]))
   return buildMountWarnings(rows, entriesByMount)
 }
 
@@ -885,7 +881,7 @@ export async function removeCredentialsFileIfUnreferenced(
   }
   if (realParent !== realDir)
     return `Credentials file '${path}' was left in place — it is not in the ANAS credentials directory ${credsDir}.`
-  if (referencesPath(fstabText, path))
+  if (fstabMounts.referencesPath(fstabText, path))
     return `Credentials file '${path}' was left in place — another /etc/fstab line still references it.`
   try {
     const st = await lstat(target)
@@ -1449,7 +1445,7 @@ async function probeMountSpec(executor: CommandExecutor, probe: ProbeMountSpec):
 
 /**
  * The CIFS probe's `-o` list: the version plus the SAME auth token the write
- * path carries (`cifsAuthToken`, parsers/fstab.js) — the creds file for an
+ * path carries (`fstabMounts.cifsAuthToken`) — the creds file for an
  * auth probe, `guest` for a no-credentials probe. Without one of the two,
  * `mount.cifs` PROMPTS for a password on stdin ("Password for root@//host/
  * share:") — a probe with no terminal then hangs until the timeout and reports
@@ -1458,7 +1454,7 @@ async function probeMountSpec(executor: CommandExecutor, probe: ProbeMountSpec):
  * maps to the `auth-failed` verdict with its advice.
  */
 function cifsProbeOptions(probe: ProbeMountSpec): string {
-  return `vers=${probe.vers ?? '3.1.1'},${cifsAuthToken(probe.credentialsFile)}`
+  return `vers=${probe.vers ?? '3.1.1'},${fstabMounts.cifsAuthToken(probe.credentialsFile)}`
 }
 
 /**
@@ -1866,7 +1862,7 @@ export interface CifsAccount {
  */
 export function effectiveCifsAccount(entry: MountEntry, fstabText: string, file: Partial<CredentialsFileContent> | null): CifsAccount {
   const inline = entry.inlineCredentials ?? {}
-  const pos: CifsCredentialTokens = cifsCredentialTokenScan(fstabText, entry.mountpoint) ?? { unhonoured: [], files: 0, secretKeys: [] }
+  const pos: CifsCredentialTokens = fstabMounts.cifsCredentialTokenScan(fstabText, entry.mountpoint) ?? { unhonoured: [], files: 0, secretKeys: [] }
   const fileIsLater = (lineAt: number | undefined): boolean => pos.file !== undefined && (lineAt === undefined || pos.file > lineAt)
   const pick = (fromFile: string | undefined, fromLine: string | undefined, lineAt: number | undefined): string | undefined =>
     fromFile !== undefined && (fromLine === undefined || fileIsLater(lineAt)) ? fromFile : fromLine
@@ -1899,16 +1895,23 @@ export async function buildMountDetail(
 ): Promise<MountDetail | null> {
   // cr3.mounts INVENTED-STATE-M10: the STRICT table read — unreadable is
   // null and the detail says unknown, never "not currently mounted".
-  const [table, fstabText, pveMountPaths, mdadmConfDoc] = await Promise.all([
+  const [table, fstabRead, pveMountPaths, confRead] = await Promise.all([
     readFindmntTable(executor),
-    fstabFile.readAbsentAsEmpty(opts.fstabPath),
+    fstabMounts.read(opts.fstabPath),
     // cr3.mounts follow-up (4): strict — unreadable is null, carried as
     // `pveOwnershipUnknown`, never "not PVE's".
     readPveMountPathsStrict(opts.storagePath ?? PVE_STORAGE_CFG),
-    ahrConfDoc(opts.mdadmConfPath),
+    mdadmConf.read(mdadmFile.resolvedPath({ explicit: opts.mdadmConfPath })),
   ])
+  // The detail throws when the fstab is there and cannot be read, as it always
+  // did; an absent file configures no mounts.
+  if (fstabRead.code === 'unreadable')
+    throw new ConfigFileUnreadableError(fstabRead.path, fstabRead.reason)
+  const fstabText = fstabRead.code === 'ok' ? fstabRead.text : ''
   const findmntText = table ?? ''
-  const rows = buildInventory(table, fstabText, pveMountPaths, ahrPinnedSpecs(mdadmConfDoc))
+  // The display detail keeps the documented fail-open: an absent or
+  // unreadable conf is no pins (never an AHR tag on a guess).
+  const rows = buildInventory(table, fstabText, pveMountPaths, ahrPinnedSpecs(confRead.code === 'ok' ? confRead.pins : []))
   const row = rows.find(r => sameConfigPath(r.mountpoint, mountpoint))
   if (!row)
     return null
@@ -1947,13 +1950,21 @@ export async function buildMountDetail(
     health = { state: 'armed', detail: 'Automount armed — mounts on first access.' }
   }
 
-  const entry = getMount(fstabText, mountpoint)
+  const entry = fstabMounts.getMount(fstabText, mountpoint)
   const effective = effectiveMountNode(findmntText, mountpoint)
 
-  const detail: MountDetail = { ...row, health, warnings: [] }
+  // own.12d e: the detail carries the SAME fact the list carries once — the
+  // mdadm.conf exists and could not be read, so the panel shows its notice in
+  // the detail too (additive; absent when the conf was read or is absent).
+  const detail: MountDetail = {
+    ...row,
+    ...(confRead.code === 'unreadable' ? { ahrConfUnreadable: { path: confRead.path, reason: confRead.reason } } : {}),
+    health,
+    warnings: [],
+  }
   // cr4.conf D-21: the one-rule-for-both-files warning, the same sentence the
   // list rows carry and the verbs refuse with, from the parser's own model.
-  const dupLines = linesFor(fstabText, mountpoint)
+  const dupLines = fstabMounts.linesFor(fstabText, mountpoint)
   if (dupLines.length > 1)
     detail.warnings.push(duplicateKeySentence(mountpoint, dupLines, '/etc/fstab'))
   if (capacity)
@@ -2025,17 +2036,13 @@ export async function buildMountDetail(
   return detail
 }
 
-/** The exact fstab line for `mountpoint`, or undefined. */
+/**
+ * The exact fstab line for `mountpoint`, or undefined: the owner's display-line
+ * question (cr3.mounts M3 — a legacy `#ANAS ` line is a comment to every other
+ * reader of this file, so it is skipped). Kept as this module's name for it.
+ */
 export function fstabLineFor(fstabText: string, mountpoint: string): string | undefined {
-  // cr3.mounts M3: through THE parser (libmount's field separators, the octal
-  // unescape, a token-starting `#` as the only comment — BUG-2), never a
-  // second splitter that can disagree with it. A legacy `#ANAS ` line is a
-  // comment to every other reader of this file, so it is skipped here as before.
-  for (const line of parseFstabDoc(fstabText)) {
-    if (line.kind === 'entry' && sameConfigPath(line.entry.mountpoint, mountpoint) && !line.raw.startsWith('#'))
-      return line.raw
-  }
-  return undefined
+  return fstabMounts.displayLine(fstabText, mountpoint)
 }
 
 // ============================================================================

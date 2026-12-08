@@ -64,7 +64,7 @@ const SRC = fileURLToPath(new URL('..', import.meta.url))
  * operation added to the writer is held to the boundary without this list
  * being told.
  */
-const WRITER_FREE = ['ConfigConflictError', 'ConfigBackupError', 'sha256', 'isPmxcfsPath']
+const WRITER_FREE = ['ConfigConflictError', 'ConfigBackupError', 'ConfigLinkUnresolvedError', 'sha256', 'isPmxcfsPath']
 
 /** The classes that own a resource and may reach it. */
 const OWNERS: readonly string[] = [
@@ -342,7 +342,7 @@ describe('the resource boundary: only an owner reaches a file', () => {
   it('every name the config writer exports is an operation unless it is listed as free', () => {
     const exported = exportedNames(readFileSync(join(SRC, 'services/config-writer.ts'), 'utf8'))
     assert.deepEqual(WRITER_FREE.filter(name => !exported.includes(name)), [], 'a free name the writer no longer exports')
-    assert.deepEqual(exported.filter(name => !WRITER_FREE.includes(name)).sort(), ['atomicTmpPath', 'backupPath', 'editConfig', 'readConfig', 'writeFileAtomic'], 'the writer gained or lost an operation: decide whether it touches a file')
+    assert.deepEqual(exported.filter(name => !WRITER_FREE.includes(name)).sort(), ['atomicTmpPath', 'backupPath', 'backupPathFor', 'editConfig', 'readConfig', 'writableConfPath', 'writeFileAtomic'], 'the writer gained or lost an operation: decide whether it touches a file')
   })
 })
 

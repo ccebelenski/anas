@@ -1,5 +1,4 @@
 import { readFile } from 'node:fs/promises'
-import { backupPath } from './config-writer.js'
 import { errorWord } from './error-word.js'
 
 /**
@@ -31,8 +30,6 @@ export interface ConfigFileOwner {
   resolvedPath: (opts?: { explicit?: string, mockPath?: () => string }) => string
   /** resolvedPath() with nothing handed in. */
   configuredPath: () => string
-  /** Where the config writer keeps its backup of the file at `path`. */
-  backupPath: (path: string) => string
   /** Reads `path` once: its text; absent (ENOENT, ENOTDIR); or unreadable with the path and errorWord(err). Never throws. */
   read: (path: string) => Promise<ConfigFileRead>
   /** The text, an absent file reading as ''. Throws ConfigFileUnreadableError when the file is there and could not be read. */
@@ -64,9 +61,8 @@ function textAbsentAsEmpty(read: ConfigFileRead): string {
 
 /**
  * An owner of one config file: the path it lives at (an explicit path, else
- * the env override, else a mock copy, else the node's default), the backup
- * the config writer keeps beside it, and the three-answer read every caller
- * asks. The file's own name and default live in the spec, so the index of
+ * the env override, else a mock copy, else the node's default) and the
+ * three-answer read every caller asks. The file's own name and default live in the spec, so the index of
  * config files is one line per file.
  */
 export function configFileOwner(spec: { label: string, env: string, defaultPath: string }): ConfigFileOwner {
@@ -76,7 +72,6 @@ export function configFileOwner(spec: { label: string, env: string, defaultPath:
     label: spec.label,
     resolvedPath,
     configuredPath: () => resolvedPath(),
-    backupPath,
     read: readConfigFile,
     readAbsentAsEmpty: async path => textAbsentAsEmpty(await readConfigFile(path)),
   }

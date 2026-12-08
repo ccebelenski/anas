@@ -1,13 +1,14 @@
 import type { CommandExecutor } from '../executor/types.js'
 import type { MdadmArrayPin, MdadmConfDoc } from '../parsers/mdadm-conf.js'
 import type { ReloadReport } from './service-reload.js'
-import { lstat, realpath } from 'node:fs/promises'
 import { getArrays, getProgram, MdadmConfValueError, parseMdadmConfDoc, removeArray, removeProgram, serializeMdadmConfDoc, upsertArray, upsertProgram } from '../parsers/mdadm-conf.js'
 import { matchAhrArrayName } from '../parsers/mdadm-detail.js'
-import { ConfigBackupError, ConfigConflictError, editConfig } from './config-writer.js'
-import { errorWord } from './error-word.js'
+import { ConfigBackupError, ConfigConflictError, editConfig, writableConfPath } from './config-writer.js'
 import { mdadmFile } from './mdadm-conf-file.js'
 import { runReload, SYSTEMCTL, UPDATE_INITRAMFS_BUDGET_MS } from './service-reload.js'
+
+/** A pin's value to write (the caller's request): the superblock name and the UUID it pins. */
+export type { MdadmArrayPin } from '../parsers/mdadm-conf.js'
 
 /**
  * The /etc/mdadm/mdadm.conf OWNER's operations (own.11, the fourth owned config
@@ -81,9 +82,25 @@ export type MdadmChange
   | { code: 'write-failed', reason: string }
   | { code: 'unreadable', path: string, reason: string }
 
-/** One mdadm.conf read: the text and its parsed document; absent; or there and unreadable. Never throws. */
+/**
+ * One ARRAY line as the file holds it: the device it names, its UUID and its
+ * superblock name, as far as it carries them. Distinct from {@link MdadmArrayPin}:
+ * a write names both (name and uuid), a read carries only what the line has —
+ * neither shape truthfully answers the other, so both stay.
+ */
+export interface MdadmPin {
+  device: string
+  uuid?: string
+  name?: string
+}
+
+/**
+ * One mdadm.conf read: the text, its ARRAY pins and its PROGRAM line; absent;
+ * or there and unreadable. Never throws. The parsed document does not leave
+ * the owner: a caller asks for the facts it needs.
+ */
 export type MdadmDocRead
-  = | { code: 'ok', text: string, doc: MdadmConfDoc }
+  = | { code: 'ok', text: string, pins: MdadmPin[], program: string | undefined }
     | { code: 'absent' }
     | { code: 'unreadable', path: string, reason: string }
 
@@ -96,51 +113,18 @@ export interface ChangeOptions {
 }
 
 /**
- * The file an mdadm.conf EDIT writes (cr3 review2 5). The atomic write renames
- * a temp file over its path, so a SYMLINKED mdadm.conf (an operator keeping it
- * under version control, a config-management tree) was replaced by a regular
- * file and the operator's real file silently stopped being read. The link is
- * resolved and its TARGET is edited in its own directory — the link stays a
- * link. A path that does not exist yet is written as is (a first pin); a link
- * whose target cannot be resolved is never written.
- */
-export type WritablePath
-  = | { code: 'writable', path: string }
-    | { code: 'link-unresolved', path: string, reason: string }
-    | { code: 'unreadable', path: string, reason: string }
-
-/**
  * What the pre-wipe check answers a job that is about to wipe disks: the file
  * CAN take a pool (ok), a foreign PROGRAM line refuses it, or the write target
  * cannot be resolved/read — the three cases that must be known BEFORE the first
- * destructive command (the write would fail afterwards).
+ * destructive command (the write would fail afterwards). The write target is
+ * the config writer's OWN symlink rule ({@link writableConfPath}, shared by
+ * every config file since own.12d c), asked here first.
  */
 export type CanTakePool
   = | { code: 'ok' }
     | { code: 'foreign', program: string }
     | { code: 'unreadable', path: string, reason: string }
     | { code: 'link-unresolved', path: string, reason: string }
-
-/** The symlink rule, answered rather than thrown — the old writers map it to their own sentence. */
-export async function writableConfPath(path: string): Promise<WritablePath> {
-  let st: Awaited<ReturnType<typeof lstat>>
-  try {
-    st = await lstat(path)
-  }
-  catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT')
-      return { code: 'writable', path }
-    return { code: 'unreadable', path, reason: errorWord(err) }
-  }
-  if (!st.isSymbolicLink())
-    return { code: 'writable', path }
-  try {
-    return { code: 'writable', path: await realpath(path) }
-  }
-  catch (err) {
-    return { code: 'link-unresolved', path, reason: errorWord(err) }
-  }
-}
 
 /** A message from an error value, the way a change has always reported one. */
 function why(err: unknown): string {
@@ -247,12 +231,17 @@ async function change(executor: CommandExecutor, path: string, opts: ChangeOptio
     return read
   let decided: Outcome | null = null
   let wrote = false
-  opts.onStep?.('writing')
   try {
     wrote = await editConfig(target.path, (current) => {
       const outcome = transform(current)
       decided = outcome
-      return outcome.code === 'write' ? outcome.text : current
+      if (outcome.code !== 'write')
+        return current
+      // Told as the write starts, INSIDE the lock: an edit that changes no
+      // byte (an empty unpin, a pin already there) tells no step — a job
+      // never reads "writing" for a file it did not touch (own.12d a).
+      opts.onStep?.('writing')
+      return outcome.text
     })
   }
   catch (err) {
@@ -275,10 +264,13 @@ async function change(executor: CommandExecutor, path: string, opts: ChangeOptio
   return { code: 'written', arrays: outcome.arrays, program: outcome.program, initramfs, monitor }
 }
 
-/** Read `path` once and parse it: the document, absent, or there and unreadable. Never throws. */
+/** Read `path` once and parse it: its text, pins and PROGRAM line; absent; or there and unreadable. Never throws. */
 async function read(path: string): Promise<MdadmDocRead> {
   const r = await mdadmFile.read(path)
-  return r.code === 'ok' ? { code: 'ok', text: r.text, doc: parseMdadmConfDoc(r.text) } : r
+  if (r.code !== 'ok')
+    return r
+  const doc = parseMdadmConfDoc(r.text)
+  return { code: 'ok', text: r.text, pins: getArrays(doc), program: getProgram(doc) }
 }
 
 /**
@@ -297,7 +289,7 @@ async function canTakePool(path: string): Promise<CanTakePool> {
     return document
   if (document.code === 'absent')
     return { code: 'ok' }
-  const program = getProgram(document.doc)
+  const program = document.program
   return program !== undefined && program !== ANAS_MD_EVENT_HOOK ? { code: 'foreign', program } : { code: 'ok' }
 }
 
@@ -315,11 +307,12 @@ function pin(executor: CommandExecutor, path: string, arrays: MdadmArrayPin[], o
 /**
  * Remove the ARRAY lines for the given UUIDs; when the last AHR-shaped line is
  * gone, ANAS's own PROGRAM line retires with it (an operator's line survives
- * every unpin). An empty list is `unchanged`.
+ * every unpin). The retire rule runs even with no UUIDs — a retried destroy
+ * asks again after its pins are already gone, and the hook must not outlive
+ * the last pool. With nothing to unpin and nothing to retire the edit changes
+ * no byte: `unchanged`, nothing written, no backup, no command.
  */
 function unpin(executor: CommandExecutor, path: string, uuids: string[], opts: ChangeOptions = {}): Promise<MdadmChange> {
-  if (uuids.length === 0)
-    return Promise.resolve({ code: 'unchanged' })
   return change(executor, path, opts, current => editDoc(current, (doc) => {
     for (const uuid of uuids)
       removeArray(doc, uuid)

@@ -17,13 +17,16 @@ A file ANAS writes through the config writer has an owner, and every owner is an
 | It answers | With |
 |---|---|
 | Which file is it? | `resolvedPath({ explicit, mockPath })`: an explicit path, else the env override, else a mock copy, else the node's default; `configuredPath()` with nothing handed in |
-| Where is the writer's backup? | `backupPath(path)` (the suffix is the writer's) |
 | What does the file hold, and what does a failed read mean? | `read(path)`: `{ code: 'ok', text }`, `{ code: 'absent' }` (the file is not there: ENOENT, ENOTDIR), or `{ code: 'unreadable', path, reason }` |
 | The text, for a caller to whom a missing file is an empty one | `readAbsentAsEmpty(path)`; it throws `ConfigFileUnreadableError` when the file is there and cannot be read, and the server answers that as 503 with its sentence |
 
 The instances: `fstabFile` (`services/fstab-file.ts`), `smbConfFile` (`services/smb-conf-file.ts`, which adds `smbConfCandidateLoads`), `exportsFile` (`services/exports-file.ts`), `mdadmFile` (`services/mdadm-conf-file.ts`). The read rule, the result's vocabulary and the unreadable sentence are written once, in the standard owner. A caller asks the file's own instance and works on what it returns; it never reads the file itself. One table-driven test, `config-file-owners.test.ts`, holds a row of rules per owner.
 
-Not yet covered, known: `/etc/mdadm/mdadm.conf` has its owner but no row yet in `config-file-owners.test.ts`; several callers still read the fstab and exports text through the file owner and ask the parser themselves.
+The parser of each file is imported only by that file's operations owner (`fstab-owner.ts`, `smb-conf-owner.ts`, `exports-owner.ts`, `mdadm-conf-owner.ts`); the same test fails on any other import of it, static, type-only, dynamic or re-exported (own.12). A caller that wants what the file holds asks the operations owner (`fstabMounts.read`, `smbShares.sharesOf`, `nfsExports.pathsOf`, `mdadmConf.read`) and branches on ok, absent and unreadable itself. A caller that holds text a guard read and bound a confirmation to asks the owner's text functions about that text. The owner object is the list of allowed operations; an entry that only forwards is the parser function itself.
+
+The config writer (`services/config-writer.ts`) holds the one rule for a symlinked file: the link is resolved, its target is edited in the target's own directory, lock and backup follow the target, and a link that cannot be resolved is never written (`writableConfPath`, `backupPathFor`).
+
+Not yet covered, known: the owners are not bound to their files, so every operation still takes the path from its caller.
 
 ### /etc/fstab
 

@@ -6,7 +6,6 @@ import type { GuardSpec, ObjectView, Refusal } from '../safety/guard.js'
 import type { AccessService } from '../services/access.js'
 import type { ChangeStep, ExportChange, ExportItem, RestoreReport } from '../services/exports-owner.js'
 import { AbsolutePath, CreateNfsExportRequest, EXPORT_PATH_MSG, isExportPath, UpdateNfsExportRequest } from '@anas/shared'
-import { serializeClients } from '../parsers/exports.js'
 import { guardCheck, guardConfirm, guarded, GuardRefusalError, nfsShareClaim, revisionChangedRefusal, sendRefusal } from '../safety/guard.js'
 import { createAccessService } from '../services/access.js'
 import { duplicateKeyRefusal, duplicateKeyWarning, EXPORT_DUPLICATE } from '../services/config-duplicates.js'
@@ -511,7 +510,7 @@ export async function nfsExportRoutes(
       warnings: [
         `Export '${path}' will be removed from /etc/exports and unexported immediately.`,
         `Any clients currently mounting '${path}' will lose access on the next access.`,
-        ...confirmedItem.entries.map(entry => `Line ${entry.line}: ${serializeClients(entry.clients) || 'no clients'}`),
+        ...confirmedItem.entries.map(entry => `Line ${entry.line}: ${nfsExports.clientsText(entry.clients) || 'no clients'}`),
       ],
     })) {
       return reply

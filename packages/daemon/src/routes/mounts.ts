@@ -13,12 +13,12 @@ import { join, resolve as resolvePath } from 'node:path'
 import { AbsolutePath, CreateMountRequest, DeleteMountQuery, MountCifsSec, MountNfsSec, MountStateRequest, MountTestRequest, normalizeMountTarget, sameConfigPath, UpdateMountRequest } from '@anas/shared'
 import { CommandTimeoutError } from '../executor/deadline.js'
 import { classifyKind, parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
-import { ANAS_MARKER, carriesAutomount, carriesInlineSecret, cifsCredentialTokenScan, directMountOptionArgs, getMount, hasMount, isCifs, isNfs, linesFor, mountAlreadyInFstab, mountLine, serializeMountLine } from '../parsers/fstab.js'
 import { PVE_STORAGE_CFG, readPveMountPathsStrict, readPveTerritoryClaims, readZfsMountpoints } from '../parsers/pve-storage.js'
 import { guardCheck, guardConfirm, guarded, GuardRefusalError, mountClaim, sendRefusal } from '../safety/guard.js'
 import { ahrMountBase } from '../services/ahr-paths.js'
 import { diagnoseBusyPath, enrichBusyError, formatHolders, runFuser, toolNotFound } from '../services/busy-diagnosis.js'
 import { duplicateKeyRefusal } from '../services/config-duplicates.js'
+import { ConfigFileUnreadableError } from '../services/config-file-owner.js'
 import { fstabFile } from '../services/fstab-file.js'
 import { fstabMounts } from '../services/fstab-owner.js'
 import { createIscsiClaimCache, heldByLun, heldByLunRefusal } from '../services/iscsi-held.js'
@@ -215,7 +215,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
     return {
       mountpoint,
       fstabText,
-      entry: getMount(fstabText, mountpoint),
+      entry: fstabMounts.getMount(fstabText, mountpoint),
       mounted: mountedIn(findmntText ?? '', mountpoint),
       live: liveAtTarget(parseFindmnt(findmntText ?? ''), mountpoint),
       tableUnreadable: findmntText === null,
@@ -396,8 +396,8 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
       }
       // cr3.mounts review 4 (D5): mount.cifs reads EVERY credentials file a
       // line names, in order; ANAS would know only the last.
-      const scan = cifsCredentialTokenScan(o.fstabText, o.mountpoint)
-      if (isCifs(e.fstype) && scan && scan.files > 1) {
+      const scan = fstabMounts.cifsCredentialTokenScan(o.fstabText, o.mountpoint)
+      if (fstabMounts.isCifs(e.fstype) && scan && scan.files > 1) {
         return {
           status: 400,
           code: 'VALIDATION_ERROR',
@@ -405,7 +405,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
           message: `${VERBING[verb]} '${o.mountpoint}' is refused: its /etc/fstab line names a credentials file ${scan.files} times (credentials=/cred=). mount.cifs reads each of them in order, and ANAS will not choose one for it — nothing was done. Keep one credentials file on the line on the node, then try again.`,
         }
       }
-      if (verb === 'disable' && !mountLine(o.fstabText, o.mountpoint)?.raw.startsWith(ANAS_MARKER))
+      if (verb === 'disable' && !fstabMounts.mountLine(o.fstabText, o.mountpoint)?.raw.startsWith(fstabMounts.ANAS_MARKER))
         return null
       if (e.secretOptions?.length) {
         const keys = [...new Set(e.secretOptions.map(t => `${t.split('=')[0]}=`))].join(', ')
@@ -413,7 +413,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
           status: 400,
           code: 'VALIDATION_ERROR',
           reason: 'inline-secret-option',
-          message: isCifs(e.fstype)
+          message: fstabMounts.isCifs(e.fstype)
             ? `${VERBING[verb]} '${o.mountpoint}' is refused: its /etc/fstab line keeps ${keys}, a password spelled in a way mount.cifs does not read as that option (it reads exactly password=, pass=, password2=, pass2=), so ANAS cannot tell what the mount used and will not move it into a credentials file or put it on a command line — nothing was done. `
             + `Respell or remove ${keys} on the line on the node, then try again.`
             : `${VERBING[verb]} '${o.mountpoint}' is refused: its /etc/fstab line keeps a password option inline (${keys}) on a ${e.fstype} line, where no credentials file can hold it, and ANAS never puts a secret on a command line, where any process on the node can read it — nothing was done. `
@@ -484,7 +484,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
    */
   async function migrationPlan(existing: MountEntry, fstabText: string): Promise<{ refusal: string } | { content: CredentialsFileContent }> {
     const mp = existing.mountpoint
-    const scan = cifsCredentialTokenScan(fstabText, mp)
+    const scan = fstabMounts.cifsCredentialTokenScan(fstabText, mp)
     if (scan && scan.unhonoured.length > 0) {
       const keys = scan.unhonoured.join(', ')
       return { refusal: `Saving '${mp}' is refused: its /etc/fstab line spells ${keys} in a way mount.cifs does not read as that option (it reads exactly user=/username=, dom=/domain=/workgroup=, cred=/credentials=), so ANAS cannot tell which account the mount used and does not migrate its password — nothing was changed. Respell or remove ${keys} on the line on the node, then Save again.` }
@@ -565,7 +565,9 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
    * line), the job says so with the one command that clears it.
    */
   async function scrubFstabBackup(oldRaw: string, newRaw: string | null, entry: MountEntry): Promise<string | undefined> {
-    const bak = fstabFile.backupPath(fstabPath)
+    // The writer's copy sits beside the file the edit writes (a linked
+    // fstab's target), so the sentence names the copy the writer made.
+    const bak = await fstabMounts.backupPathFor(fstabPath)
     const secrets = [entry.inlineCredentials?.password, entry.inlineCredentials?.password2, ...(entry.secretOptions ?? [])].filter((v): v is string => typeof v === 'string' && v !== '')
     const clear = `/etc/fstab's backup ${bak} still holds the password this edit took off the line — clear it on the node: cp ${fstabPath} ${bak}`
     const result = await fstabMounts.scrubBackup(fstabPath, oldRaw, newRaw, secrets)
@@ -660,7 +662,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
    * services/config-duplicates.ts.
    */
   function duplicateFstabLines(text: string, mp: string): Refusal | null {
-    const lines = linesFor(text, mp)
+    const lines = fstabMounts.linesFor(text, mp)
     return lines.length > 1 ? duplicateKeyRefusal(mp, lines, '/etc/fstab') : null
   }
 
@@ -709,7 +711,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
    * same parser fact the transforms used to capture from the text.
    */
   function automountBefore(item: MountItem | null): boolean {
-    return item !== null && carriesAutomount(item.raw, item.mount.mountpoint)
+    return item !== null && fstabMounts.carriesAutomount(item.raw, item.mount.mountpoint)
   }
 
   /**
@@ -872,8 +874,8 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
             ? { status: 400, code: 'VALIDATION_ERROR', message: `Mountpoint '${s.mountpoint}' is a ZFS dataset mountpoint` }
             : null
         },
-        async s => hasMount(s.fstabText, s.mountpoint)
-          ? { status: 409, code: 'CONFLICT', message: mountAlreadyInFstab(s.mountpoint) }
+        async s => fstabMounts.hasMount(s.fstabText, s.mountpoint)
+          ? { status: 409, code: 'CONFLICT', message: fstabMounts.mountAlreadyInFstab(s.mountpoint) }
           : null,
       ],
       locks: async () => [mountClaim(normalizeMountpointPath(mp))],
@@ -942,7 +944,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
     const read = await mdadmConf.read(mdadmConfPath)
     if (read.code === 'unreadable')
       return read
-    return { code: 'ok', specs: read.code === 'ok' ? ahrPinnedSpecs(read.doc) : new Set<string>() }
+    return { code: 'ok', specs: read.code === 'ok' ? ahrPinnedSpecs(read.pins) : new Set<string>() }
   }
 
   // --- GET /mounts — inventory --------------------------------------------
@@ -951,14 +953,19 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
     // table is `null`, and the rows say unknown (`buildInventory`), never
     // "not mounted"; the list itself says so too (`tableUnreadable`,
     // additive), because a mount that is not in fstab cannot be listed.
-    const [findmntText, fstabText, pveMountPaths, ahrRead] = await Promise.all([
+    const [findmntText, fstabRead, pveMountPaths, ahrRead] = await Promise.all([
       readFindmntTable(executor),
-      fstabFile.readAbsentAsEmpty(fstabPath),
+      fstabMounts.read(fstabPath),
       // cr3.mounts follow-up (4): strict — an unreadable storage.cfg is null,
       // and every row says PVE ownership is unknown.
       readPveMountPathsStrict(storagePath ?? PVE_STORAGE_CFG),
       readAhrSpecs(),
     ])
+    // The list throws when the fstab is there and cannot be read, as before; an
+    // absent file configures no mounts.
+    if (fstabRead.code === 'unreadable')
+      throw new ConfigFileUnreadableError(fstabRead.path, fstabRead.reason)
+    const fstabText = fstabRead.code === 'ok' ? fstabRead.text : ''
     // The LIST keeps the documented fail-open (an unreadable conf shows no AHR
     // tags; only the mutation gate refuses on it), and since ahr.ro it SAYS
     // so: the unreadable answer rides the response as `ahrConfUnreadable`
@@ -1283,7 +1290,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
     // cr3.mounts M5: credentials belong to a CIFS line. Sent for any other
     // (an NFS line), they used to be written to a credentials file the line
     // never names — an orphaned secret and a job that said it rotated.
-    if (body.credentials && !isCifs(existing.fstype)) {
+    if (body.credentials && !fstabMounts.isCifs(existing.fstype)) {
       reply.code(400)
       return { error: { code: 'VALIDATION_ERROR', message: `Mount '${mp}' is ${existing.fstype}, not CIFS — credentials apply to CIFS mounts only, and nothing was written` } }
     }
@@ -1299,7 +1306,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
     // "no credentials" — its domain may be the one the dialog shows, so the
     // edit keeps the line's credential tokens as they are (domain kept off).
     let options = body.options
-    if (typeof options?.domain === 'string' && isCifs(existing.fstype) && existing.options.cifs?.domain === undefined && existing.credentialsFile) {
+    if (typeof options?.domain === 'string' && fstabMounts.isCifs(existing.fstype) && existing.options.cifs?.domain === undefined && existing.credentialsFile) {
       const fileDomain = await readCredentialsSecrets(existing.credentialsFile).then(c => c?.domain ?? null, () => undefined)
       if (fileDomain === undefined || fileDomain === options.domain) {
         const { domain: _fromFile, ...rest } = options
@@ -1495,7 +1502,12 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
         // named before (a pre-ident.4 flattened name) goes once nothing
         // references it — and only from the ANAS creds directory.
         if (existing.credentialsFile && merged.credentialsFile && existing.credentialsFile !== merged.credentialsFile) {
-          const left = await removeCredentialsFileIfUnreferenced(credsDir, existing.credentialsFile, await fstabFile.readAbsentAsEmpty(fstabPath))
+          // The fstab is there and cannot be read: the job throws (the twin in
+          // the remove job does the same); an absent file references no file.
+          const fstabAfter = await fstabMounts.read(fstabPath)
+          if (fstabAfter.code === 'unreadable')
+            throw new ConfigFileUnreadableError(fstabAfter.path, fstabAfter.reason)
+          const left = await removeCredentialsFileIfUnreferenced(credsDir, existing.credentialsFile, fstabAfter.code === 'ok' ? fstabAfter.text : '')
           if (left)
             editWarnings.push(left)
         }
@@ -1773,7 +1785,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
         // cr3.mounts review 4 (N1): a removed line that carried an inline
         // secret leaves it in the writer's backup — scrubbed the same way, with
         // the old line the owner held under its lock.
-        if (o.entry && carriesInlineSecret(o.entry)) {
+        if (o.entry && fstabMounts.carriesInlineSecret(o.entry)) {
           const oldRaw = change?.code === 'written' ? change.before?.raw : undefined
           const left = oldRaw === undefined ? undefined : await scrubFstabBackup(oldRaw, null, o.entry)
           if (left)
@@ -1783,10 +1795,15 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
         // the one); removed only from the creds dir and only when no other line
         // references it — decided on the fstab as it is after the line is gone.
         const file = credentialsFileOf(o)
-        const fstabAfter = await fstabFile.readAbsentAsEmpty(fstabPath)
+        // The remove job throws when the fstab is there and cannot be read, as
+        // before; an absent file references no credentials file.
+        const fstabAfter = await fstabMounts.read(fstabPath)
+        if (fstabAfter.code === 'unreadable')
+          throw new ConfigFileUnreadableError(fstabAfter.path, fstabAfter.reason)
+        const fstabAfterText = fstabAfter.code === 'ok' ? fstabAfter.text : ''
         if (file) {
           updateProgress('Removing credentials file')
-          const kept = await removeCredentialsFileIfUnreferenced(credsDir, file, fstabAfter)
+          const kept = await removeCredentialsFileIfUnreferenced(credsDir, file, fstabAfterText)
           if (kept)
             resultWarnings.push(kept)
         }
@@ -1796,7 +1813,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
         // Only files of ANAS's own name pattern in ANAS's own directory.
         const hashed = credsFilePath(credsDir, mp)
         if (hashed !== file) {
-          const kept = await removeCredentialsFileIfUnreferenced(credsDir, hashed, fstabAfter)
+          const kept = await removeCredentialsFileIfUnreferenced(credsDir, hashed, fstabAfterText)
           if (kept)
             resultWarnings.push(kept)
         }
@@ -1863,9 +1880,14 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
     let stored: StoredProbeCredentials = {}
     if (parsed.data.mountpoint !== undefined && parsed.data.type === 'cifs' && !parsed.data.credentials) {
       const mp = parsed.data.mountpoint
-      const fstabText = await fstabFile.readAbsentAsEmpty(fstabPath)
-      const entry = getMount(fstabText, mp)
-      if (!entry || !isCifs(entry.fstype)) {
+      // The test throws when the fstab is there and cannot be read, as before;
+      // an absent file holds no line (the 404 below).
+      const fstabRead = await fstabMounts.read(fstabPath)
+      if (fstabRead.code === 'unreadable')
+        throw new ConfigFileUnreadableError(fstabRead.path, fstabRead.reason)
+      const fstabText = fstabRead.code === 'ok' ? fstabRead.text : ''
+      const entry = fstabMounts.getMount(fstabText, mp)
+      if (!entry || !fstabMounts.isCifs(entry.fstype)) {
         reply.code(404)
         return { error: { code: 'NOT_FOUND', message: `Mount '${mp}' is not a CIFS line in /etc/fstab — there are no stored credentials to test with` } }
       }
@@ -1878,7 +1900,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
       // over the file by mount.cifs' precedence. A line whose credential
       // tokens ANAS cannot read (an escaped separator, several files) is not
       // tested as something else.
-      const scan = cifsCredentialTokenScan(fstabText, mp)
+      const scan = fstabMounts.cifsCredentialTokenScan(fstabText, mp)
       if (entry.escapedSeparatorTokens?.length || (scan?.files ?? 0) > 1) {
         reply.code(400)
         return { error: { code: 'VALIDATION_ERROR', message: `The /etc/fstab line of '${mp}' has options ANAS cannot read the way mount.cifs does (an escaped ',' or '=', or more than one credentials file), so Test cannot tell which account the mount uses — fix the line on the node, or type the credentials to test them` } }
@@ -2058,7 +2080,7 @@ function busyWarnings(mountpoint: string, holders: Holder[], holdersUnknown: boo
  * control chars). Throws on failure.
  */
 async function doMount(executor: CommandExecutor, entry: MountEntry, mountpoint: string): Promise<void> {
-  const args = ['-c', '-t', entry.fstype, ...directMountOptionArgs(entry), '--', entry.spec]
+  const args = ['-c', '-t', entry.fstype, ...fstabMounts.directMountOptionArgs(entry), '--', entry.spec]
   const mp = normalizeMountpointPath(mountpoint)
   const r = await mountThroughOpenedDir(executor, mp, args)
   if (r.exitCode !== 0)
@@ -2258,7 +2280,7 @@ async function dirContents(path: string): Promise<
  */
 function sameLine(existing: MountEntry, merged: MountEntry): boolean {
   const asLine = { ...merged, options: { ...merged.options, common: { ...merged.options.common, nofail: existing.options.common.nofail } } }
-  return serializeMountLine(asLine) === serializeMountLine(existing)
+  return fstabMounts.serializeMountLine(asLine) === fstabMounts.serializeMountLine(existing)
 }
 
 /**
@@ -2312,7 +2334,7 @@ function mergeEntry(
       ? existing.options.passthrough
       : validatedExtraOptions(extraOptions, existing.options.passthrough),
   }
-  if (isNfs(existing.fstype)) {
+  if (fstabMounts.isNfs(existing.fstype)) {
     const nfs = { ...existing.options.nfs }
     applyOption(nfs, 'vers', input?.vers)
     applyOption(nfs, 'hard', input?.hard)
@@ -2329,7 +2351,7 @@ function mergeEntry(
     applySecOption(nfs, input?.sec, MountNfsSec.options)
     options.nfs = nfs
   }
-  if (isCifs(existing.fstype)) {
+  if (fstabMounts.isCifs(existing.fstype)) {
     const cifs = { ...existing.options.cifs }
     applyOption(cifs, 'vers', input?.vers)
     applyOption(cifs, 'domain', input?.domain)

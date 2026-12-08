@@ -1,10 +1,9 @@
 import type { CommandExecutor } from '../executor/types.js'
 import type { LvmPv, LvmVg } from '../parsers/lvm-report.js'
-import type { MdadmConfDoc } from '../parsers/mdadm-conf.js'
 import type { MdadmDetailExport } from '../parsers/mdadm-detail.js'
 import type { MdstatArray } from '../parsers/mdstat.js'
+import type { MdadmPin } from './mdadm-conf-owner.js'
 import { PoolName } from '@anas/shared'
-import { getArrays } from '../parsers/mdadm-conf.js'
 import { matchAhrArrayName, mdadmDetailExportArgs, parseMdadmDetailExport } from '../parsers/mdadm-detail.js'
 import { MDSTAT_CAT_ARGS, parseMdstat } from '../parsers/mdstat.js'
 import { isMdPvName, UNKNOWN_PV_NAME } from './ahr-cache-state.js'
@@ -145,9 +144,9 @@ export function canonicalMdUuid(uuid: string | null | undefined): string | null 
  * `/dev/md/<pool>-r<N>` (the form ANAS writes) or whose `name=` is
  * `<pool>-r<N>` (homehost-tolerant). Foreign ARRAY lines are never counted.
  */
-export function pinnedUuids(doc: MdadmConfDoc, pool: string): Set<string> {
+export function pinnedUuids(pins: MdadmPin[], pool: string): Set<string> {
   const out = new Set<string>()
-  for (const a of getArrays(doc)) {
+  for (const a of pins) {
     if (a.uuid === undefined)
       continue
     if (ahrArrayLinePool(a) === pool)
@@ -183,8 +182,8 @@ export interface UnreadHolder {
 }
 
 /**
- * The pure per-pool rule (ahr.r1 rows 6-13): given one md read, the parsed
- * conf and the LVM batch, which pool NAMES hold the unread arrays and why.
+ * The pure per-pool rule (ahr.r1 rows 6-13): given one md read, the owner's
+ * mdadm.conf pins and the LVM batch, which pool NAMES hold the unread arrays and why.
  * No executor, no reads. Candidates are the AHR evidence plus every VG that
  * is a well-formed {@link PoolName}; an empty map means nothing is unread or
  * no name explains an array (a stray). Each candidate is judged against ALL
@@ -192,7 +191,7 @@ export interface UnreadHolder {
  */
 export function unreadArrayHolders(
   md: { read: ReadMdArray[], unread: UnreadMdArray[] },
-  conf: MdadmConfDoc,
+  pins: MdadmPin[],
   vgs: LvmVg[],
   pvs: LvmPv[],
 ): Map<string, UnreadHolder> {
@@ -202,7 +201,7 @@ export function unreadArrayHolders(
   // What the readable arrays account for: the PV path LVM names for them —
   // the kernel name ONLY (GT-1: pvs reports `/dev/md127` for a band created
   // as /dev/md/<pool>-r1) — and their canonical UUIDs; AHR evidence is their
-  // names plus the conf's AHR-shaped ARRAY lines.
+  // names plus the AHR-shaped ARRAY pins the owner returned.
   const readPvNames = new Set<string>()
   const readUuids = new Set<string>()
   const ahrEvidence = new Set<string>()
@@ -215,8 +214,8 @@ export function unreadArrayHolders(
     if (named !== null)
       ahrEvidence.add(named.pool)
   }
-  for (const line of getArrays(conf)) {
-    const pool = ahrArrayLinePool(line)
+  for (const pin of pins) {
+    const pool = ahrArrayLinePool(pin)
     if (pool !== null)
       ahrEvidence.add(pool)
   }
@@ -255,8 +254,8 @@ export function unreadArrayHolders(
     // Row 9: a pin whose UUID no readable array has. A pin set fully
     // covered by the reads is not a hold; an unparseable pin UUID never
     // matches, so it holds — fail closed.
-    const pins = pinnedUuids(conf, pool)
-    if (pins.size > 0 && [...pins].some(u => !readUuids.has(u)))
+    const pinnedForPool = pinnedUuids(pins, pool)
+    if (pinnedForPool.size > 0 && [...pinnedForPool].some(u => !readUuids.has(u)))
       hold('pin')
   }
   return holders

@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { MockExecutor } from '../../executor/mock.js'
 import { readDashboardSection } from '../../routes/dashboard.js'
+import { ConfigFileUnreadableError } from '../config-file-owner.js'
 import { collectMountWarnings } from '../mounts.js'
 
 /**
@@ -59,6 +60,29 @@ describe('cr3.mounts INVENTED-STATE-H1/M10 — collectMountWarnings never answer
       exec.addFixture({ command: '/usr/bin/findmnt', args: ['--json'], result: { stdout: FINDMNT_FULL, stderr: '', exitCode: 0 } })
       // A directory where storage.cfg should be: EISDIR.
       await assert.rejects(collectMountWarnings(exec, { fstabPath: join(dir, 'fstab'), storagePath: dir }), /storage configuration/)
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('own.12d fold: with BOTH the fstab and storage.cfg unreadable the fstab\'s error still wins', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'anas-cr3-mw-'))
+    try {
+      const exec = new MockExecutor()
+      exec.addFixture({ command: '/usr/bin/findmnt', args: ['--json'], result: { stdout: FINDMNT_FULL, stderr: '', exitCode: 0 } })
+      // A directory at each path: EISDIR at both reads.
+      await mkdir(join(dir, 'fstab'))
+      await mkdir(join(dir, 'storage'))
+      await assert.rejects(
+        collectMountWarnings(exec, { fstabPath: join(dir, 'fstab'), storagePath: join(dir, 'storage') }),
+        (err: unknown) => {
+          assert.ok(err instanceof ConfigFileUnreadableError)
+          assert.equal(err.path, join(dir, 'fstab'))
+          assert.match(err.message, /fstab could not be read \(EISDIR\)\. Check the file, then try again\.$/)
+          return true
+        },
+      )
     }
     finally {
       await rm(dir, { recursive: true, force: true })

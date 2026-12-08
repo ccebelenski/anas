@@ -327,11 +327,32 @@ describe('destroyAhrPool (Epic 11 + AHR)', () => {
     const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath, intentDir })
 
     assert.equal(existsSync(join(intentDir, 't2.json')), false, 'the intent was cleared despite the refused unpin')
-    assert.deepEqual(result.mdadmConf, { code: 'backup-failed', backup: `${confPath}.bak`, reason: 'EISDIR' })
+    assert.deepEqual(result.mdadmConf, { pinsAsked: 1, change: { code: 'backup-failed', backup: `${confPath}.bak`, reason: 'EISDIR' } })
     assert.deepEqual(
       mdadmDestroyWarnings('t2', confPath, result.mdadmConf!),
       [`AHR pool 't2' is destroyed, but its ARRAY pins could not be removed from ${confPath} (Could not write the backup ${confPath}.bak of ${confPath} (EISDIR). Nothing was changed.) — remove the pool's ARRAY lines by hand, then run 'update-initramfs -u'`],
     )
+  })
+
+  // own.12g (defect, review of step D): a destroy with NO pins left asks the
+  // owner only to retire ANAS's monitor hook. When that write is refused, the
+  // warning must name the hook — not ARRAY pins the conf never held — and the
+  // progress line must say the same.
+  it('a refused hook-only removal (no pins left, a directory at <conf>.bak) names the monitor hook, not ARRAY pins', async () => {
+    await writeFile(fstabPath, FSTAB_SEED)
+    await writeFile(confPath, 'PROGRAM /usr/local/bin/anas-md-event\n')
+    await mkdir(`${confPath}.bak`)
+    const executor = fullStackExecutor()
+
+    const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
+
+    assert.deepEqual(result.mdadmConf, { pinsAsked: 0, change: { code: 'backup-failed', backup: `${confPath}.bak`, reason: 'EISDIR' } })
+    assert.deepEqual(
+      mdadmDestroyWarnings('t2', confPath, result.mdadmConf!),
+      [`AHR pool 't2' is destroyed, but ANAS could not remove its monitor hook line from ${confPath} (Could not write the backup ${confPath}.bak of ${confPath} (EISDIR). Nothing was changed.) — remove the line 'PROGRAM /usr/local/bin/anas-md-event' by hand, then run 'systemctl restart mdmonitor.service'`],
+    )
+    assert.ok(progress.includes('Removing the monitor hook from mdadm.conf'), 'the progress line names the hook')
+    assert.ok(!progress.includes('Unpinning arrays from mdadm.conf'), 'no ARRAY pins were left to unpin')
   })
 
   it('a failed update-initramfs after the unpin: the intent is cleared and the result carries the report', async () => {
@@ -346,10 +367,10 @@ describe('destroyAhrPool (Epic 11 + AHR)', () => {
     const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath, intentDir })
 
     assert.equal(existsSync(join(intentDir, 't2.json')), false, 'the intent was cleared despite the failed initramfs')
-    assert.equal(result.mdadmConf?.code, 'written')
-    if (result.mdadmConf?.code === 'written') {
-      assert.equal(result.mdadmConf.initramfs?.ok, false)
-      assert.equal(result.mdadmConf.initramfs?.message, 'boom')
+    assert.equal(result.mdadmConf?.change.code, 'written')
+    if (result.mdadmConf?.change.code === 'written') {
+      assert.equal(result.mdadmConf.change.initramfs?.ok, false)
+      assert.equal(result.mdadmConf.change.initramfs?.message, 'boom')
     }
     assert.deepEqual(
       mdadmDestroyWarnings('t2', confPath, result.mdadmConf!),
@@ -370,7 +391,7 @@ describe('destroyAhrPool (Epic 11 + AHR)', () => {
     const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath, intentDir })
 
     assert.equal(existsSync(join(intentDir, 't2.json')), false, 'the intent was cleared despite both failed reloads')
-    assert.equal(result.mdadmConf?.code, 'written', 'the pins and the hook DID move')
+    assert.equal(result.mdadmConf?.change.code, 'written', 'the pins and the hook DID move')
     assert.deepEqual(
       mdadmDestroyWarnings('t2', confPath, result.mdadmConf!),
       [
@@ -402,7 +423,7 @@ describe('destroyAhrPool (Epic 11 + AHR)', () => {
     try {
       const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath, intentDir })
       assert.equal(existsSync(join(intentDir, 't2.json')), false, 'the intent was cleared despite the unreadable conf')
-      assert.deepEqual(result.mdadmConf, { code: 'unreadable', path: confPath, reason: 'EACCES' })
+      assert.deepEqual(result.mdadmConf, { pinsAsked: 1, change: { code: 'unreadable', path: confPath, reason: 'EACCES' } })
       assert.ok(
         !executor.calls.some(c => c.command === '/usr/sbin/update-initramfs'),
         'a conf that could not be read pins nothing changed — no reload ran',
@@ -585,6 +606,33 @@ describe('destroyAhrPool (Epic 11 + AHR)', () => {
     // The foreign pin and the fstab were untouched.
     assert.equal(await readFile(confPath, 'utf8'), `ARRAY /dev/md/foreign metadata=1.2 UUID=${UUID_FOREIGN}\n`)
     assert.equal(await readFile(fstabPath, 'utf8'), '# empty\n')
+  })
+
+  // own.12d a: the retried destroy asks the owner even with nothing to unpin,
+  // so the retire rule still runs — the dead pool's monitor hook goes too.
+  it('a retried destroy with no pins left still retires ANAS\'s monitor hook', async () => {
+    await writeFile(fstabPath, '# empty\n')
+    await writeFile(confPath, `ARRAY /dev/md/foreign metadata=1.2 UUID=${UUID_FOREIGN}\nPROGRAM /usr/local/bin/anas-md-event\n`)
+    const executor = new MockExecutor()
+    executor.addFixture({ command: '/usr/bin/cat', args: ['/proc/mdstat'], result: { stdout: MDSTAT_EMPTY, stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: '/usr/bin/findmnt', args: ['--json', '--real'], result: { stdout: JSON.stringify({ filesystems: [] }), stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: '/usr/sbin/lvs', result: { stdout: report('lv', []), stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: '/usr/sbin/vgs', result: { stdout: report('vg', []), stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: '/usr/sbin/pvs', result: { stdout: report('pv', []), stderr: '', exitCode: 0 } })
+    addDiskReads(executor, T2_BY_ID, lsblkTree([
+      { kernel: 'sdc', parts: ['t2-d1-b1'] },
+      { kernel: 'sdd', parts: ['t2-d2-b1'] },
+    ], { blank: true }))
+    addBlankBlkid(executor)
+    executor.addFixture({ command: '/usr/sbin/mdadm', result: { stdout: '', stderr: 'Unrecognised md component device', exitCode: 1 } })
+    executor.addFixture({ command: '/usr/sbin/sgdisk', result: { stdout: '', stderr: '', exitCode: 0 } })
+    executor.addFixture({ command: '/usr/bin/systemctl', result: { stdout: '', stderr: '', exitCode: 0 } })
+
+    const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
+    assert.deepEqual(result, { destroyed: 't2', reload: { ok: true } })
+    assert.equal(await readFile(confPath, 'utf8'), `ARRAY /dev/md/foreign metadata=1.2 UUID=${UUID_FOREIGN}\n`, 'the hook retired, the foreign pin kept')
+    assert.ok(executor.calls.some(c => c.command === '/usr/bin/systemctl' && c.args.join(' ') === 'try-restart mdmonitor.service'), 'the monitor restart follows the retired hook')
+    assert.ok(!executor.calls.some(c => c.command === '/usr/sbin/update-initramfs'), 'no ARRAY line moved, so no initramfs refresh')
   })
 
   it('a pool-labelled empty slice with a STALE udev FSTYPE is judged like the retire path: blank-ours, zapped (cr.64c)', async () => {

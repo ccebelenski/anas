@@ -2,7 +2,7 @@ import type { NfsClient } from '@anas/shared'
 import type { CommandExecutor, ExecResult } from '../../executor/types.js'
 import assert from 'node:assert/strict'
 import { existsSync, writeFileSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
@@ -514,6 +514,21 @@ describe('the /etc/exports owner', () => {
       assert.ok((await readFile(exportsPath, 'utf8')).includes('/srv/b *(ro)'))
     })
 
+    // own.12d b: the restore write must not copy the text exportfs rejected
+    // over the recovery copy — the backup keeps the accepted bytes.
+    it('a restore leaves the backup holding the previous accepted bytes, never the rejected text', async () => {
+      const before = '/srv/a *(rw)\n'
+      await writeFile(exportsPath, before)
+      const run = recorder([OK, fails('/srv/b: bad option\n'), OK])
+      const result = await nfsExports.create(run.executor, exportsPath, { path: '/srv/b', clients: [client('*', ['ro'])] })
+      assert.equal(result.code, 'rejected')
+      if (result.code === 'rejected')
+        assert.equal(result.restore.code, 'restored')
+      const backup = await readFile(`${exportsPath}.bak`, 'utf8')
+      assert.equal(backup, before, 'the recovery copy still holds the accepted text')
+      assert.ok(!backup.includes('/srv/b'), 'the rejected text never reached the backup')
+    })
+
     it('a rejected change is rolled back byte-identically and the restored file is reloaded', async () => {
       const before = '# head\n/srv/a *(rw)\n'
       await writeFile(exportsPath, before)
@@ -645,6 +660,61 @@ describe('the /etc/exports owner', () => {
       assert.equal(result.restore.reload.ok, false)
       assert.match(result.restore.reload.message, /EAGAIN/)
       assert.equal(await readFile(exportsPath, 'utf8'), before, 'the file is restored')
+    })
+  })
+
+  describe('pathsOf, pathsIn and clientsText — the questions the lines feed', () => {
+    it('pathsOf is absent for a file that is not there, and unreadable for a directory at the path', async () => {
+      assert.deepEqual(await nfsExports.pathsOf(exportsPath), { code: 'absent' })
+      await mkdir(exportsPath)
+      const unreadable = await nfsExports.pathsOf(exportsPath)
+      assert.equal(unreadable.code, 'unreadable')
+      if (unreadable.code === 'unreadable')
+        assert.equal(unreadable.path, exportsPath)
+    })
+
+    it('pathsOf answers every LINE, so a path named on two lines appears twice', async () => {
+      await writeFile(exportsPath, '/srv/a *(rw)\n/srv/b 10.0.0.1(ro)\n/srv/a 10.0.0.2(rw)\n')
+      assert.deepEqual(await nfsExports.pathsOf(exportsPath), { code: 'ok', paths: ['/srv/a', '/srv/b', '/srv/a'] })
+    })
+
+    it('pathsIn reads held text the same way, without touching a file', () => {
+      assert.deepEqual(nfsExports.pathsIn('# comment\n/srv/a *(rw)\n/srv/a 10.0.0.9(ro)\n'), ['/srv/a', '/srv/a'])
+      assert.deepEqual(nfsExports.pathsIn(''), [])
+    })
+
+    it('clientsText spells a held item\'s clients as the file does, empty for no clients', () => {
+      assert.equal(nfsExports.clientsText([client('*', ['rw', 'sync']), client('10.0.0.1', [])]), '*(rw,sync) 10.0.0.1')
+      assert.equal(nfsExports.clientsText([]), '')
+    })
+  })
+
+  // own.12d c: the config writer's symlink rule is every file's rule.
+  describe('the symlink rule', () => {
+    it('edits a link to a file in another directory: the link stays a link, the target holds the new export', async () => {
+      const real = join(dir, 'real')
+      await mkdir(real)
+      const target = join(real, 'exports')
+      await writeFile(target, '/srv/a *(rw)\n')
+      await symlink(target, exportsPath)
+      const result = await nfsExports.create(recorder().executor, exportsPath, { path: '/srv/b', clients: [client('*', ['ro'])] })
+      assert.equal(result.code, 'written')
+      assert.equal((await lstat(exportsPath)).isSymbolicLink(), true, 'the link was not replaced by a regular file')
+      assert.equal(await readFile(target, 'utf8'), '/srv/a *(rw)\n/srv/b *(ro)\n', 'the target was edited')
+      assert.equal(existsSync(`${exportsPath}.bak`), false, 'the backup sits beside the target, not beside the link')
+      assert.equal(await readFile(`${target}.bak`, 'utf8'), '/srv/a *(rw)\n', 'the recovery copy is the target\'s')
+    })
+
+    it('a dangling link is never written, and the answer names the link', async () => {
+      const real = join(dir, 'real')
+      await mkdir(real)
+      const target = join(real, 'missing')
+      await symlink(target, exportsPath)
+      const result = await nfsExports.create(recorder().executor, exportsPath, { path: '/srv/b', clients: [client('*', ['ro'])] })
+      assert.equal(result.code, 'write-failed')
+      if (result.code === 'write-failed')
+        assert.ok(result.reason.includes(exportsPath), `the reason names the link (got ${result.reason})`)
+      assert.equal(existsSync(target), false, 'nothing appeared at the link target')
     })
   })
 })

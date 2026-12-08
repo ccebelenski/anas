@@ -90,4 +90,23 @@ describe('ahr.ro — GET /ahr and GET /mounts carry ahrConfUnreadable', () => {
     const body = res.json() as { ahrConfUnreadable?: unknown }
     assert.equal(body.ahrConfUnreadable, undefined)
   })
+
+  // own.12d e: the DETAIL carries the same fact the list does.
+  it('GET /mounts/:mountpoint: directory at the conf path → the detail carries the field', async () => {
+    await writeFile(join(dir, 'fstab'), '10.0.0.1:/export /mnt/x nfs defaults 0 0\n')
+    await mkdir(conf)
+    const res = await server!.inject({ method: 'GET', url: `/v1/mounts/${encodeURIComponent('/mnt/x')}`, headers: IDENTITY_HEADERS })
+    assert.equal(res.statusCode, 200, res.body)
+    const body = res.json() as { data: { mountpoint: string, ahrConfUnreadable?: { path: string, reason: string } } }
+    assert.equal(body.data.mountpoint, '/mnt/x')
+    assert.deepEqual(body.data.ahrConfUnreadable, { path: conf, reason: 'EISDIR' })
+  })
+
+  it('GET /mounts/:mountpoint: absent conf → no field', async () => {
+    await writeFile(join(dir, 'fstab'), '10.0.0.1:/export /mnt/x nfs defaults 0 0\n')
+    const res = await server!.inject({ method: 'GET', url: `/v1/mounts/${encodeURIComponent('/mnt/x')}`, headers: IDENTITY_HEADERS })
+    assert.equal(res.statusCode, 200, res.body)
+    const body = res.json() as { data: { ahrConfUnreadable?: unknown } }
+    assert.equal(body.data.ahrConfUnreadable, undefined)
+  })
 })

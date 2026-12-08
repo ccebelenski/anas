@@ -6,10 +6,10 @@ import { constants } from 'node:fs'
 import { lstat, open, readdir, rmdir, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { ProdExecutor } from './executor/prod.js'
-import { recyclePurgeTargets } from './parsers/smb-conf.js'
 import { ConfigFileUnreadableError } from './services/config-file-owner.js'
 import { probeSharePath } from './services/share-path.js'
 import { smbConfFile } from './services/smb-conf-file.js'
+import { smbShares } from './services/smb-conf-owner.js'
 
 /**
  * Recycle-bin PURGE RUNNER (smbsvc.2) — the entrypoint the static
@@ -332,7 +332,7 @@ export async function runRecyclePurge(opts: RecyclePurgeOptions = {}): Promise<R
   }
   const text = read.text
 
-  for (const target of recyclePurgeTargets(text)) {
+  for (const target of smbShares.recycleTargets(text)) {
     if (target.days === null) {
       log(`anas-recycle: share=${target.share} skipped (no purge age — marker absent, \`never\`, or not a policy value)`)
       result.skipped++

@@ -14,7 +14,6 @@ import { AddVdevRequest, AttachDiskRequest, CreatePoolRequest, DestroyPoolQuery,
 import { CommandTimeoutError } from '../executor/deadline.js'
 import { parseByIdToKernel, parseByIdToKernelFull, parseDiskByIdListing, wholeDiskKernel } from '../parsers/disk-by-id.js'
 import { parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
-import { hasMount } from '../parsers/fstab.js'
 import { PVE_STORAGE_CFG } from '../parsers/pve-storage.js'
 import { parsePoolMountpoints } from '../parsers/zfs-list.js'
 import { parseZpoolFeature, parseZpoolGet } from '../parsers/zpool-get.js'
@@ -27,6 +26,7 @@ import { ahrSliceLabelOwner, classifyPartitionWithReason } from '../services/ahr
 import { enrichBusyError } from '../services/busy-diagnosis.js'
 import { DiskIdentityCache } from '../services/disk-identity-cache.js'
 import { fstabFile } from '../services/fstab-file.js'
+import { fstabMounts } from '../services/fstab-owner.js'
 import { createIscsiClaimCache, heldByLun, heldByLunRefusal, LIO_UNREADABLE_KEY, lioUnreadableAdvisory } from '../services/iscsi-held.js'
 import { mountTargetGate, normalizeMountpointPath, swapStageGate } from '../services/mounts.js'
 import { BLKID_AMBIVALENT, BLKID_FOUND, BLKID_NOTHING, blkidContentSignatures, blkidPartEntryName, LSBLK_NONE_FOUND, parsePartitionProbe, PART_BY_ID_RE, PARTITION_PROBE_ARGS } from '../services/partition-device.js'
@@ -1265,7 +1265,7 @@ export async function poolRoutes(
           ? { status: 409, code: 'CONFLICT', message: `'${mp}' is already a mountpoint${pickTail}` }
           : null
       },
-      async (_object, reads) => hasMount(await poolReads.fstab(reads), mp)
+      async (_object, reads) => fstabMounts.hasMount(await poolReads.fstab(reads), mp)
         ? { status: 409, code: 'CONFLICT', message: `'${mp}' is already claimed in fstab${pickTail}` }
         : null,
       async (_object, reads) => {

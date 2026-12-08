@@ -85,6 +85,15 @@ describe('config-writer', () => {
     assert.deepEqual(names, ['smb.conf'], 'only the file itself was left behind')
   })
 
+  it('backup: false writes without touching the existing recovery copy (own.12d b)', async () => {
+    await writeFile(file, 'ORIGINAL\n')
+    await editConfig(file, () => 'REJECTED\n')
+    assert.equal(await readFile(`${file}.bak`, 'utf8'), 'ORIGINAL\n', 'the first write backed up the accepted text')
+    await editConfig(file, () => 'RESTORED\n', { backup: false })
+    assert.equal(await readFile(file, 'utf8'), 'RESTORED\n', 'the file was written')
+    assert.equal(await readFile(`${file}.bak`, 'utf8'), 'ORIGINAL\n', 'the recovery copy keeps the accepted text')
+  })
+
   it('returns false for a no-op and true after a write (own.5 d)', async () => {
     await writeFile(file, 'SAME\n')
     assert.equal(await editConfig(file, cur => cur), false, 'a no-op says it wrote nothing')

@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { MockExecutor } from '../../executor/mock.js'
 import { parsePvsReport, parseVgsReport, PVS_ARGS, VGS_ARGS } from '../../parsers/lvm-report.js'
-import { parseMdadmConfDoc } from '../../parsers/mdadm-conf.js'
+import { getArrays, parseMdadmConfDoc } from '../../parsers/mdadm-conf.js'
 import { mdadmDetailExportArgs, mdadmExamineExportArgs } from '../../parsers/mdadm-detail.js'
 import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
 import {
@@ -79,9 +79,10 @@ describe('pinnedUuids', () => {
       `ARRAY /dev/md/data metadata=1.2 UUID=cccccccc:cccccccc:cccccccc:cccccccc`,
       '',
     ].join('\n'))
-    assert.deepEqual(pinnedUuids(doc, 'media'), new Set([OURS, 'bbbbbbbb:bbbbbbbb:bbbbbbbb:bbbbbbbb']))
-    assert.deepEqual([...pinnedUuids(doc, 'mediax')], [FOREIGN])
-    assert.equal(pinnedUuids(doc, 'data').size, 0, '`data` is not an AHR name')
+    const pins = getArrays(doc)
+    assert.deepEqual(pinnedUuids(pins, 'media'), new Set([OURS, 'bbbbbbbb:bbbbbbbb:bbbbbbbb:bbbbbbbb']))
+    assert.deepEqual([...pinnedUuids(pins, 'mediax')], [FOREIGN])
+    assert.equal(pinnedUuids(pins, 'data').size, 0, '`data` is not an AHR name')
   })
 })
 

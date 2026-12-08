@@ -1,9 +1,9 @@
 import type { MountChange } from './fstab-owner.js'
-import { mountAlreadyInFstab } from '../parsers/fstab.js'
 import { GuardRefusalError, revisionChangedRefusal } from '../safety/guard.js'
 import { duplicateKeyRefusal } from './config-duplicates.js'
 import { ConfigFileUnreadableError } from './config-file-owner.js'
 import { ConfigBackupError, ConfigConflictError } from './config-writer.js'
+import { fstabMounts } from './fstab-owner.js'
 
 /**
  * The /etc/fstab OWNER speaks facts (`services/fstab-owner.ts`: a code, the
@@ -54,7 +54,7 @@ export function mountChangeError(result: MountChange, subject: MountChangeSubjec
     case 'unchanged':
       return null
     case 'exists':
-      return new Error(mountAlreadyInFstab(subject.mountpoint))
+      return new Error(fstabMounts.mountAlreadyInFstab(subject.mountpoint))
     case 'absent':
       return new Error(`Mount '${subject.mountpoint}' is not in /etc/fstab`)
     case 'duplicated':

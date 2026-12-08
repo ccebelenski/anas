@@ -2,7 +2,7 @@ import type { LvmLv, LvmPv } from '../../parsers/lvm-report.js'
 import type { CachePartInfo } from '../ahr-cache-state.js'
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { parseMdadmConfDoc } from '../../parsers/mdadm-conf.js'
+import { getArrays, parseMdadmConfDoc } from '../../parsers/mdadm-conf.js'
 import { buildAhrCacheState } from '../ahr-cache-state.js'
 import { poolBandCount } from '../ahr-identity.js'
 
@@ -17,7 +17,7 @@ import { poolBandCount } from '../ahr-identity.js'
  *  - A missing row is never the cache beside a PV ANAS did not label, nor
  *    beside a cache slice that is still there.
  */
-const PINS_TWO = parseMdadmConfDoc('ARRAY /dev/md/tank-r1 metadata=1.2 UUID=aaaaaaaa:aaaaaaaa:aaaaaaaa:aaaaaaaa\nARRAY /dev/md/tank-r2 metadata=1.2 UUID=bbbbbbbb:bbbbbbbb:bbbbbbbb:bbbbbbbb\n')
+const PINS_TWO = getArrays(parseMdadmConfDoc('ARRAY /dev/md/tank-r1 metadata=1.2 UUID=aaaaaaaa:aaaaaaaa:aaaaaaaa:aaaaaaaa\nARRAY /dev/md/tank-r2 metadata=1.2 UUID=bbbbbbbb:bbbbbbbb:bbbbbbbb:bbbbbbbb\n'))
 const LV: LvmLv = { name: 'tank-vol', vgName: 'tank', attr: 'Cwi---C-p-', sizeBytes: 1, cacheMode: null, cachePolicy: 'smq', cacheReadHits: null, cacheReadMisses: null, cacheUsedBlocks: null, cacheTotalBlocks: null, cacheDirtyBlocks: null }
 const pv = (name: string): LvmPv => ({ name, vgName: 'tank', sizeBytes: 100, freeBytes: 0, devSizeBytes: 100 })
 const disk = (name: string) => ({ name, size: 200, model: null, serial: null })
@@ -32,7 +32,7 @@ describe('the band rule — cr3 review2 2 and 3', () => {
   it('poolBandCount: the larger of arrays seen and arrays pinned; unknown when the conf could not be read', () => {
     assert.equal(poolBandCount('tank', 1, PINS_TWO), 2)
     assert.equal(poolBandCount('tank', 3, PINS_TWO), 3)
-    assert.equal(poolBandCount('tank', 1, parseMdadmConfDoc('')), 1)
+    assert.equal(poolBandCount('tank', 1, getArrays(parseMdadmConfDoc(''))), 1)
     assert.equal(poolBandCount('tank', 1, null), null)
   })
 

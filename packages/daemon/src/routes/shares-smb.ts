@@ -2,14 +2,12 @@ import type { ShareAccessGrantRequest, ShareAccessGrantResult, SmbConnection, Sm
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import type { CommandExecutor } from '../executor/types.js'
 import type { JobContext, JobQueue } from '../jobs/queue.js'
-import type { SelfServiceKeys, SmbSection } from '../parsers/smb-conf.js'
 import type { ConfirmStore } from '../safety/confirm.js'
 import type { GuardPass, GuardSpec, ObjectView, Refusal } from '../safety/guard.js'
 import type { AccessObject, AccessService, GrantShare } from '../services/access.js'
 import type { SharePathDoor } from '../services/share-path.js'
-import type { Decision, GlobalChange, ShareChange } from '../services/smb-conf-owner.js'
+import type { Decision, GlobalChange, SelfServiceKeys, ShareChange, SmbSection } from '../services/smb-conf-owner.js'
 import { CreateSmbShareRequest, isSmbSharePath, ShareName, SMB_SHARE_PATH_MSG, UpdateSmbGlobalConfigRequest, UpdateSmbShareRequest } from '@anas/shared'
-import { addMissingGrantParams, addShare, customVfsRefusal, getShare, hasCustomVfsObjects, parseSmbConf, quotedValidUsersEditRefused, quotedValidUsersMessage, smbOtherConfiguration, smbSection, smbSectionKey, smbSectionNameTakenMessage, smbSectionNoPathMessage, updateGlobal, updateShare } from '../parsers/smb-conf.js'
 import { parseSmbStatusJson, parseSmbStatusText } from '../parsers/smbstatus.js'
 import { guardCheck, guardConfirm, guarded, GuardRefusalError, reverify, revisionChangedRefusal, sendRefusal, smbShareClaim } from '../safety/guard.js'
 import { createAccessService, SET_ACCESS_PRESENTATION_ONLY, signedAccessRequest } from '../services/access.js'
@@ -162,8 +160,8 @@ export async function smbShareRoutes(
   // One spec per verb, both doors: the route answers a refusal in the request,
   // the job re-reads smb.conf and refuses again before it writes — item 1
   // (vanished share) included. The reads never return null: what the name
-  // addresses lives in the per-verb existence gate, which asks `smbSection`
-  // once (own.5 c) — PUT answers 404 when the stanza is gone and when a
+  // addresses lives in the per-verb existence gate, which asks the owner's
+  // `section` once (own.5 c) — PUT answers 404 when the stanza is gone and when a
   // pathless section cannot be edited into a share; DELETE answers 404 when
   // there is no managed stanza to remove.
   //
@@ -185,7 +183,7 @@ export async function smbShareRoutes(
    */
   const shareMissingRefusal = (section: Exclude<SmbSection, { code: 'share' }>, name: string): Refusal =>
     section.code === 'no-path'
-      ? ({ status: 404, code: 'NOT_FOUND', message: smbSectionNoPathMessage(section.name) })
+      ? ({ status: 404, code: 'NOT_FOUND', message: smbShares.noPathMessage(section.name) })
       : shareNotFound(name)
 
   /** How every message of this file names a share object (the view's own `what`). */
@@ -226,7 +224,7 @@ export async function smbShareRoutes(
 
   /** The quoted-account-list refusal, one shape for the gate and the job's last-moment check. */
   const quotedListRefusal = (name: string): Refusal =>
-    ({ status: 400, code: 'VALIDATION_ERROR', message: quotedValidUsersMessage(name) })
+    ({ status: 400, code: 'VALIDATION_ERROR', message: smbShares.quotedListMessage(name) })
 
   function smbUpdateGuardSpec(name: string, movedPath?: string, validUsers?: readonly string[]): GuardSpec<SmbShareObject> {
     return {
@@ -240,7 +238,7 @@ export async function smbShareRoutes(
       },
       gates: [
         async (o) => {
-          const section = smbSection(o.text, name)
+          const section = smbShares.section(o.text, name)
           return section.code === 'share' ? null : shareMissingRefusal(section, name)
         },
         // own.5 c (operator decision 2026-11-26): a `valid users` written with
@@ -248,11 +246,11 @@ export async function smbShareRoutes(
         // silently change whom the list admits. The same status and code as
         // the custom-`vfs objects` refusal: both say "ANAS does not edit this
         // part of the stanza". No confirm rides past it.
-        async o => (quotedValidUsersEditRefused(o.text, name, validUsers) ? quotedListRefusal(name) : null),
+        async o => (smbShares.quotedListRefused(o.text, name, validUsers) ? quotedListRefusal(name) : null),
         // An edit that MOVES the path re-asks the claim on the new one; the
         // stanza's own path sent back unchanged is no move (cr3.shares L6).
         ...(movedPath !== undefined
-          ? [async (o: SmbShareObject) => (getShare(o.text, name)?.path === movedPath ? null : sharePathRefusal(movedPath, 'smb-path'))]
+          ? [async (o: SmbShareObject) => (smbShares.share(o.text, name)?.path === movedPath ? null : sharePathRefusal(movedPath, 'smb-path'))]
           : []),
       ],
       locks: async () => [smbShareClaim(name)],
@@ -273,7 +271,7 @@ export async function smbShareRoutes(
         revision: smbBoundRevision(name),
       },
       gates: [async (o) => {
-        const section = smbSection(o.text, name)
+        const section = smbShares.section(o.text, name)
         return section.code === 'share' ? null : shareMissingRefusal(section, name)
       }],
       locks: async () => [smbShareClaim(name)],
@@ -292,7 +290,7 @@ export async function smbShareRoutes(
    */
   const slotTakenRefusal = (section: SmbSection, name: string): Refusal =>
     section.code === 'no-path'
-      ? ({ status: 409, code: 'CONFLICT', message: smbSectionNameTakenMessage(section.name) })
+      ? ({ status: 409, code: 'CONFLICT', message: smbShares.nameTakenMessage(section.name) })
       : shareExists(name)
 
   function smbCreateGuardSpec(name: string, path: string): GuardSpec<SmbShareObject> {
@@ -305,7 +303,7 @@ export async function smbShareRoutes(
       // written. The job's transform carries the last-moment backstop.
       object: smbShareView(name),
       gates: [async (o) => {
-        const section = smbSection(o.text, name)
+        const section = smbShares.section(o.text, name)
         return section.code === 'absent' ? null : slotTakenRefusal(section, name)
       }, sharePathGate(path)],
       locks: async () => [smbShareClaim(name)],
@@ -441,7 +439,7 @@ export async function smbShareRoutes(
     const keyed = (byService: Record<string, SmbConnection[]>): Map<string, SmbConnection[]> => {
       const out = new Map<string, SmbConnection[]>()
       for (const [service, conns] of Object.entries(byService)) {
-        const key = smbSectionKey(service)
+        const key = smbShares.sectionKey(service)
         out.set(key, [...(out.get(key) ?? []), ...conns])
       }
       return out
@@ -469,7 +467,7 @@ export async function smbShareRoutes(
   /** Live connections for a given share, or null when smbstatus could not be read. */
   async function connectionsFor(shareName: string): Promise<SmbConnection[] | null> {
     const byShare = await connectionsByShare()
-    return byShare === null ? null : byShare.get(smbSectionKey(shareName)) ?? []
+    return byShare === null ? null : byShare.get(smbShares.sectionKey(shareName)) ?? []
   }
 
   /** Every live connection across all shares, or null when unreadable. */
@@ -540,10 +538,10 @@ export async function smbShareRoutes(
     if (!touchesSelfService(req))
       return false
     if (enablingSelfService(req)) {
-      const share = getShare(await smbConfText(), name)
-      if (share && hasCustomVfsObjects(share)) {
+      const share = smbShares.share(await smbConfText(), name)
+      if (share && smbShares.hasCustomVfsObjects(share)) {
         reply.code(400)
-        reply.send({ error: { code: 'VALIDATION_ERROR', message: customVfsRefusal(name) } })
+        reply.send({ error: { code: 'VALIDATION_ERROR', message: smbShares.customVfsRefusal(name) } })
         return true
       }
     }
@@ -640,7 +638,7 @@ export async function smbShareRoutes(
     // a missing path is a stale definition, a path that does not answer is a
     // hung mount under the share (cr.35: through the executor, never a stat
     // on the event loop). Each share gets its own verdict.
-    const parsed = parseSmbConf(text).shares
+    const parsed = smbShares.sharesIn(text)
     // cr3.shares L6: a path with a Samba `%` macro names no one directory —
     // never probed, no path state (unknown), never "missing".
     const [checked, byShare] = await Promise.all([
@@ -652,7 +650,7 @@ export async function smbShareRoutes(
     const shares = parsed.map(share => ({
       ...share,
       ...(isSambaTemplatedPath(share.path) ? {} : sharePathFields(checked.probes.get(share.path)!)),
-      activeConnections: byShare === null ? null : (byShare.get(smbSectionKey(share.name)) ?? []).length,
+      activeConnections: byShare === null ? null : (byShare.get(smbShares.sectionKey(share.name)) ?? []).length,
       // cr3.shares (review): a name ANAS cannot address is listed, not managed.
       ...(ShareName.safeParse(share.name).success ? {} : { unmanagedName: true }),
     }))
@@ -662,7 +660,7 @@ export async function smbShareRoutes(
     // files are not opened.
     return {
       data: shares,
-      otherConfiguration: { file: smbConfPath, entries: smbOtherConfiguration(text) },
+      otherConfiguration: { file: smbConfPath, entries: smbShares.otherConfiguration(text) },
     }
   })
 
@@ -670,7 +668,7 @@ export async function smbShareRoutes(
   // Registered before the `:name` route; Fastify prioritises static paths anyway.
   server.get('/shares/smb/global', async () => {
     const text = await smbConfText()
-    return { data: parseSmbConf(text).global }
+    return { data: smbShares.global(text) }
   })
 
   // --- PUT /shares/smb/global — update [global] -----------------------------
@@ -697,7 +695,7 @@ export async function smbShareRoutes(
     if ('refusal' in pre)
       return sendRefusal(reply, pre.refusal)
     let confirmed = false
-    if (bindingChanges(parseSmbConf(pre.object.text).global, req)) {
+    if (bindingChanges(smbShares.global(pre.object.text), req)) {
       const conns = await allConnections()
       if (conns === null || conns.length > 0) {
         // The confirm signs every field the edit writes, values included
@@ -723,7 +721,7 @@ export async function smbShareRoutes(
       // gate again — clients that connected while the job waited (or a
       // smbstatus that no longer answers) refuse it rather than drop them.
       guarded(spec, pre, async (o, ctx) => {
-        if (!confirmed && bindingChanges(parseSmbConf(o.text).global, req)) {
+        if (!confirmed && bindingChanges(smbShares.global(o.text), req)) {
           const conns = await allConnections()
           if (conns === null || conns.length > 0) {
             throw new GuardRefusalError({
@@ -742,7 +740,7 @@ export async function smbShareRoutes(
         const result = await smbShares.replaceGlobal<Refusal>(
           executor,
           smbConfPath,
-          current => ({ text: updateGlobal(current, req) }),
+          current => ({ text: smbShares.updateGlobal(current, req) }),
           { ifRevision: ctx.bound.revision },
         )
         const failed = settleChange(result, { verb: 'global', name: 'global', grant: false, confirmed: ctx.bound.confirmed === true })
@@ -767,7 +765,7 @@ export async function smbShareRoutes(
     const name = nameParsed.data
 
     const text = await smbConfText()
-    const section = smbSection(text, name)
+    const section = smbShares.section(text, name)
     if (section.code !== 'share') {
       reply.code(404)
       return { error: { code: 'NOT_FOUND', message: shareMissingRefusal(section, name).message } }
@@ -800,7 +798,7 @@ export async function smbShareRoutes(
       reply.send({ error: { code: 'VALIDATION_ERROR', message: `Invalid share name: ${nameParsed.error.issues[0]?.message}` } })
       return null
     }
-    const section = smbSection(await smbConfText(), nameParsed.data)
+    const section = smbShares.section(await smbConfText(), nameParsed.data)
     if (section.code !== 'share') {
       reply.code(404)
       reply.send({ error: { code: 'NOT_FOUND', message: shareMissingRefusal(section, nameParsed.data).message } })
@@ -889,7 +887,7 @@ export async function smbShareRoutes(
         const { change: result, warnings } = await applySelfServiceAndEdit(
           req.path,
           req,
-          (current, keys) => ({ text: addShare(current, req, keys) }),
+          (current, keys) => ({ text: smbShares.addShare(current, req, keys) }),
           edit => smbShares.create(executor, smbConfPath, req.name, edit),
         )
         const failed = settleChange(result, { verb: 'create', name: req.name, grant: req.grantAccess !== undefined, confirmed: ctx.bound.confirmed === true })
@@ -953,7 +951,7 @@ export async function smbShareRoutes(
     // stanza's own path sent back (the panel always sends it) is no move, and
     // is kept verbatim whatever it holds (cr3.shares L6, review). A path that
     // DOES move must be exactly what Samba serves.
-    const pathMoves = req.path !== undefined && req.path !== getShare(text, name)?.path
+    const pathMoves = req.path !== undefined && req.path !== smbShares.share(text, name)?.path
     if (pathMoves && !isSmbSharePath(req.path!)) {
       reply.code(400)
       return { error: { code: 'VALIDATION_ERROR', message: `Invalid update share request: ${SMB_SHARE_PATH_MSG}` } }
@@ -963,7 +961,7 @@ export async function smbShareRoutes(
 
     // The self-service fast path (smbsvc.1) judges the EFFECTIVE path — the
     // moved one when the edit carries it, the stanza's own path otherwise.
-    const currentShare = getShare(text, name)
+    const currentShare = smbShares.share(text, name)
     if (currentShare && await refuseSelfService(name, req.path ?? currentShare.path, req, reply))
       return reply
 
@@ -972,7 +970,7 @@ export async function smbShareRoutes(
     // the job applies, and the stanza's revision is bound to the share's own
     // door, so the before/after the job compares are the ones predicted here.
     let grantBinding: BoundGrant | null = null
-    if (req.grantAccess && currentShare && editRunsGrant(req.grantAccess, currentShare, getShare(updateShare(text, name, req), name))) {
+    if (req.grantAccess && currentShare && editRunsGrant(req.grantAccess, currentShare, smbShares.share(smbShares.updateShare(text, name, req), name))) {
       const gate = await bindGrant(req.path ?? currentShare.path, {
         validUsers: req.validUsers ?? currentShare.validUsers,
         guestOk: req.guestOk ?? currentShare.guestOk,
@@ -999,7 +997,7 @@ export async function smbShareRoutes(
           await reverify(grantBinding.spec, grantBinding.pass.bound)
         // access.1: the stanza BEFORE the edit, so the grant runs only when
         // something it answers to actually changed.
-        const before = req.grantAccess ? getShare(await smbConfText(), name) : null
+        const before = req.grantAccess ? smbShares.share(await smbConfText(), name) : null
         // The owner's sequence (own.10): the bound revision and "is there a
         // managed share" are re-checked under the writer's lock — gone since
         // the reverify read answers `absent` with the 404 sentence, a section
@@ -1007,21 +1005,21 @@ export async function smbShareRoutes(
         // and the caller's edit runs only after those checks.
         const { change: result, warnings } = await applySelfServiceAndEdit(
           // The effective path AGAIN, resolved in the job from fresh state.
-          req.path ?? getShare(await smbConfText(), name)?.path ?? '',
+          req.path ?? smbShares.share(await smbConfText(), name)?.path ?? '',
           req,
           (current, keys) => {
             // The quoted-list gate's last-moment twin: a list hand-quoted
             // after the job's recheck is refused here, on the text about to
             // be rewritten, never overwritten by the request's list.
-            if (quotedValidUsersEditRefused(current, name, req.validUsers))
+            if (smbShares.quotedListRefused(current, name, req.validUsers))
               return { refuse: quotedListRefusal(name) }
-            const next = updateShare(current, name, req, keys)
+            const next = smbShares.updateShare(current, name, req, keys)
             // live proof 0.4.3 F2, re-proof RF1: an edit that runs a grant
             // also writes `inherit acls`, `create mask` and `directory mask`,
             // each only when the stanza does not set it under any spelling
             // (an operator's value stands).
-            return { text: editRunsGrant(req.grantAccess, getShare(current, name), getShare(next, name))
-              ? addMissingGrantParams(next, name)
+            return { text: editRunsGrant(req.grantAccess, smbShares.share(current, name), smbShares.share(next, name))
+              ? smbShares.addMissingGrantParams(next, name)
               : next }
           },
           edit => smbShares.replace(executor, smbConfPath, name, edit, { ifRevision: bound.revision }),
@@ -1067,14 +1065,14 @@ export async function smbShareRoutes(
 
     // Story cr.43: the gate answers the 404 at the route; the job re-runs it
     // under the share's lock, so removing a share that vanished while the job
-    // waited fails NOT_FOUND instead of reporting success. (The gate asks
-    // `smbSection`, own.5 c: a section with no path is unmanaged, nothing to
+    // waited fails NOT_FOUND instead of reporting success. (The gate asks the
+    // owner's `section`, own.5 c: a section with no path is unmanaged, nothing to
     // remove, and says so in its own sentence.)
     const spec = smbRemoveGuardSpec(name)
     const pre = await guardCheck(spec)
     if ('refusal' in pre)
       return sendRefusal(reply, pre.refusal)
-    const share = getShare(pre.object.text, name)
+    const share = smbShares.share(pre.object.text, name)
     if (!share)
       return sendRefusal(reply, shareNotFound(name)) // the gate passed; TS narrowing
 

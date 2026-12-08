@@ -11,7 +11,7 @@ import { sameConfigPath } from '@anas/shared'
 import { MockExecutor } from '../../executor/mock.js'
 import { parseFindmnt } from '../../parsers/findmnt.js'
 import { disableMount } from '../../parsers/fstab.js'
-import { parseMdadmConfDoc } from '../../parsers/mdadm-conf.js'
+import { getArrays, parseMdadmConfDoc } from '../../parsers/mdadm-conf.js'
 import { parsePveMountPaths } from '../../parsers/pve-storage.js'
 import { liveAtTarget } from '../mount-match.js'
 import {
@@ -234,7 +234,7 @@ describe('ahrPinnedSpecs — AHR pool LV specs from the ANAS-managed mdadm.conf'
   ].join('\n')
 
   it('derives one `/dev/<pool>/<pool>-vol` spec per pinned pool (band-collapsed)', () => {
-    const specs = ahrPinnedSpecs(parseMdadmConfDoc(conf))
+    const specs = ahrPinnedSpecs(getArrays(parseMdadmConfDoc(conf)))
     assert.ok(specs.has('/dev/tank/tank-vol'))
     assert.ok(specs.has('/dev/media/media-vol'))
     assert.equal(specs.size, 2) // tank-r1 + tank-r2 collapse to one pool
@@ -242,15 +242,15 @@ describe('ahrPinnedSpecs — AHR pool LV specs from the ANAS-managed mdadm.conf'
 
   it('ignores foreign / non-AHR-named ARRAY lines and an empty conf', () => {
     const foreign = 'ARRAY /dev/md/backup metadata=1.2 UUID=99999999:88888888:77777777:66666666\n'
-    assert.equal(ahrPinnedSpecs(parseMdadmConfDoc(foreign)).size, 0)
-    assert.equal(ahrPinnedSpecs(parseMdadmConfDoc('')).size, 0)
+    assert.equal(ahrPinnedSpecs(getArrays(parseMdadmConfDoc(foreign))).size, 0)
+    assert.equal(ahrPinnedSpecs(getArrays(parseMdadmConfDoc(''))).size, 0)
   })
 
   it('asks the owner\'s ONE derivation: the device wins over a disagreeing name=', () => {
     // R-12: the Mounts rule used to read `name=` first, so this line protected
     // 'pond' while AHR called the same array 'tank'. One derivation now.
     const doc = parseMdadmConfDoc('ARRAY /dev/md/tank-r1 metadata=1.2 UUID=aaaaaaaa:bbbbbbbb:cccccccc:dddddddd name=pond-r1\n')
-    assert.deepEqual([...ahrPinnedSpecs(doc)], ['/dev/tank/tank-vol'])
+    assert.deepEqual([...ahrPinnedSpecs(getArrays(doc))], ['/dev/tank/tank-vol'])
   })
 })
 
@@ -259,7 +259,7 @@ describe('buildBaseInventory — AHR pool persistence (ahrManaged) tagging', () 
     'ARRAY /dev/md/tank-r1 metadata=1.2 UUID=aaaaaaaa:bbbbbbbb:cccccccc:dddddddd',
     '',
   ].join('\n')
-  const ahrSpecs = ahrPinnedSpecs(parseMdadmConfDoc(mdadmConf))
+  const ahrSpecs = ahrPinnedSpecs(getArrays(parseMdadmConfDoc(mdadmConf)))
   // A pinned pool with a CUSTOM mountpoint, plus a non-AHR LVM mount whose spec
   // merely LOOKS like the `/dev/<vg>/<vg>-vol` shape but is NOT pinned.
   const fstab = [

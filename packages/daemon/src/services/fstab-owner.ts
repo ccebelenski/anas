@@ -2,11 +2,14 @@ import type { MountEntry } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import type { ReloadReport } from './service-reload.js'
 import { sameConfigPath } from '@anas/shared'
-import { addMountOption, addNewMount, disableMount, enableMount, hasExactLine, mountLines, parseFstab, removeExactLine, removeExactMountLine, removeMount, removeMountLinesBySpec, replaceExactLine, replaceMount } from '../parsers/fstab.js'
-import { backupPath, ConfigBackupError, ConfigConflictError, editConfig, sha256, writeFileAtomic } from './config-writer.js'
+import { addMount, addMountOption, addNewMount, ANAS_MARKER, carriesAutomount, carriesInlineSecret, cifsAuthToken, cifsCredentialTokenScan, directMountOptionArgs, disableMount, enableMount, getMount, hasExactLine, hasExactMountLine, hasMount, isCifs, isNfs, linesFor, mountAlreadyInFstab, mountLine, mountLines, mountOptionTokens, parseFstab, referencesPath, removeExactLine, removeExactMountLine, removeMount, removeMountLinesBySpec, replaceExactLine, replaceMount, serializeMountLine } from '../parsers/fstab.js'
+import { backupPath, backupPathFor, ConfigBackupError, ConfigConflictError, editConfig, sha256, writableConfPath, writeFileAtomic } from './config-writer.js'
 import { withFileLock } from './file-lock.js'
 import { fstabFile } from './fstab-file.js'
 import { runReload, SYSTEMCTL } from './service-reload.js'
+
+/** Types a consumer's answers and inputs carry, re-exported so no consumer imports the parser for a type (own.12 c). */
+export type { CifsCredentialTokens } from '../parsers/fstab.js'
 
 export type { ReloadReport } from './service-reload.js'
 
@@ -66,6 +69,17 @@ export type MountsList
 /** One mountpoint, by path. */
 export type MountGet
   = | { code: 'ok', item: MountItem }
+    | { code: 'absent' }
+    | { code: 'unreadable', path: string, reason: string }
+
+/**
+ * A whole-file read: the text and every entry line in it (file order, a
+ * mountpoint on several lines once per line); absent; or there and unreadable.
+ * Distinct from {@link list}, which is one item per MOUNTPOINT: the readers
+ * that need EVERY line ask this. Never throws.
+ */
+export type FstabRead
+  = | { code: 'ok', text: string, entries: MountEntry[] }
     | { code: 'absent' }
     | { code: 'unreadable', path: string, reason: string }
 
@@ -340,6 +354,24 @@ async function edit<R>(
   }
 }
 
+/** Read `path` once: its text and every entry line in it; absent; or there and unreadable. Never throws. */
+async function read(path: string): Promise<FstabRead> {
+  const r = await fstabFile.read(path)
+  if (r.code !== 'ok')
+    return r
+  return { code: 'ok', text: r.text, entries: parseFstab(r.text) }
+}
+
+/**
+ * The exact line a mount is DISPLAYED from: the first entry line for
+ * `mountpoint` that is not a `#` comment line (a legacy `#ANAS ` line is a
+ * comment to every other reader of this file), or undefined. Built on the ONE
+ * mountpoint scan, so it never derives a second time.
+ */
+function displayLine(text: string, mountpoint: string): string | undefined {
+  return mountLines(text, mountpoint).find(found => !found.raw.startsWith('#'))?.raw
+}
+
 /** Every mountpoint in the file, one item per mountpoint, in file order. */
 async function list(path: string): Promise<MountsList> {
   const read = await fstabFile.read(path)
@@ -532,15 +564,21 @@ function withTokens(text: string, mountpoint: string, tokens: string[]): string 
 
 /**
  * Clear an inline secret out of the config writer's backup of the file
- * (`<path>.bak`, the file as it was before the last edit). When the backup
- * still holds the line's old bytes or one of `secrets`, the old line is
- * replaced by `newRaw` (or dropped when null) through the writer's own atomic
- * helper; every other byte of the backup stays. The backup is the writer's
- * copy of this file, so the scrub holds the writer's own per-file lock.
+ * (beside the file's WRITE TARGET, the file as it was before the last edit).
+ * When the backup still holds the line's old bytes or one of `secrets`, the
+ * old line is replaced by `newRaw` (or dropped when null) through the writer's
+ * own atomic helper; every other byte of the backup stays. The backup is the
+ * writer's copy of this file, so the scrub holds the writer's own per-file
+ * lock — the same write target, resolved by the one symlink rule.
  */
 async function scrubBackup(path: string, oldRaw: string, newRaw: string | null, secrets: readonly string[]): Promise<ScrubResult> {
-  const bak = backupPath(path)
-  return withFileLock(path, async (): Promise<ScrubResult> => {
+  // The backup and the lock are the WRITE TARGET's (the shared symlink rule):
+  // a linked fstab's copy lives beside the file the writer edits.
+  const target = await writableConfPath(path)
+  if (target.code !== 'writable')
+    return { code: 'still-holds', reason: `${path} could not be resolved to its write target (${target.reason})` }
+  const bak = backupPath(target.path)
+  return withFileLock(target.path, async (): Promise<ScrubResult> => {
     const read = await fstabFile.read(bak)
     if (read.code === 'absent')
       return { code: 'no-backup' }
@@ -565,16 +603,67 @@ async function scrubBackup(path: string, oldRaw: string, newRaw: string | null, 
 /**
  * The /etc/fstab operations. Every one takes the file's path (the owner is not
  * yet bound to it: a later step binds every owner at once).
+ *
+ * The text questions and edits are reached here, not by importing the parser
+ * (own.12 c): a name that only forwards is the parser function itself. The
+ * entry helpers take a returned `MountEntry`; the text questions take text a
+ * guard or this owner handed out.
  */
-export const fstabMounts: {
-  list: (path: string) => Promise<MountsList>
-  get: (path: string, mountpoint: string) => Promise<MountGet>
-  create: (executor: CommandExecutor, path: string, entry: MountEntry, opts?: ChangeOptions) => Promise<MountChange>
-  replace: (executor: CommandExecutor, path: string, mountpoint: string, entry: MountEntry, opts?: ChangeOptions) => Promise<MountChange>
-  enable: (executor: CommandExecutor, path: string, mountpoint: string, opts?: ChangeOptions) => Promise<MountChange>
-  disable: (executor: CommandExecutor, path: string, mountpoint: string, opts?: ChangeOptions) => Promise<MountChange>
-  remove: (executor: CommandExecutor, path: string, target: RemoveTarget, opts?: ChangeOptions) => Promise<MountChange>
-  addOptions: (executor: CommandExecutor, path: string, mountpoint: string, tokens: string[], opts?: ChangeOptions) => Promise<MountChange>
-  edit: <R>(executor: CommandExecutor, path: string, decide: (current: string) => FstabDecision<R>, opts?: { onStep?: (step: ChangeStep) => void }) => Promise<FstabEdit<R>>
-  scrubBackup: (path: string, oldRaw: string, newRaw: string | null, secrets: readonly string[]) => Promise<ScrubResult>
-} = { list, get, create, replace, enable, disable, remove, addOptions, edit, scrubBackup }
+export const fstabMounts = {
+  /** Read the whole file: its text and every entry line; absent; or unreadable. */
+  read,
+  list,
+  get,
+  /** Every entry line in this text, in file order (a mountpoint on several lines once per line). */
+  entries: parseFstab,
+  /** The entry for this mountpoint (the first line that names it), or undefined. */
+  getMount,
+  /** Is this mountpoint present in the text as an entry line? */
+  hasMount,
+  /** The first entry line for this mountpoint (raw text, entry, disabled flag), or undefined. */
+  mountLine,
+  /** Every 1-based line number the mountpoint is on — a disabled line counts too. */
+  linesFor,
+  /** The exact line a mount is DISPLAYED from: the first non-comment entry line for the mountpoint. */
+  displayLine,
+  /** Where a CIFS line's credential tokens sit, and which spellings mount.cifs does not honour. */
+  cifsCredentialTokenScan,
+  /** Does this text carry a live or parked automount on the mountpoint's line? */
+  carriesAutomount,
+  /** Does this text still reference the path (a credentials file another line names)? */
+  referencesPath,
+  /** Does this text hold an ACTIVE entry line whose serialized form is exactly `entry`'s? */
+  hasExactMountLine,
+  /** Is this an NFS fstype? */
+  isNfs,
+  /** Is this a CIFS fstype (`cifs`, `smb3`)? */
+  isCifs,
+  /** The `-o` argv fragment for a direct mount, or nothing when every token is userspace-only. */
+  directMountOptionArgs,
+  /** The option string for a direct mount of an entry. */
+  mountOptionTokens,
+  /** Does the entry carry a secret on its line? */
+  carriesInlineSecret,
+  /** The auth token a CIFS entry's option list carries (file, else lifted username, else `guest`). */
+  cifsAuthToken,
+  /** The canonical serialized line for an entry. */
+  serializeMountLine,
+  /** The `#ANAS ` legacy disable marker. */
+  ANAS_MARKER,
+  /** The sentence for a mountpoint that already has a line. */
+  mountAlreadyInFstab,
+  /** Append a new entry line, keeping every other byte. */
+  addMount,
+  /** Remove the mountpoint's line, keeping every other byte. */
+  removeMount,
+  create,
+  replace,
+  enable,
+  disable,
+  remove,
+  addOptions,
+  edit,
+  scrubBackup,
+  /** Where the writer's recovery copy for an edit of this path lives (the symlink rule's target). */
+  backupPathFor,
+}

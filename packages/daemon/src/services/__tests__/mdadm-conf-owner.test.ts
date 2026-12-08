@@ -184,6 +184,32 @@ describe('the /etc/mdadm/mdadm.conf owner', () => {
       assert.equal(await readFile(conf, 'utf8'), STOCK)
     })
 
+    // own.12d a: a retried destroy whose pins are already gone still applies
+    // the retire rule — ANAS's hook must not be left behind by an empty list.
+    it('with NO UUIDs still retires ANAS\'s hook when no AHR pin is left', async () => {
+      await writeFile(conf, `${STOCK}${HOOK}\n`)
+      const run = recorder()
+      const result = await mdadmConf.unpin(run.executor, conf, [])
+      assert.equal(result.code, 'written')
+      if (result.code === 'written') {
+        assert.equal(result.arrays, 0)
+        assert.equal(result.program, 'retired')
+        assert.equal(result.initramfs, null, 'no ARRAY line moved, so no initramfs refresh')
+        assert.equal(result.monitor?.ok, true, 'the monitor restarts for the retired hook')
+      }
+      assert.deepEqual(argv(run), [RESTART])
+      assert.equal(await readFile(conf, 'utf8'), STOCK)
+    })
+
+    it('with no UUIDs and nothing to retire is unchanged: no write, no backup, no command', async () => {
+      await writeFile(conf, STOCK)
+      const run = recorder()
+      assert.deepEqual(await mdadmConf.unpin(run.executor, conf, []), { code: 'unchanged' })
+      assert.deepEqual(run.calls, [])
+      assert.equal(await readFile(conf, 'utf8'), STOCK)
+      assert.equal(existsSync(`${conf}.bak`), false, 'an edit that changes no byte takes no backup')
+    })
+
     it('removes EVERY line carrying the UUID: two duplicated pins count as two, one initramfs', async () => {
       const text = `ARRAY /dev/md/tank-r1 metadata=1.2 UUID=${P1.uuid}\nARRAY /dev/md/tank-r1 metadata=1.2 UUID=${P1.uuid}\nARRAY /dev/md/tank-r2 metadata=1.2 UUID=${P2.uuid}\n${HOOK}\n`
       await writeFile(conf, text)
@@ -561,15 +587,16 @@ describe('the /etc/mdadm/mdadm.conf owner', () => {
       assert.deepEqual(steps, ['writing', 'refreshing-initramfs', 'restarting-monitor'])
     })
 
-    it('read answers the document, absent, or unreadable — never throws', async () => {
+    it('read answers the text, its pins and its PROGRAM line, absent, or unreadable — never throws', async () => {
       const absent = await mdadmConf.read(conf)
       assert.deepEqual(absent, { code: 'absent' })
       await writeFile(conf, STOCK)
       const ok = await mdadmConf.read(conf)
       assert.equal(ok.code, 'ok')
       if (ok.code === 'ok') {
-        assert.equal(ok.text, STOCK, 'the text comes with the document, from the ONE read')
-        assert.equal(ok.doc.length, STOCK.split('\n').length)
+        assert.equal(ok.text, STOCK, 'the text comes with the facts, from the ONE read')
+        assert.deepEqual(ok.pins, [{ device: '/dev/md0', uuid: '11111111:22222222:33333333:44444444', name: 'oldbox:0' }])
+        assert.equal(ok.program, undefined, 'no PROGRAM line in the stock conf')
       }
       await rm(conf)
       await mkdir(conf)
@@ -577,6 +604,21 @@ describe('the /etc/mdadm/mdadm.conf owner', () => {
       assert.equal(bad.code, 'unreadable')
       if (bad.code === 'unreadable')
         assert.equal(bad.path, conf)
+    })
+
+    it('read names ANAS\'s hook, a foreign PROGRAM line, and none for a commented one', async () => {
+      await writeFile(conf, `${STOCK}${HOOK}\n`)
+      const ours = await mdadmConf.read(conf)
+      assert.equal(ours.code === 'ok' ? ours.program : null, '/usr/local/bin/anas-md-event')
+
+      await writeFile(conf, `${STOCK}PROGRAM /usr/sbin/foreign-monitor\n`)
+      const foreign = await mdadmConf.read(conf)
+      assert.equal(foreign.code === 'ok' ? foreign.program : null, '/usr/sbin/foreign-monitor')
+
+      await writeFile(conf, `${STOCK}# ${HOOK}\n`)
+      const commented = await mdadmConf.read(conf)
+      assert.equal(commented.code === 'ok' ? commented.program : null, undefined, 'a commented PROGRAM line is not a hook')
+      assert.equal(commented.code === 'ok' ? commented.pins.length : null, 1, 'the pins are still read beside it')
     })
   })
 })

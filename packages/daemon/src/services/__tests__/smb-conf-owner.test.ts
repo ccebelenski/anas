@@ -1,7 +1,7 @@
 import type { CommandExecutor, ExecResult } from '../../executor/types.js'
 import assert from 'node:assert/strict'
 import { existsSync, writeFileSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
@@ -660,6 +660,37 @@ describe('the smb.conf owner', () => {
       if (result.code === 'written')
         assert.equal(result.reload.ok, false)
       assert.ok((await readFile(confPath, 'utf8')).includes('comment = anas'), 'the written text STAYS')
+    })
+  })
+
+  // own.12d c: the config writer's symlink rule is every file's rule.
+  describe('the symlink rule', () => {
+    it('edits a link to a file in another directory: the link stays a link, the target holds the new stanza', async () => {
+      const real = join(dir, 'real')
+      await mkdir(real)
+      const target = join(real, 'smb.conf')
+      await writeFile(target, CONF)
+      await symlink(target, confPath)
+      const result = await smbShares.create(recorder().executor, confPath, 'photos', addPhotos)
+      assert.equal(result.code, 'written')
+      assert.equal((await lstat(confPath)).isSymbolicLink(), true, 'the link was not replaced by a regular file')
+      assert.ok((await readFile(target, 'utf8')).includes('[photos]'), 'the target was edited')
+      assert.equal(existsSync(`${confPath}.bak`), false, 'the backup sits beside the target, not beside the link')
+      assert.equal(await readFile(`${target}.bak`, 'utf8'), CONF, 'the recovery copy is the target\'s')
+      assert.deepEqual(await tmpFiles(dir), [])
+    })
+
+    it('a dangling link is never written, and the answer names the link', async () => {
+      const real = join(dir, 'real')
+      await mkdir(real)
+      const target = join(real, 'missing')
+      await symlink(target, confPath)
+      const result = await smbShares.create(recorder().executor, confPath, 'photos', addPhotos)
+      assert.equal(result.code, 'write-failed')
+      if (result.code === 'write-failed')
+        assert.ok(result.reason.includes(confPath), `the reason names the link (got ${result.reason})`)
+      assert.equal(existsSync(target), false, 'nothing appeared at the link target')
+      assert.deepEqual(await tmpFiles(dir), [])
     })
   })
 })

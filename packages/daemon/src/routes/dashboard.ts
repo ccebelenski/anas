@@ -35,9 +35,7 @@ import { abandonedChildren, CommandTimeoutError, formatBudget } from '../executo
 import { WatchedExecutor } from '../executor/watch.js'
 import { computeArcTelemetry, parseArcstats } from '../parsers/arcstats.js'
 import { leafDiskId, parseDiskByIdListing } from '../parsers/disk-by-id.js'
-import { parseExports } from '../parsers/exports.js'
 import { computeNetTelemetry, parseProcNetDev } from '../parsers/net-dev.js'
-import { parseSmbConf } from '../parsers/smb-conf.js'
 import { nodeToIoStats, parseZpoolIostat } from '../parsers/zpool-iostat.js'
 import { execZpool, parseZpoolList, unmanagedPoolName, zfsUnavailableReason, zpoolListUnreadable } from '../parsers/zpool-list.js'
 import { readZpoolStatusAnswer } from '../parsers/zpool-status.js'
@@ -48,14 +46,14 @@ import { buildAhrCapacityWarnings, collectAhrPoolBriefs, collectAhrWarnings } fr
 import { collectBackupWarnings } from '../services/backup-units.js'
 import { collectCloudWarnings } from '../services/cloud-units.js'
 import { ConfigFileUnreadableError } from '../services/config-file-owner.js'
-import { exportsFile } from '../services/exports-file.js'
+import { nfsExports } from '../services/exports-owner.js'
 import { collectIscsiWarnings } from '../services/iscsi-warnings.js'
 import { mdadmConf } from '../services/mdadm-conf-owner.js'
 import { collectMountWarnings } from '../services/mounts.js'
 import { buildReplicationWarnings, deriveTaskStatus, driftUnreadTasks, readAllTasksChecked } from '../services/replication-units.js'
 import { restoreJobsOf } from '../services/restore-mark.js'
 import { checkSharePaths, isSambaTemplatedPath, notMountedSentence } from '../services/share-path.js'
-import { smbConfFile } from '../services/smb-conf-file.js'
+import { smbShares } from '../services/smb-conf-owner.js'
 import { collectScheduleWarnings } from '../services/snapshot-schedule-units.js'
 import { collectDiskInventory } from './disks.js'
 
@@ -393,7 +391,7 @@ export async function dashboardRoutes(
   async function collectShareStatus(exec: CommandExecutor, incomplete: (reason: string) => void): Promise<{ brief: ShareStatusBrief, warnings: DashboardWarning[] }> {
     // cr3: a config that could not be read is a null count and an incomplete
     // section, never "0 shares" (a missing file is the honest 0: the owner
-    // answers '' for absent and throws for everything else).
+    // answers `absent` for it).
     const brief: ShareStatusBrief = { smbCount: null, nfsCount: null }
     const warnings: DashboardWarning[] = []
     // cr5.sp: the mount facts are read once per section read; when they could
@@ -406,11 +404,17 @@ export async function dashboardRoutes(
       incomplete(`whether share paths are on their storage could not be checked (${what})`)
     }
     try {
-      const smbShares = parseSmbConf(await smbConfFile.readAbsentAsEmpty(smbConfPath)).shares
-      brief.smbCount = smbShares.length
+      // The owner's three answers: absent reads as no shares, a file that is
+      // there and cannot be read keeps the section's incomplete card by
+      // throwing the same error the owner's reason fills.
+      const listed = await smbShares.sharesOf(smbConfPath)
+      if (listed.code === 'unreadable')
+        throw new ConfigFileUnreadableError(listed.path, listed.reason)
+      const smbShareList = listed.code === 'ok' ? listed.shares : []
+      brief.smbCount = smbShareList.length
       // cr3.shares L6 / review shares 12: a path with a Samba `%` macro names
       // no one directory — never probed, and never a false "missing path" card.
-      const checked = smbShares.filter(s => !isSambaTemplatedPath(s.path))
+      const checked = smbShareList.filter(s => !isSambaTemplatedPath(s.path))
       const { probes, mountFactsUnreadable } = await checkSharePaths(exec, fstabPath, checked.map(s => s.path))
       for (const share of checked)
         warnings.push(...sharePathWarnings('smb', share.name, share.path, probes.get(share.path)!))
@@ -422,11 +426,16 @@ export async function dashboardRoutes(
       incomplete(`${smbConfPath} or its share paths could not be read (${why})`)
     }
     try {
-      const exports = parseExports(await exportsFile.readAbsentAsEmpty(exportsPath))
-      brief.nfsCount = exports.length
-      const { probes, mountFactsUnreadable } = await checkSharePaths(exec, fstabPath, exports.map(e => e.path))
-      for (const exp of exports)
-        warnings.push(...sharePathWarnings('nfs', exp.path, exp.path, probes.get(exp.path)!))
+      const read = await nfsExports.pathsOf(exportsPath)
+      // The file owner's readAbsentAsEmpty threw on a file that exists but
+      // cannot be read; keep the incomplete card by throwing the same error.
+      if (read.code === 'unreadable')
+        throw new ConfigFileUnreadableError(read.path, read.reason)
+      const exportPaths = read.code === 'ok' ? read.paths : []
+      brief.nfsCount = exportPaths.length
+      const { probes, mountFactsUnreadable } = await checkSharePaths(exec, fstabPath, exportPaths)
+      for (const expPath of exportPaths)
+        warnings.push(...sharePathWarnings('nfs', expPath, expPath, probes.get(expPath)!))
       noteFactsUnreadable(mountFactsUnreadable)
     }
     catch (err: unknown) {

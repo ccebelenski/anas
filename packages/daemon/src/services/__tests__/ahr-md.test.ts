@@ -7,7 +7,7 @@ import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { MockExecutor } from '../../executor/mock.js'
 import { parsePvsReport, parseVgsReport } from '../../parsers/lvm-report.js'
-import { parseMdadmConfDoc } from '../../parsers/mdadm-conf.js'
+import { getArrays, parseMdadmConfDoc } from '../../parsers/mdadm-conf.js'
 import { mdadmDetailExportArgs, parseMdadmDetailExport } from '../../parsers/mdadm-detail.js'
 import { MDSTAT_CAT_ARGS, parseMdstat } from '../../parsers/mdstat.js'
 import { AhrTopologyUnreadableError, readMdArrays, readMdstat, unreadArrayHolders } from '../ahr-md.js'
@@ -175,7 +175,7 @@ const AHR0_WORLD = { read: AHR0_READ, unread: [] as UnreadMdArray[], conf: NO_CO
 /** The rule's four positional arguments, with `over` replacing world facts. */
 function world(over: Partial<typeof AHR0_WORLD>) {
   const w = { ...AHR0_WORLD, ...over }
-  return [{ read: w.read, unread: w.unread }, w.conf, w.vgs, w.pvs] as const
+  return [{ read: w.read, unread: w.unread }, getArrays(w.conf), w.vgs, w.pvs] as const
 }
 
 describe('unreadArrayHolders — rows 6-13, the per-pool hold rule', () => {

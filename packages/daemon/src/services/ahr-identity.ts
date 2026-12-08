@@ -1,9 +1,9 @@
 import type { AhrExpansionIntent, AhrPool } from '@anas/shared'
 import type { CommandExecutor, ExecResult } from '../executor/types.js'
 import type { LvmPv, LvmVg } from '../parsers/lvm-report.js'
-import type { MdadmConfDoc } from '../parsers/mdadm-conf.js'
 import type { MdadmDetailExport } from '../parsers/mdadm-detail.js'
 import type { MdstatArray } from '../parsers/mdstat.js'
+import type { MdadmPin } from './mdadm-conf-owner.js'
 import { PoolName } from '@anas/shared'
 import { parsePvsReport, parseVgsReport, PVS_ARGS, VGS_ARGS } from '../parsers/lvm-report.js'
 import { matchAhrArrayName, mdadmExamineExportArgs, parseMdadmDetailExport } from '../parsers/mdadm-detail.js'
@@ -65,34 +65,6 @@ const BLKID = '/usr/sbin/blkid'
 /** Labels only — the occupancy check needs nothing else from the tree. */
 const LSBLK_LABEL_ARGS = ['-J', '-o', 'NAME,PARTLABEL']
 
-/** Read + parse mdadm.conf, fail-closed: unreadable reads as "no pins". */
-export async function readMdadmConfDoc(path?: string): Promise<MdadmConfDoc> {
-  const read = await mdadmConf.read(mdadmFile.resolvedPath({ explicit: path }))
-  return read.code === 'ok' ? read.doc : []
-}
-
-/** The strict conf read's outcome — see {@link readMdadmConfDocStrict}. */
-export interface StrictMdadmConfRead {
-  /** The parsed conf, or null when an EXISTING conf could not be read. */
-  doc: MdadmConfDoc | null
-  /** Why `doc` is null — the unreadable answer's reason, kept so a caller can quote it. */
-  failure: unknown
-}
-
-/**
- * Read + parse mdadm.conf STRICTLY (cr3 review2 2): null when it exists but
- * cannot be read; an ABSENT conf is honestly no pins. For the questions where
- * "no pins" is not the safe answer — how many bands a pool has, and whether a
- * pool the read could not see may vanish (ahr.r1 row 5). The rejection is
- * returned rather than thrown away: the row-5 sentence quotes it.
- */
-export async function readMdadmConfDocStrict(path?: string): Promise<StrictMdadmConfRead> {
-  const read = await mdadmConf.read(mdadmFile.resolvedPath({ explicit: path }))
-  if (read.code === 'unreadable')
-    return { doc: null, failure: new Error(read.reason) }
-  return { doc: read.code === 'ok' ? read.doc : [], failure: null }
-}
-
 /**
  * THE band count of a pool for the band rule (cr3 review2 2): an `[unknown]`
  * PV is the CACHE's only when every band already has its own named md PV, and
@@ -101,15 +73,18 @@ export async function readMdadmConfDocStrict(path?: string): Promise<StrictMdadm
  * arrays seen and the arrays the pool's pins in mdadm.conf name; `null`
  * (unknown) when the conf could not be read.
  */
-export function poolBandCount(pool: string, arraysSeen: number, confDoc: MdadmConfDoc | null): number | null {
-  if (confDoc === null)
+export function poolBandCount(pool: string, arraysSeen: number, pins: MdadmPin[] | null): number | null {
+  if (pins === null)
     return null
-  return Math.max(arraysSeen, pinnedUuids(confDoc, pool).size)
+  return Math.max(arraysSeen, pinnedUuids(pins, pool).size)
 }
 
-/** {@link poolBandCount} with its own strict conf read. */
+/** {@link poolBandCount} with its own conf read through the owner: an unreadable conf is unknown (null), an absent one is no pins. */
 export async function readPoolBandCount(pool: string, arraysSeen: number, mdadmConfPath?: string): Promise<number | null> {
-  return poolBandCount(pool, arraysSeen, (await readMdadmConfDocStrict(mdadmConfPath)).doc)
+  const read = await mdadmConf.read(mdadmFile.resolvedPath({ explicit: mdadmConfPath }))
+  if (read.code === 'unreadable')
+    return null
+  return poolBandCount(pool, arraysSeen, read.code === 'ok' ? read.pins : [])
 }
 
 /** The facts the ownership rule reads about one live `<pool>-r<N>`-named array. */
@@ -246,7 +221,10 @@ export async function readAhrPoolIdentity(
   pool: string,
   opts: PoolIdentityOptions = {},
 ): Promise<AhrPoolIdentity> {
-  const pinned = pinnedUuids(await readMdadmConfDoc(opts.mdadmConfPath), pool)
+  const conf = await mdadmConf.read(mdadmFile.resolvedPath({ explicit: opts.mdadmConfPath }))
+  // An absent or unreadable conf reads as no pins here: that only makes
+  // ownership STRICTER (a pool then has to be claimed by its VG), never loose.
+  const pinned = pinnedUuids(conf.code === 'ok' ? conf.pins : [], pool)
   const named = (await readNamedMdArrays(executor, opts.mdstatText)).filter(a => a.pool === pool)
   const pvsRes = await executor.exec(PVS, PVS_ARGS)
   const pvNames = pvsRes.exitCode === 0 ? poolPvNames(parsePvsReport(pvsRes.stdout), pool) : new Set<string>()
@@ -790,7 +768,7 @@ export async function ahrNameOccupancy(
   if (confRead.code === 'unreadable') {
     reasons.push('mdadm.conf is not readable — the name cannot be confirmed free')
   }
-  else if (confRead.code === 'ok' && pinnedUuids(confRead.doc, name).size > 0) {
+  else if (confRead.code === 'ok' && pinnedUuids(confRead.pins, name).size > 0) {
     reasons.push(`mdadm.conf already pins arrays named '${name}-r<N>'`)
   }
   const lsblk = await executor.exec(LSBLK, LSBLK_LABEL_ARGS)

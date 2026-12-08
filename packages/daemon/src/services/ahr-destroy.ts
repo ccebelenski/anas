@@ -3,12 +3,12 @@ import type { CommandExecutor } from '../executor/types.js'
 import type { FindmntNode } from '../parsers/findmnt.js'
 import type { ByIdMap } from '../parsers/lsblk.js'
 import type { PoolLines } from './ahr-fstab.js'
+import type { MdadmUnpinReport } from './ahr-mdadm-conf.js'
 import type { LsblkIndex, PartInfo } from './ahr-topology.js'
 import type { RemoveTarget } from './fstab-owner.js'
 import type { MdadmChange } from './mdadm-conf-owner.js'
 import { parseByIdToKernel, parseDiskByIdListing } from '../parsers/disk-by-id.js'
 import { effectiveMountAt, parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
-import { hasExactMountLine, parseFstab } from '../parsers/fstab.js'
 import { lvIsCacheTarget, LVS_ARGS, parseLvsReport, parsePvsReport, parseVgsReport, PVS_ARGS, VGS_ARGS } from '../parsers/lvm-report.js'
 import { isMdPvName, matchCachePartitionLabel, UNKNOWN_PV_NAME } from './ahr-cache-state.js'
 import { uncacheAhrLv } from './ahr-cache.js'
@@ -16,9 +16,9 @@ import { LVM_MIXED_BLOCK_ARGS, run } from './ahr-exec.js'
 import { ahrPoolLines, foreignPoolLineSentence, isAhrSnapshotsLine, resolveDeviceNode } from './ahr-fstab.js'
 import { ahrSliceLabelOwner, classifyPartition, classifyRetiredPartition, mayZapRetiredDisk, readAhrPoolIdentity, requireOwnedVgPvs, retiredDiskKeptSentence } from './ahr-identity.js'
 import { clearIntent } from './ahr-intent.js'
-import { mdadmChangeNeedsReport, mdadmProgress } from './ahr-mdadm-conf.js'
+import { mdadmChangeNeedsReport, mdadmProgress, mdadmUnpinWritingLine } from './ahr-mdadm-conf.js'
 import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS, dmName, indexLsblk, isLsblkTree, stripSubvolSuffix } from './ahr-topology.js'
-import { fstabFile } from './fstab-file.js'
+import { ConfigFileUnreadableError } from './config-file-owner.js'
 import { fstabMounts } from './fstab-owner.js'
 import { mdadmFile } from './mdadm-conf-file.js'
 import { mdadmConf } from './mdadm-conf-owner.js'
@@ -160,11 +160,13 @@ export interface AhrDestroyResult {
   /**
    * The mdadm.conf unpin's fact, present only when it needs saying (own.11):
    * a write that wrote nothing, or a written change whose initramfs/monitor
-   * reload failed. The route turns it into the completed job's warnings; a
-   * clean unpin leaves this absent so the ordinary teardown reports exactly
+   * reload failed — the owner's change plus how many ARRAY pins the destroy
+   * asked it to remove. The route turns it into the completed job's warnings
+   * (the count names what a refusal left behind, own.12g); a clean unpin
+   * leaves this absent so the ordinary teardown reports exactly
    * `{ destroyed, reload }`. The destroy is DONE either way.
    */
-  mdadmConf?: MdadmChange
+  mdadmConf?: MdadmUnpinReport
   /** Member partitions the label sweep zeroed — no array named them. */
   sweptPartitions?: string[]
   /** Detached member disks the sweep zapped (they carried only this pool). */
@@ -496,7 +498,12 @@ export async function destroyAhrPool(
   // before anything changed.
   // The failed create's rollback (cr3 AHR-CORE-H1) removes ONLY the lines it
   // wrote — never "every line at the path", which took another pool's line.
-  const fstabText = await fstabFile.readAbsentAsEmpty(opts.fstabPath)
+  // An unreadable fstab throws here, before anything changed; an absent one
+  // configures no lines.
+  const fstabRead = await fstabMounts.read(opts.fstabPath)
+  if (fstabRead.code === 'unreadable')
+    throw new ConfigFileUnreadableError(fstabRead.path, fstabRead.reason)
+  const fstabText = fstabRead.code === 'ok' ? fstabRead.text : ''
   // cr3 review2 7 / operator ruling 2026-11-28: destroy asks ALL the pool's
   // lines, found by DEVICE IDENTITY — a line is the pool's when its device IS
   // the pool's volume (ANAS's spelling, or a `UUID=` / `LABEL=` / `ID=` line or
@@ -509,7 +516,7 @@ export async function destroyAhrPool(
   // one that cannot be resolved could be either, and is refused here — at the
   // pool's mountpoint or at its @snapshots mountpoint — all before the first
   // unmount. This is the one question that resolves every block-device line.
-  const entries = parseFstab(fstabText)
+  const entries = fstabRead.code === 'ok' ? fstabRead.entries : []
   const replaced = pool.fstabEntriesWritten !== undefined
   const lines: PoolLines = replaced ? { own: [], snapshots: [], unresolved: [], volume: 'not-asked' } : await ahrPoolLines(executor, fstabText, name)
   const ownSpecs = new Set(lines.own.map(e => e.spec))
@@ -537,7 +544,7 @@ export async function destroyAhrPool(
     ? entries.filter(e => unresolvedSpecs.has(e.spec) && (e.mountpoint === mountpoint || e.mountpoint === ahrSnapshotsMountpoint(name)))
     : []
   const writtenLines = (pool.fstabEntriesWritten ?? [])
-    .filter(e => hasExactMountLine(fstabText, e))
+    .filter(e => fstabMounts.hasExactMountLine(fstabText, e))
 
   // ===== ACTS — from here on the system changes ==============================
 
@@ -748,13 +755,14 @@ export async function destroyAhrPool(
   // works even when the arrays are long stopped) + refresh the initramfs ------
   // The OWNER unpins and retires ANAS's PROGRAM monitor hook when this unpin
   // takes the last AHR-pinned array (cr.31b) — one edit, one initramfs refresh
-  // and one monitor restart. A refusal or a failed reload is a FACT carried to
-  // the job (nothing is thrown): by now the pool is torn down, so stopping
-  // would strand it half-recorded (the fstab ruling, 2026-11-27).
+  // and one monitor restart. It is asked even with no UUIDs: a RETRIED destroy
+  // whose pins are already gone still has to retire the hook (own.12d a), and
+  // the owner answers `unchanged` when there is nothing to do. A refusal or a
+  // failed reload is a FACT carried to the job (nothing is thrown): by now the
+  // pool is torn down, so stopping would strand it half-recorded (the fstab
+  // ruling, 2026-11-27).
   const uuids = [...identity.pinned]
-  let mdadmChange: MdadmChange | null = null
-  if (uuids.length > 0)
-    mdadmChange = await mdadmConf.unpin(executor, mdadmConfPath, uuids, { onStep: mdadmProgress('Unpinning arrays from mdadm.conf', updateProgress) })
+  const mdadmChange: MdadmChange = await mdadmConf.unpin(executor, mdadmConfPath, uuids, { onStep: mdadmProgress(mdadmUnpinWritingLine(uuids.length), updateProgress) })
 
   // --- The expansion intent goes with the pool (story ident.3) ---------------
   // It is keyed by NAME: left behind, it would read as the halted expansion
@@ -767,7 +775,7 @@ export async function destroyAhrPool(
   return {
     destroyed: name,
     reload: reloadFailure === null ? { ok: true } : { ok: false, message: reloadFailure },
-    ...(mdadmChange !== null && mdadmChangeNeedsReport(mdadmChange) ? { mdadmConf: mdadmChange } : {}),
+    ...(mdadmChangeNeedsReport(mdadmChange) ? { mdadmConf: { pinsAsked: uuids.length, change: mdadmChange } } : {}),
     ...(sweptPartitions.length > 0 ? { sweptPartitions } : {}),
     ...(sweptDisks.length > 0 ? { sweptDisks } : {}),
     ...(preservedDisks.length > 0 ? { preservedDisks } : {}),

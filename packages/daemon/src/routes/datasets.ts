@@ -11,8 +11,6 @@ import type { PveFootprint } from '../services/pve-footprint.js'
 import type { ReplicaTargetRead } from '../services/replication-holds.js'
 import type { Transport } from '../services/replication-transport.js'
 import { CloneSnapshotRequest, configPathKey, CreateDatasetRequest as CreateDatasetRequestSchema, CreateSnapshotRequest, DatasetPath, DestroyDatasetQuery, lunGrowGuidance, PoolName, RenameSnapshotRequest, reservedDatasetSegment, RollbackSnapshotQuery, sameConfigPath, SetAccessRequest, SnapshotName, UpdateDatasetPropertiesRequest as UpdateDatasetPropertiesRequestSchema } from '@anas/shared'
-import { parseExports } from '../parsers/exports.js'
-import { parseSmbConf } from '../parsers/smb-conf.js'
 import { parseZfsJson } from '../parsers/utils.js'
 import { parseDatasetGet, parseSnapshotList, parseSnapshotNames, parseVolblocksizeDefault, parseZfsList, ZFS_DATASET_ABSENT_RE, zfsListArgs, zfsSnapshotDetailArgs, zfsSnapshotListArgs, zfsSweepSnapshotListArgs } from '../parsers/zfs-list.js'
 import { readZpoolNames, zfsUnavailableRefusal } from '../parsers/zpool-list.js'
@@ -20,7 +18,8 @@ import { guardCheck, guardConfirm, guarded, GuardReads, LockClaimsUnreadableErro
 import { readDatasetGuid, readPoolGuid, readRollbackIds } from '../safety/stable-id.js'
 import { createAccessService, SET_ACCESS_PRESENTATION_ONLY, signedAccessRequest } from '../services/access.js'
 import { enrichBusyError } from '../services/busy-diagnosis.js'
-import { exportsFile } from '../services/exports-file.js'
+import { ConfigFileUnreadableError } from '../services/config-file-owner.js'
+import { nfsExports } from '../services/exports-owner.js'
 import { createIscsiClaimCache, heldByLun, heldByLunRefusal, lioUnreadableAdvisory } from '../services/iscsi-held.js'
 import { readIscsiState, withIscsiLock } from '../services/iscsi-mutate.js'
 import { checkServedDevice, reverifyServedLun, servedLunIdentity, statDeviceFrom } from '../services/iscsi-served.js'
@@ -30,7 +29,7 @@ import { poolReferenceKey, poolReferenceWarning, poolUnreadableWarning, readData
 import { loadPveFootprint, ownershipRefusal, pveDescendantsUnlistedMessage, pveManagedRefusal, pveNamingGuardMessage, pveRecursiveRefusalMessage } from '../services/pve-footprint.js'
 import { describeHolds, isReplicationHoldTag, readLocalHoldsChecked, readReplicaTarget } from '../services/replication-holds.js'
 import { defaultMembersFile, readMembers } from '../services/replication-transport.js'
-import { smbConfFile } from '../services/smb-conf-file.js'
+import { smbShares } from '../services/smb-conf-owner.js'
 import { createZfsSnapshot, destroyZfsSnapshot } from '../services/zfs-snapshot.js'
 import { requireIdentity } from './identity.js'
 import { createReplicationHandlers } from './replication.js'
@@ -1570,13 +1569,20 @@ export async function datasetRoutes(
    * paths in smb.conf and /etc/exports against the exact mountpoint (a share ON
    * this dataset — nested paths are out of scope for MVP). Reuses the read-only
    * share parsers so admin-made shares surface too (Principle 11). A missing
-   * config path or file simply contributes no shares for that protocol.
+   * config path or an absent file contributes no shares for that protocol; a
+   * file that EXISTS and cannot be read throws ConfigFileUnreadableError, and
+   * the route answers 503 naming it — never read as "no shares".
    */
   async function associatedShares(mountpoint: string): Promise<AssociatedShare[]> {
     const shares: AssociatedShare[] = []
     if (opts.smbConfPath) {
-      const text = await smbConfFile.readAbsentAsEmpty(opts.smbConfPath)
-      for (const share of parseSmbConf(text).shares) {
+      const listed = await smbShares.sharesOf(opts.smbConfPath)
+      // The owner's read answers unreadable for a file that exists but cannot
+      // be read; keep that (the route reports it) rather than reading the
+      // failure as "no shares".
+      if (listed.code === 'unreadable')
+        throw new ConfigFileUnreadableError(listed.path, listed.reason)
+      for (const share of listed.code === 'ok' ? listed.shares : []) {
         // The question is "serves EXACTLY this path" (own.5 c) — spelling
         // noise is one directory; a share below the mountpoint is another.
         if (sameConfigPath(share.path, mountpoint))
@@ -1584,10 +1590,15 @@ export async function datasetRoutes(
       }
     }
     if (opts.exportsPath) {
-      const text = await exportsFile.readAbsentAsEmpty(opts.exportsPath)
-      for (const exp of parseExports(text)) {
-        if (sameConfigPath(exp.path, mountpoint))
-          shares.push({ protocol: 'nfs', name: exp.path })
+      const read = await nfsExports.pathsOf(opts.exportsPath)
+      // The file owner's readAbsentAsEmpty threw on a file that exists but
+      // cannot be read; keep that (the route reports it) rather than reading
+      // the failure as "no exports".
+      if (read.code === 'unreadable')
+        throw new ConfigFileUnreadableError(read.path, read.reason)
+      for (const expPath of read.code === 'ok' ? read.paths : []) {
+        if (sameConfigPath(expPath, mountpoint))
+          shares.push({ protocol: 'nfs', name: expPath })
       }
     }
     return shares
@@ -1597,8 +1608,10 @@ export async function datasetRoutes(
    * Every shared path on the system → the protocols sharing it, read ONCE for
    * the whole flat list (not N+1 per dataset like `associatedShares`). Reuses
    * the same read-only smb.conf / exports parsers so admin-made shares surface
-   * too (Principle 11). Fail-open: a missing config path or unreadable file
-   * simply contributes no entries for that protocol.
+   * too (Principle 11). A missing config path or an absent file contributes no
+   * entries for that protocol; a file that EXISTS and cannot be read throws
+   * ConfigFileUnreadableError and the whole list answers 503 naming it — never
+   * read as "no entries".
    */
   async function sharedPathProtocols(): Promise<Map<string, Set<'smb' | 'nfs'>>> {
     // Keyed by configPathKey — the same "serves EXACTLY this path" question
@@ -1614,14 +1627,22 @@ export async function datasetRoutes(
       map.set(key, set)
     }
     if (opts.smbConfPath) {
-      const text = await smbConfFile.readAbsentAsEmpty(opts.smbConfPath)
-      for (const share of parseSmbConf(text).shares)
+      const listed = await smbShares.sharesOf(opts.smbConfPath)
+      // Same as associatedShares: the owner's read answers unreadable for a
+      // file it cannot read, and the route still reports that failure.
+      if (listed.code === 'unreadable')
+        throw new ConfigFileUnreadableError(listed.path, listed.reason)
+      for (const share of listed.code === 'ok' ? listed.shares : [])
         add(share.path, 'smb')
     }
     if (opts.exportsPath) {
-      const text = await exportsFile.readAbsentAsEmpty(opts.exportsPath)
-      for (const exp of parseExports(text))
-        add(exp.path, 'nfs')
+      const read = await nfsExports.pathsOf(opts.exportsPath)
+      // Same as associatedShares: the owner's readAbsentAsEmpty threw on an
+      // unreadable file, and the route still reports that failure.
+      if (read.code === 'unreadable')
+        throw new ConfigFileUnreadableError(read.path, read.reason)
+      for (const expPath of read.code === 'ok' ? read.paths : [])
+        add(expPath, 'nfs')
     }
     return map
   }

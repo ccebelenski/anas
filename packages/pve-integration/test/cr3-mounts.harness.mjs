@@ -148,6 +148,8 @@ function makeWindow(cfg) {
 const captured = { windows: [], jobs: [], posts: [], alerts: [] }
 // What GET /mounts answers (follow-up (3) sets a list-level tableUnreadable).
 let listResponse = { data: [] }
+// What GET /mounts/:mp answers (own.12d e varies ahrConfUnreadable).
+let detailResponse = { data: DETAIL }
 // D-35: what GET /identity/users and /identity/groups answer (the CIFS Owner
 // and Group combos fill from these).
 let usersResponse = { data: [] }
@@ -198,7 +200,7 @@ function loadUi() {
       get(_node, path) {
         if (path === '/identity/users') { return Promise.resolve(usersResponse) }
         if (path === '/identity/groups') { return Promise.resolve(groupsResponse) }
-        if (path.indexOf('/mounts/') === 0) { return Promise.resolve({ data: DETAIL }) }
+        if (path.indexOf('/mounts/') === 0) { return Promise.resolve(detailResponse) }
         if (path === '/mounts') { return Promise.resolve(listResponse) }
         return Promise.resolve({ data: [] })
       },
@@ -255,12 +257,15 @@ function makeGrid(rowData) {
   buttons.mountsTableNotice = { hidden: true, setHidden(v) { this.hidden = !!v } }
   buttons.mountsAhrConfNotice = { hidden: true, html: '', setHidden(v) { this.hidden = !!v }, setHtml(v) { this.html = v } }
   const record = { data: rowData, get: k => rowData[k], getData: () => rowData }
+  // The detail panel is a plain component the panel calls update(html) on.
+  const detail = { html: '', update(html) { this.html = html === undefined ? '' : html } }
   const view = {
     destroyed: false,
     destroying: false,
-    down: sel => (sel === '#mountsGrid' ? grid : { update() {}, setHtml() {}, setLoading() {} }),
+    down: sel => (sel === '#mountsGrid' ? grid : (sel === '#mountDetail' ? detail : { update() {}, setHtml() {}, setLoading() {} })),
     up: () => null,
     isVisible: () => true,
+    detail,
   }
   const grid = {
     buttons,
@@ -449,6 +454,36 @@ const baseRow = { mountpoint: '/mnt/share', type: 'cifs', source: '//nas/media',
   await flush()
   check(g.grid.buttons.mountsAhrConfNotice.hidden === true, 'ahr.ro: a load without the field hides it again')
   check(g.grid.buttons.mountsAhrConfNotice.html === '', `ahr.ro: and clears its html (got ${g.grid.buttons.mountsAhrConfNotice.html})`)
+}
+
+// ---- ahr.ro/own.12d e: the DETAIL says the same thing the list says ---------------
+
+{
+  // The list's own sentence, built by the same panel function.
+  const sentence = 'mdadm.conf cannot be read (/etc/mdadm/mdadm.conf: EACCES). Hybrid RAID pools cannot be told from other mounts, so mount changes are refused until it can be read.'
+
+  detailResponse = { data: DETAIL }
+  const clean = select({ ...baseRow })
+  await flush()
+  await flush()
+  check(clean.view.detail.html.indexOf('mdadm.conf cannot be read') === -1, 'own.12d e: a readable conf draws no notice in the detail')
+
+  detailResponse = { data: { ...DETAIL, ahrConfUnreadable: { path: '/etc/mdadm/mdadm.conf', reason: 'EACCES' } } }
+  const g = select({ ...baseRow })
+  await flush()
+  await flush()
+  check(g.view.detail.html.indexOf(sentence) !== -1, `own.12d e: an unreadable mdadm.conf shows the list's notice in the detail (got ${g.view.detail.html})`)
+
+  detailResponse = { data: { ...DETAIL, ahrConfUnreadable: { path: '/x/<img src=x onerror=alert(1)>', reason: 'EACCES <b>' } } }
+  const xss = select({ ...baseRow })
+  await flush()
+  await flush()
+  check(xss.view.detail.html.indexOf('<img') === -1 && xss.view.detail.html.indexOf('<b>') === -1,
+    'own.12d e: the detail notice carries no raw markup from the path or reason')
+  check(/&lt;img src=x onerror=alert\(1\)&gt;/.test(xss.view.detail.html) && /&lt;b&gt;/.test(xss.view.detail.html),
+    'own.12d e: the path and reason are encoded once')
+
+  detailResponse = { data: DETAIL }
 }
 
 // ---- follow-up (4): PVE ownership unknown is never an ANAS share ------------------
