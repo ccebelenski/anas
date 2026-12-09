@@ -326,6 +326,10 @@ function loadUi() {
     alertMsg: (title, msg) => state.alerts.push({ title, msg }),
     errorPanel: m => ({ html: m }),
     tbar: items => ({ xtype: 'toolbar', items }), // real 00-core.js helper
+    // The shared load-failure bar (own.13 last fold) lives in 00-core.js, which
+    // this harness stubs; the dialogs only need the call and the docked config.
+    showLoadState() {},
+    loadFailCfg: () => ({ xtype: 'component' }),
     // cr.64b2-ii: pin/retrust became a 202 job the panel polls. The REAL
     // pollJob reaches the daemon through 10-api.js's internal fetch-based api
     // (not the ANAS.api stub overridden here), so this harness fakes it the way

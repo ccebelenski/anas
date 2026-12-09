@@ -1,14 +1,6 @@
 import type { CloudSyncTask, DashboardWarning } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
-import type { JobQueue } from '../jobs/queue.js'
-import type { CadenceGateDecision, TaskTrigger } from './backup-cadence.js'
-import type {
-  RunActiveState,
-  SuperviseRunOptions,
-  TaskRunResult,
-  TaskUnitKind,
-  TaskUnitRead,
-} from './task-units.js'
+import type { SuperviseRunOptions, TaskUnitKind } from './task-units.js'
 import type { TaskHelperResult } from './unit-run-status.js'
 import { BACKUP_SKIP_EXIT_CODE, CloudSyncTask as CloudSyncTaskSchema } from '@anas/shared'
 import { DISABLED_HISTORY_NOTE, parseSystemdTimestamp } from './systemd-status.js'
@@ -18,35 +10,8 @@ import { DISABLED_HISTORY_NOTE, parseSystemdTimestamp } from './systemd-status.j
 // parse, dir read, write + enable/disable). What stays HERE is what is
 // genuinely cloud sync's — the unit TEXT this store renders and the
 // CloudSyncTask schema it parses back.
-import { listServiceUnitsChecked, quoteExecArg, readUnitFile, refuseControlChars } from './systemd-unit-store.js'
-import {
-  buildTaskWarnings,
-  clearCancelledRunFailedState as clearCancelledRunFailedStateGeneric,
-  collectTaskWarnings,
-  deriveTaskRunResult,
-  deriveTaskStatus as deriveTaskStatusGeneric,
-  deriveTriggerSource as deriveTriggerSourceGeneric,
-  effectiveSchedule as effectiveScheduleGeneric,
-  failureDetailFromJournal as failureDetailFromJournalGeneric,
-  gateRun as gateRunGeneric,
-  parseTaskUnit,
-  readAllTaskUnits,
-  readLastSuccessAt as readLastSuccessAtGeneric,
-  readRecentJournal as readRecentJournalGeneric,
-  readRunActive as readRunActiveGeneric,
-  readTaskUnit,
-  readTaskUnitOrThrow,
-  readUnitTexts as readUnitTextsGeneric,
-  removeTaskUnits as removeTaskUnitsGeneric,
-  runningDirectJobFields as runningDirectJobFieldsGeneric,
-  runningDirectJobProgress as runningDirectJobProgressGeneric,
-  runningRunConflictMessage as runningRunConflictMessageGeneric,
-  serviceUnitName as serviceUnitNameGeneric,
-  superviseTaskRun,
-  taskFileExists as taskFileExistsGeneric,
-  timerUnitName as timerUnitNameGeneric,
-  writeTaskUnitFiles,
-} from './task-units.js'
+import { quoteExecArg, refuseControlChars } from './systemd-unit-store.js'
+import { collectTaskWarnings, effectiveSchedule, listTaskUnits, parseTaskUnit, superviseTaskRun, taskStore } from './task-units.js'
 import { parseHelperResult as parseHelperResultGeneric } from './unit-run-status.js'
 
 /**
@@ -106,13 +71,6 @@ export const CLOUD_UNIT_KIND: TaskUnitKind = {
 
 export { DEFAULT_SYSTEMD_DIR, runFailed, validateSchedule } from './task-units.js'
 
-export function serviceUnitName(name: string): string {
-  return serviceUnitNameGeneric(CLOUD_UNIT_KIND, name)
-}
-export function timerUnitName(name: string): string {
-  return timerUnitNameGeneric(CLOUD_UNIT_KIND, name)
-}
-
 // --- Runner argv -------------------------------------------------------------
 
 /** The argv the timer passes to the runner (which POSTs the run job + polls it). */
@@ -135,8 +93,14 @@ export function runnerArgs(task: { name: string }): string[] {
  *
  * No `LimitNOFILE=` here: that knob is pbc's fd-hoarding problem, and a knob
  * nobody needs is a knob nobody should be able to set.
+ *
+ * `createdAt` (own.13 0b) is the STORE's own field — when the unit came into
+ * being, ISO 8601 UTC — written beside the task's fields so an edit (an atomic
+ * rename that gives the file a new birth) keeps the task's journal history.
+ * The store always supplies it; a caller rendering for a parse proof may omit
+ * it, and no task schema ever sees it (zod strips it on the way back in).
  */
-export function renderServiceUnit(task: CloudSyncTask): string {
+export function renderServiceUnit(task: CloudSyncTask, createdAt?: string): string {
   // cr.51 defensive mirror of the snapshot writer's C1 guard: the name is a
   // slug today (BackupName), but the unit file is a boundary in its own right.
   refuseControlChars(task.name, 'task name')
@@ -144,7 +108,7 @@ export function renderServiceUnit(task: CloudSyncTask): string {
   return [
     '[Unit]',
     `Description=ANAS cloud sync task ${task.name}`,
-    `# ${TASK_MARKER}${JSON.stringify(task)}`,
+    `# ${TASK_MARKER}${JSON.stringify(createdAt === undefined ? task : { ...task, createdAt })}`,
     '',
     '[Service]',
     'Type=oneshot',
@@ -153,15 +117,6 @@ export function renderServiceUnit(task: CloudSyncTask): string {
     `ExecStart=${execStart}`,
     '',
   ].join('\n')
-}
-
-/**
- * The OnCalendar expression a task's timer actually gets — a cadence generates
- * it, a raw-schedule task keeps its expression verbatim (see task-units.ts,
- * where the rule is shared with every other task kind).
- */
-export function effectiveSchedule(task: CloudSyncTask): string {
-  return effectiveScheduleGeneric(task)
 }
 
 /** Render the `.timer` unit for a task's schedule. */
@@ -185,47 +140,39 @@ export function renderTimerUnit(task: CloudSyncTask): string {
   ].join('\n')
 }
 
-/**
- * Parse the canonical CloudSyncTask out of a `.service` unit's body via its
- * `X-ANAS-Task=` line (with or without the leading `# `), zod-validated.
- * Returns null when the marker is absent or the JSON is invalid — the caller
- * skips (and warns about) such files, fail-open.
- */
-export function parseServiceUnit(content: string): CloudSyncTask | null {
-  return parseTaskUnit(CLOUD_UNIT_KIND, content, CloudSyncTaskSchema)
-}
-
-// --- Store: read ------------------------------------------------------------
-
-/** All valid tasks parsed from `anas-cloud-*.service` files (invalid → skipped). */
-export async function readAllTasks(dir: string): Promise<CloudSyncTask[]> {
-  return readAllTaskUnits(CLOUD_UNIT_KIND, dir, CloudSyncTaskSchema)
-}
+// --- The store object -------------------------------------------------------
 
 /**
- * One task by name: the task, or null when its service file is ABSENT
- * (cr4 D-20). A file that is there and cannot be read throws
- * `TaskUnitUnreadableError` instead — never null, which a caller would take
- * for "no task" and act on.
+ * Cloud sync's task store (own.13): the factory object with CLOUD_UNIT_KIND,
+ * the CloudSyncTask schema, the unit rendering and the directory bound ONCE,
+ * plus the members this store adds — rclone's counters mapped off the shared
+ * supervision, the remote-reference read the remotes DELETE refuses on, and
+ * the dashboard collector that composes that with the shared one (own.13 0b:
+ * every list goes through the factory's `list()`, the ONE list answer).
  */
-export async function readTask(dir: string, name: string): Promise<CloudSyncTask | null> {
-  return readTaskUnitOrThrow(CLOUD_UNIT_KIND, dir, name, CloudSyncTaskSchema)
+/** This store's parse of its marked JSON — the ONE copy the factory and the two direct list reads use. */
+/** Parse a unit's text as a cloud sync task (null when it is not one) — the kind's public parse. */
+export const parseServiceUnit = (content: string) => parseTaskUnit(CLOUD_UNIT_KIND, content, CloudSyncTaskSchema)
+
+export function cloudTasks(dir: string) {
+  return {
+    ...taskStore<CloudSyncTask>({
+      kind: CLOUD_UNIT_KIND,
+      parse: parseServiceUnit,
+      keyOf: task => task.name,
+      render: (task, createdAt) => ({ service: renderServiceUnit(task, createdAt), timer: renderTimerUnit(task) }),
+      runOperation: 'cloud.task.run',
+    }, dir),
+    superviseRun: (executor: CommandExecutor, name: string, opts: SuperviseRunOptions = {}) =>
+      superviseRunAt(dir, executor, name, opts),
+    tasksReferencingRemote: (remote: string) => tasksReferencingRemoteIn(dir, remote),
+    collectWarnings: (executor: CommandExecutor, incomplete?: (reason: string) => void) =>
+      collectCloudWarningsIn(dir, executor, incomplete),
+  }
 }
 
-/** {@link readTask}, three-valued: the task, absent, or there and unreadable. */
-export async function readTaskChecked(dir: string, name: string): Promise<TaskUnitRead<CloudSyncTask>> {
-  return readTaskUnit(CLOUD_UNIT_KIND, dir, name, CloudSyncTaskSchema)
-}
-
-/** Does a task's service file exist on disk? (the store is the files). */
-export async function taskFileExists(dir: string, name: string): Promise<boolean> {
-  return taskFileExistsGeneric(CLOUD_UNIT_KIND, dir, name)
-}
-
-/** The verbatim `.service` + `.timer` unit text for a task ('' when absent). */
-export async function readUnitTexts(dir: string, name: string): Promise<{ unit: string, timer: string }> {
-  return readUnitTextsGeneric(CLOUD_UNIT_KIND, dir, name)
-}
+/** The cloud sync task store as a consumer sees it (the factory's object, one kind). */
+export type CloudTaskStore = ReturnType<typeof cloudTasks>
 
 /**
  * The task store could not be read completely, so which tasks name a remote
@@ -248,198 +195,26 @@ export class TaskStoreUnreadableError extends Error {
  * {@link TaskStoreUnreadableError}, naming the unit (the task DELETE door
  * removes an unparseable unit, cr.41b).
  */
-export async function tasksReferencingRemote(dir: string, remote: string): Promise<string[]> {
-  const store = await readAllTasksChecked(dir)
-  if (!store.listed)
+async function tasksReferencingRemoteIn(dir: string, remote: string): Promise<string[]> {
+  const list = await listTaskUnits(CLOUD_UNIT_KIND, dir, parseServiceUnit, task => task.name)
+  if (list.code === 'unlistable')
     throw new TaskStoreUnreadableError(`the cloud sync task units in ${dir} could not be listed, so whether a task uses remote '${remote}' is unknown`)
-  if (store.unreadable.length) {
-    const first = store.unreadable[0]!
-    throw new TaskStoreUnreadableError(`${first.file} could not be ${first.why}, so whether its task uses remote '${remote}' is unknown `
+  if (list.unreadable.length) {
+    const first = list.unreadable[0]!
+    const detail = first.why === 'name-mismatch'
+      ? `${first.file} names a different task`
+      : `${first.file} could not be ${first.why}`
+    throw new TaskStoreUnreadableError(`${detail}, so whether its task uses remote '${remote}' is unknown `
       + '- fix or remove that cloud sync task first')
   }
-  const names = store.tasks.filter(t => t.remote === remote).map(t => t.name)
+  const names = list.items.filter(t => t.remote === remote).map(t => t.name)
   names.sort()
   return names
-}
-
-/**
- * Every cloud sync task, read with what could NOT be read said by name (cr3):
- * `listed: false` when the unit directory could not be listed at all, and one
- * `unreadable` row per `anas-cloud-*.service` that could not be read or whose
- * task JSON does not parse. The fail-closed doors refuse on either; the
- * dashboard collector warns the readable ones and reports the rest.
- */
-export async function readAllTasksChecked(dir: string): Promise<{
-  listed: boolean
-  tasks: CloudSyncTask[]
-  unreadable: { file: string, why: 'read' | 'parsed' }[]
-}> {
-  const listed = await listServiceUnitsChecked(dir, CLOUD_UNIT_KIND.prefix)
-  if (!listed.complete)
-    return { listed: false, tasks: [], unreadable: [] }
-  const tasks: CloudSyncTask[] = []
-  const unreadable: { file: string, why: 'read' | 'parsed' }[] = []
-  for (const file of listed.files) {
-    const text = await readUnitFile(dir, file)
-    const task = text === null ? null : parseTaskUnit(CLOUD_UNIT_KIND, text, CloudSyncTaskSchema)
-    if (task)
-      tasks.push(task)
-    else
-      unreadable.push({ file, why: text === null ? 'read' : 'parsed' })
-  }
-  return { listed: true, tasks, unreadable }
-}
-
-// --- Store: write + remove ---------------------------------------------------
-
-/**
- * Write (or rewrite) a task's service+timer, reload systemd, then bring the
- * timer to match `enabled`. Throws on any systemctl failure so the mutation
- * surfaces it.
- */
-export async function writeTaskUnits(
-  executor: CommandExecutor,
-  dir: string,
-  task: CloudSyncTask,
-): Promise<void> {
-  return writeTaskUnitFiles(CLOUD_UNIT_KIND, executor, dir, task, {
-    service: renderServiceUnit(task),
-    timer: renderTimerUnit(task),
-  })
-}
-
-/**
- * Remove a task: stop+disable the timer, delete both unit files AND the
- * timer's Persistent stamp, reset the failed-state ghost, reload systemd
- * (task-units.ts — SCHEDULES-GT-17/18). Deliberately touches NOTHING at the
- * remote — files already copied there stay exactly as they are (deleting a
- * schedule is not deleting data).
- */
-export async function removeTaskUnits(
-  executor: CommandExecutor,
-  dir: string,
-  name: string,
-): Promise<void> {
-  return removeTaskUnitsGeneric(CLOUD_UNIT_KIND, executor, dir, name)
 }
 
 // --- Status derivation ------------------------------------------------------
 
 export { DISABLED_HISTORY_NOTE, parseSystemdTimestamp }
-
-/**
- * Map a service's systemd state to a cloud sync run result: the shared oneshot
- * map plus the runner's deliberate-skip code (task-units.ts — every ANAS task
- * runner uses the same one, declared on the unit as `SuccessExitStatus=`).
- */
-export function deriveRunResult(
-  props: Record<string, string>,
-  ctx: { enabled?: boolean } = {},
-): TaskRunResult {
-  return deriveTaskRunResult(props, ctx)
-}
-
-export interface CloudTaskStatus {
-  lastRunResult: TaskRunResult
-  lastRunAt: string | null
-  nextRunAt: string | null
-  overdue: boolean
-  /** When the task last completed a real sync (ISO), or null when there is no record. */
-  lastSuccessAt: string | null
-  /** The unit's service is still running right now (task-units.ts — free off the same `systemctl show`). */
-  runActive: boolean
-  /** "cancelled by <user> at <time>" for a cancelled last run (rclone.5), or the not-retained note for an `unknown` one (taskstatus.1). */
-  lastRunNote?: string
-}
-
-/**
- * Derive one task's LOCAL-ONLY status from persistent systemd state (see
- * task-units.ts: last result + last-run time from the service, next elapse from
- * the timer, cadence-aware overdue, fail-open per source).
- */
-export async function deriveTaskStatus(
-  executor: CommandExecutor,
-  task: CloudSyncTask,
-  now: number = Date.now(),
-): Promise<CloudTaskStatus> {
-  return deriveTaskStatusGeneric(CLOUD_UNIT_KIND, executor, task, now)
-}
-
-/** Recent journald output for a task's service (labeled recent-only). Fail-open to ''. */
-export async function readRecentJournal(executor: CommandExecutor, name: string): Promise<string> {
-  return readRecentJournalGeneric(CLOUD_UNIT_KIND, executor, name)
-}
-
-/** When the task last completed a REAL sync, from the unit's own journal. Fail-open to null. */
-export async function readLastSuccessAt(executor: CommandExecutor, name: string): Promise<string | null> {
-  return readLastSuccessAtGeneric(CLOUD_UNIT_KIND, executor, name)
-}
-
-// --- Cadence gate inputs ----------------------------------------------------
-
-export { classifyTrigger } from './task-units.js'
-
-/** Read the two systemd props `classifyTrigger` needs (fail-open to manual). */
-export async function deriveTriggerSource(executor: CommandExecutor, name: string): Promise<TaskTrigger> {
-  return deriveTriggerSourceGeneric(CLOUD_UNIT_KIND, executor, name)
-}
-
-/**
- * Decide whether this fire of a task should actually sync: the pure cadence
- * decision (backup-cadence.ts) plus the two LOCAL reads it needs — who
- * triggered the run, and when the task last succeeded. The decision's prose
- * says "cloud sync", not "backup" (the descriptor's `label`).
- */
-export async function gateRun(
-  executor: CommandExecutor,
-  task: CloudSyncTask,
-  now: Date = new Date(),
-): Promise<CadenceGateDecision> {
-  return gateRunGeneric(CLOUD_UNIT_KIND, executor, task, now)
-}
-
-// --- Run-Now supervision (LOCAL-ONLY: systemd + journald) -------------------
-
-/**
- * The Run-Now door's pre-check (rclone.3 human-pass finding 1): is this task's
- * run executing right now, and since when — the generic half in task-units.ts,
- * handed this store's descriptor.
- */
-export async function readRunActive(executor: CommandExecutor, name: string): Promise<RunActiveState> {
-  return readRunActiveGeneric(executor, CLOUD_UNIT_KIND, name)
-}
-
-/**
- * The in-flight DIRECT run job's live progress text (rclone's stats line), or
- * null — the ONE lookup the status payload's `runningProgress` and the Run-Now
- * 409 both use.
- */
-export function runningDirectJobProgress(jobQueue: JobQueue, name: string): string | null {
-  return runningDirectJobProgressGeneric(jobQueue, 'cloud.task.run', name)
-}
-
-/**
- * The status payload's running-run fields — `runningProgress` and the direct
- * job's `runningJobId` (rclone.5: what Cancel run targets) — from ONE lookup.
- */
-export function runningDirectJobFields(jobQueue: JobQueue, name: string): { runningProgress?: string, runningJobId?: string } {
-  return runningDirectJobFieldsGeneric(jobQueue, 'cloud.task.run', name)
-}
-
-/** The Run-Now refusal sentence for a run already in flight (kind baked in). */
-export function runningRunConflictMessage(name: string, run: RunActiveState, progress?: string | null): string {
-  return runningRunConflictMessageGeneric(CLOUD_UNIT_KIND, name, run, progress)
-}
-
-/**
- * Settle systemd's failed state after a CANCELLED run (task-units.ts, kind
- * baked in): the runner's cancel exit leaves the unit in `systemctl --failed`
- * until the next run — one `reset-failed` after it goes terminal clears it.
- * The direct run body's cancelled branch calls this DETACHED (never awaited).
- */
-export function clearCancelledRunFailedState(executor: CommandExecutor, name: string): Promise<boolean> {
-  return clearCancelledRunFailedStateGeneric(CLOUD_UNIT_KIND, executor, name)
-}
 
 export type { SuperviseRunOptions }
 
@@ -482,34 +257,17 @@ export function parseHelperResult(journal: string): CloudHelperResult | null {
 }
 
 /**
- * The client-safe failure detail from the unit journal: prefer rclone's own
- * failure line (or the runner's thrown message), else the last non-JSON message
- * line. Taken verbatim, and that is safe for a narrower reason than this
- * comment used to give ("no option value ever reaches rclone's log" — false:
- * a backend can echo a stored credential in rclone's error text, review
- * 2026-10-16 M1). The unit's journal is written ONLY by the cloud-task runner,
- * which prints the job record the daemon already masked where each string was
- * made (cr.55: the failure message, `errorLines`), and the unit carries no
- * credential in its environment — so this reader, which holds no secret at
- * read time, is not a mask door (the cr.48f rule-2 pattern). The residual,
- * pinned: a FUTURE journal writer that printed raw rclone stderr would
- * surface it here.
- */
-export function failureDetailFromJournal(journal: string): string | null {
-  return failureDetailFromJournalGeneric(CLOUD_UNIT_KIND, journal)
-}
-
-/**
  * Run a task NOW through its own systemd unit and supervise it to completion
  * (task-units.ts owns the start/poll/classify loop). What stays cloud sync's is
  * the MAPPING below: rclone's counters are this store's, not every kind's.
  */
-export async function superviseRun(
+async function superviseRunAt(
+  dir: string,
   executor: CommandExecutor,
   name: string,
   opts: SuperviseRunOptions = {},
 ): Promise<CloudSuperviseRunResult> {
-  const run = await superviseTaskRun<CloudHelperResult>(CLOUD_UNIT_KIND, executor, name, opts)
+  const run = await superviseTaskRun<CloudHelperResult>(CLOUD_UNIT_KIND, dir, executor, name, opts)
   const result: CloudSuperviseRunResult = { status: run.status, alreadyRunning: run.alreadyRunning }
   if (run.helper)
     result.run = run.helper
@@ -520,44 +278,35 @@ export async function superviseRun(
   return result
 }
 
-// --- Dashboard warnings -----------------------------------------------------
-
-/** A minimal task-status shape the dashboard warning builder needs. */
-export interface CloudWarningInput {
-  name: string
-  enabled: boolean
-  lastRunResult: TaskRunResult
-  overdue: boolean
-}
-
-/**
- * Dashboard warnings for failing/overdue cloud sync tasks (category 'cloud').
- * Warns ONLY on an ENABLED task whose last run failed OR which is silently
- * overdue — a deliberate skip and a disabled task never warn.
- */
-export function buildCloudWarnings(inputs: CloudWarningInput[]): DashboardWarning[] {
-  return buildTaskWarnings(CLOUD_UNIT_KIND, inputs)
-}
-
 /**
  * Collect the dashboard 'cloud' warnings from the task store (cr3, the backup
- * area's hand-off). With `incomplete`, the store is read CHECKED: the readable
- * tasks still warn, and `incomplete(reason)` is told, once per thing, what
- * could not be seen — the unit directory, or a unit file by name — so the
- * section can say it is partial instead of reading as "no cloud warnings".
- * Without it, today's fail-open behaviour (an unreadable unit is skipped).
+ * area's hand-off). With `incomplete`, every row the store's list answer could
+ * not use is named through it — the unit directory, or a unit file by name —
+ * so the section can say it is partial instead of reading as "no cloud
+ * warnings", while the readable tasks still warn. Without it, a row that is
+ * not a task is skipped (fail open).
  */
-export async function collectCloudWarnings(
-  executor: CommandExecutor,
+async function collectCloudWarningsIn(
   dir: string,
+  executor: CommandExecutor,
   incomplete?: (reason: string) => void,
 ): Promise<DashboardWarning[]> {
-  if (!incomplete)
-    return collectTaskWarnings(CLOUD_UNIT_KIND, executor, dir, readAllTasks)
-  const store = await readAllTasksChecked(dir)
-  if (!store.listed)
-    incomplete(`the cloud sync task units in ${dir} could not be listed`)
-  for (const u of store.unreadable)
-    incomplete(`cloud sync task unit ${u.file} could not be ${u.why}`)
-  return collectTaskWarnings(CLOUD_UNIT_KIND, executor, dir, async () => store.tasks, incomplete)
+  const list = await listTaskUnits(CLOUD_UNIT_KIND, dir, parseServiceUnit, task => task.name)
+  // A directory that cannot be listed is a failed section, never an empty
+  // store (collectTaskWarnings throws the same sentence every other door
+  // does); the callback says the cloud-side word for it first, as it did.
+  if (list.code === 'unlistable') {
+    incomplete?.(`the cloud sync task units in ${dir} could not be listed`)
+    return collectTaskWarnings(CLOUD_UNIT_KIND, executor, dir, list, incomplete)
+  }
+  if (!incomplete) {
+    // Fail-open without the callback: a row that is not a task is skipped.
+    return collectTaskWarnings(CLOUD_UNIT_KIND, executor, dir, { code: 'ok', items: list.items, unreadable: [] })
+  }
+  for (const u of list.unreadable) {
+    incomplete(u.why === 'name-mismatch'
+      ? `cloud sync task unit ${u.file} names a different task`
+      : `cloud sync task unit ${u.file} could not be ${u.why}`)
+  }
+  return collectTaskWarnings(CLOUD_UNIT_KIND, executor, dir, { code: 'ok', items: list.items, unreadable: [] }, incomplete)
 }

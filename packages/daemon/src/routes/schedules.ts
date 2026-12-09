@@ -4,7 +4,8 @@ import type { CommandExecutor } from '../executor/types.js'
 import type { LockClaim } from '../jobs/locks.js'
 import type { JobQueue } from '../jobs/queue.js'
 import type { GuardSpec, ObjectView, Refusal } from '../safety/guard.js'
-import type { UnitTaskObject } from '../services/task-units.js'
+import type { SnapshotScheduleStore } from '../services/snapshot-schedule-units.js'
+import type { TaskUnitRead, UnitTaskObject } from '../services/task-units.js'
 import { createHash } from 'node:crypto'
 import { PRUNED_NAMES_PER_DATASET, ScheduleId, snapshotFireShapeIssues, SnapshotSchedule } from '@anas/shared'
 import { readZpoolNames, zfsUnavailableRefusal } from '../parsers/zpool-list.js'
@@ -14,19 +15,10 @@ import { readAhrPools } from '../services/ahr-topology.js'
 import { loadPveFootprint, ownershipRefusal, pveDescendantsUnlistedMessage, pveRecursiveRefusalMessage } from '../services/pve-footprint.js'
 import { notifyScheduleRun } from '../services/snapshot-notify.js'
 import { effectiveRetention, retentionRefusal } from '../services/snapshot-retention.js'
-import {
-  collectScheduleStatuses,
-  deriveScheduleDetail,
-  readSchedule,
-  readScheduleList,
-  readScheduleUnitTexts,
-  removeScheduleUnits,
-  serviceUnitName,
-  writeScheduleUnits,
-} from '../services/snapshot-schedule-units.js'
+import { serviceUnitName } from '../services/snapshot-schedule-units.js'
 import { parseZfsStampSources, pruneSnapshots, pruneZfsSchedule, takeSnapshot, zfsRunResult, zfsStampSourceArgs } from '../services/snapshot-schedules.js'
 import { ahrSourceClaims, datasetSourceClaims } from '../services/source-claims.js'
-import { activeRunDeleteRefusal, readUnitStoreEntry, readUnitTaskObject, runStateUnreadableRefusal, serviceUnitRevision } from '../services/task-units.js'
+import { activeRunDeleteRefusal, runStateUnreadableRefusal, serviceUnitRevision, TaskUnitUnreadableError, unreadableUnitRows } from '../services/task-units.js'
 import { isRunActive, showUnitPropsStrict } from '../services/unit-run-status.js'
 import { inSweep, isAtOrUnder, sweepSet, zfsTreeListArgs } from '../services/zfs-snapshot.js'
 import { requireIdentity } from './identity.js'
@@ -101,8 +93,8 @@ function mergeFireFields(
 export interface ScheduleRouteOptions {
   executor: CommandExecutor
   jobQueue: JobQueue
-  /** systemd unit directory (the schedule store). Overridable for tests. */
-  systemdDir: string
+  /** The schedule store, built once on the systemd unit directory (own.13 1b). */
+  store: SnapshotScheduleStore
   /** On-demand AHR top-level mount base (tests point at a temp dir). */
   subvolRuntimeDir?: string
   /**
@@ -153,7 +145,7 @@ function adoptedScope(adopted: AdoptedStamps): string {
 }
 
 export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRouteOptions) {
-  const { executor, jobQueue, systemdDir, subvolRuntimeDir, mdadmConfPath } = opts
+  const { executor, jobQueue, store, subvolRuntimeDir, mdadmConfPath } = opts
   const confirmStore = opts.confirmStore ?? new ConfirmStore()
 
   /**
@@ -363,7 +355,12 @@ export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRout
    */
   const scheduleUnitView = (id: string): ObjectView<UnitTaskObject<SnapshotScheduleT>> => ({
     what: `Snapshot schedule '${id}'`,
-    read: () => readUnitTaskObject(readSchedule, readScheduleUnitTexts, systemdDir, id),
+    // own.13 2b (C4): an edit is bound to the parsed schedule. A unit that is
+    // THERE and cannot be read, does not parse, or names another id throws
+    // TaskUnitUnreadableError, which the server answers 503 naming the file
+    // (services/task-units.ts) — the same answer backup's update door gives,
+    // never the 404 "not found" a failed read would fake.
+    read: () => store.readUnitTaskObject(id),
     id: async o => ({ schedule: o.task.id }),
     notFound: () => ({ status: 404, code: 'NOT_FOUND', message: `Snapshot schedule '${id}' not found` }),
     unbound: () => `Could not read snapshot schedule '${id}' — refusing`,
@@ -409,13 +406,17 @@ export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRout
    * without a confirm — the stamp travels with the snapshot, and nothing
    * ANAS does is involved in the move.
    */
-  function scheduleCreateSpec(id: string, target: SnapshotTarget): GuardSpec<{ existing: SnapshotScheduleT | null, adopted: AdoptedStamps | null }> {
+  function scheduleCreateSpec(id: string, target: SnapshotTarget): GuardSpec<{ existing: TaskUnitRead<SnapshotScheduleT>, adopted: AdoptedStamps | null }> {
     return {
       operation: 'schedule.create',
       object: {
         what: `Snapshot schedule '${id}'`,
+        // own.13 2b (C1): the read is three-valued — a unit file that is THERE
+        // and could not be read, does not parse, or names another id refuses the
+        // create (409, naming the file) instead of passing as absent and being
+        // overwritten. The way out is the delete door, which reads the raw text.
         read: async () => ({
-          existing: await readSchedule(systemdDir, id),
+          existing: await store.readTaskChecked(id),
           adopted: target.kind === 'zfs' ? await readAdoptedStamps(target.dataset, id) : { names: [], perDataset: new Map() },
         }),
         id: async () => ({ schedule: id }),
@@ -426,9 +427,13 @@ export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRout
           : `Could not read snapshot schedules — refusing`,
       },
       gates: [
-        async o => (o.existing
-          ? { status: 409, code: 'CONFLICT', message: `Snapshot schedule '${id}' already exists` }
-          : null),
+        async (o) => {
+          if (o.existing.state === 'unreadable')
+            return store.unreadableTaskUnitRefusal(id, o.existing)
+          return o.existing.state === 'task'
+            ? { status: 409, code: 'CONFLICT', message: `Snapshot schedule '${id}' already exists` }
+            : null
+        },
         async o => (o.adopted
           ? null
           : {
@@ -593,11 +598,11 @@ export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRout
       // older ANAS wrote) is skipped by the list AND by a parsed-object read,
       // which would answer 404 on exactly the unit the operator needs to remove
       // — this read makes it deletable. The UPDATE spec above stays bound to
-      // the parsed object: an edit cannot be bound to bytes that do not parse —
-      // 404 not-found is right there.
+      // the parsed object: an edit cannot be bound to bytes that do not parse,
+      // so an unreadable unit answers its 503 naming the file, never a 404.
       object: {
         what: `Snapshot schedule '${id}'`,
-        read: () => readUnitStoreEntry(readScheduleUnitTexts, systemdDir, id),
+        read: () => store.readUnitStoreEntry(id),
         id: async () => ({ schedule: id }),
         notFound: () => ({ status: 404, code: 'NOT_FOUND', message: `Snapshot schedule '${id}' not found` }),
         unbound: () => `Could not read snapshot schedule '${id}' — refusing`,
@@ -625,7 +630,12 @@ export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRout
       operation: 'schedule.run',
       object: {
         what: `Snapshot schedule '${id}'`,
-        read: async () => readSchedule(systemdDir, id),
+        // own.13 2b (C4): the fire reads the schedule as the edit door does.
+        // Absent answers the guard's 404; a unit that is present and cannot be
+        // read, does not parse or names another id throws TaskUnitUnreadableError,
+        // which the server answers 503 naming the file — so a schedule ANAS
+        // cannot read never fires.
+        read: () => store.readTask(id),
         id: async o => ({ schedule: o.id }),
         notFound: () => ({ status: 404, code: 'NOT_FOUND', message: `Snapshot schedule '${id}' not found` }),
         unbound: () => `Could not read snapshot schedule '${id}' — refusing the run`,
@@ -726,7 +736,7 @@ export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRout
       // and the run completes with warnings. The result names at most
       // PRUNED_NAMES_PER_DATASET destroyed snapshots per dataset.
       const prune = await pruneZfsSchedule(executor, schedule, {
-        others: await readScheduleList(systemdDir),
+        others: await store.readScheduleList(),
         updateProgress,
         ...(pveOwned ? { pveOwned } : {}),
       })
@@ -747,7 +757,19 @@ export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRout
 
   // --- GET /schedules — derived statuses (read-only) ------------------------
   server.get('/schedules', async () => {
-    return { data: await collectScheduleStatuses(executor, systemdDir) }
+    // own.13 change 5: the grid keeps listing the schedules it can read, and
+    // the reply names the units the store could not use — each row's reason is
+    // the sentence the schedule's kind already gives its dashboard cards (one
+    // derivation, `list().unreadable`). `name` is the id the file name carries.
+    // own.13 fold: the store is read ONCE; the statuses derive from its items
+    // and its own skip line is written once, by the schedule list reader. A
+    // directory that could not be listed is a 503 with the list's sentence — a
+    // read that could not see never says "there are none".
+    const list = await store.list()
+    if (list.code === 'unlistable')
+      throw new TaskUnitUnreadableError(list.reason)
+    const data = await store.collectStatuses(executor, list)
+    return { data, ...(list.unreadable.length ? { unreadableSchedules: unreadableUnitRows(list.unreadable) } : {}) }
   })
 
   // --- POST /schedules — create ---------------------------------------------
@@ -774,8 +796,13 @@ export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRout
     // plain read of the store ahead of the target check. The spec's read
     // (which the job repeats) lists the stamps under the target, so it runs
     // only AFTER the target check: a target that does not exist answers its
-    // own 400, never "could not read the stamps".
-    if (await readSchedule(systemdDir, schedule.id)) {
+    // own 400, never "could not read the stamps". own.13 2b (C1): a unit that
+    // is there and unreadable answers the same 409 refusal the spec's gate
+    // gives, naming the file — never "already exists", and never an overwrite.
+    const existing = await store.readTaskChecked(schedule.id)
+    if (existing.state === 'unreadable')
+      return sendRefusal(reply, store.unreadableTaskUnitRefusal(schedule.id, existing))
+    if (existing.state === 'task') {
       reply.code(409)
       return { error: { code: 'CONFLICT', message: `Snapshot schedule '${schedule.id}' already exists` } }
     }
@@ -805,7 +832,7 @@ export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRout
       'schedule.create',
       { ...identity, params: { schedule: schedule.id } },
       guarded(spec, pre, async () => {
-        await writeScheduleUnits(executor, systemdDir, schedule)
+        await store.writeTaskUnits(executor, schedule)
         return { created: schedule.id }
       }),
       { locks: pre.locks },
@@ -824,12 +851,16 @@ export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRout
       reply.code(400)
       return { error: { code: 'VALIDATION_ERROR', message: `Invalid schedule id: ${idParsed.error.issues[0]?.message}` } }
     }
-    const schedule = await readSchedule(systemdDir, idParsed.data)
+    // own.13 2b (C4): absent answers 404; a unit that is there and cannot be
+    // read, does not parse or names another id throws TaskUnitUnreadableError,
+    // which the server answers 503 naming the file — never a 404 about a file
+    // the operator can see.
+    const schedule = await store.readTask(idParsed.data)
     if (!schedule) {
       reply.code(404)
       return { error: { code: 'NOT_FOUND', message: `Snapshot schedule '${idParsed.data}' not found` } }
     }
-    return { data: await deriveScheduleDetail(executor, systemdDir, schedule) }
+    return { data: await store.deriveDetail(executor, schedule) }
   })
 
   // --- PUT /schedules/:id — update / rewrite --------------------------------
@@ -931,7 +962,7 @@ export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRout
       'schedule.update',
       { ...identity, params: { schedule: id } },
       guarded(spec, pre, async () => {
-        await writeScheduleUnits(executor, systemdDir, schedule)
+        await store.writeTaskUnits(executor, schedule)
         return { updated: id }
       }),
       { locks: pre.locks },
@@ -968,7 +999,7 @@ export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRout
       'schedule.remove',
       { ...identity, params: { schedule: id } },
       guarded(spec, pre, async () => {
-        await removeScheduleUnits(executor, systemdDir, id)
+        await store.removeTaskUnits(executor, id)
         return { removed: id }
       }),
       { locks: pre.locks },
@@ -1008,11 +1039,11 @@ export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRout
     // that cannot be read (404 / unreadable) has no one to notify.
     // cr5.rt fold 2: a Hybrid RAID run's mail carries its row's sibling
     // notice; the store read never throws (an unread unit makes it incomplete).
-    const readSiblings = () => readScheduleList(systemdDir)
+    const readSiblings = () => store.readScheduleList()
     const notifyRefused = async (message: string): Promise<void> => {
-      const schedule = await readSchedule(systemdDir, id).catch(() => null)
-      if (schedule)
-        await notifyScheduleRun(executor, { schedule, error: message, elapsedMs: 0, readSiblings })
+      const read = await store.readTaskChecked(id)
+      if (read.state === 'task')
+        await notifyScheduleRun(executor, { schedule: read.task, error: message, elapsedMs: 0, readSiblings })
     }
     const spec = scheduleRunSpec(id)
     let pre: Awaited<ReturnType<typeof guardCheck<SnapshotScheduleT>>>

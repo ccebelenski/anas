@@ -9,6 +9,7 @@ import type { ReplicationNotifyContext } from '../services/replication-notify.js
 import type { TargetPlacement } from '../services/replication-target.js'
 import type { PoolExistence, Transport } from '../services/replication-transport.js'
 import type { TreeGateRefusal } from '../services/replication-tree-gate.js'
+import type { ReplicationTaskStore } from '../services/replication-units.js'
 import { ReplicatePlanRequest, ReplicateRequest } from '@anas/shared'
 import { GuardRefusalError, sendRefusal, zfsDatasetClaims } from '../safety/guard.js'
 import { readPoolGuid } from '../safety/stable-id.js'
@@ -90,6 +91,8 @@ export interface ReplicationDeps {
    * ANAS_SYSTEMD_DIR / `/etc/systemd/system` every unit store uses.
    */
   systemdDir?: string
+  /** The server's one replication store (own.13 2a fold); absent (a direct caller), built from `systemdDir`. */
+  store?: ReplicationTaskStore
 }
 
 /**
@@ -903,6 +906,7 @@ export function createReplicationHandlers(deps: ReplicationDeps) {
             ownTag: holdTag,
             sourceSnapshotNames: sourceNames,
             ...(deps.systemdDir ? { systemdDir: deps.systemdDir } : {}),
+            ...(deps.store ? { store: deps.store } : {}),
           })
           const holdWarnings = await settleReplicationHolds({ executor, transport }, {
             tag: holdTag,
@@ -1274,6 +1278,7 @@ export function createReplicationHandlers(deps: ReplicationDeps) {
                   ownTag: holdTag,
                   sourceSnapshotNames: facts.sourceSnaps.get(source) ?? [],
                   ...(deps.systemdDir ? { systemdDir: deps.systemdDir } : {}),
+                  ...(deps.store ? { store: deps.store } : {}),
                 })
                 releaseLegacy = legacy.releasable
                 if (legacy.warning)

@@ -589,6 +589,27 @@
 
     // ---- Load / reload the schedules grid ----------------------------------
 
+    // own.13 change 5: the schedule units the daemon could not read or parse
+    // (`unreadableSchedules`) above the grid, or hidden when there are none.
+    // Filled on every list load and cleared when the read fails. The note is
+    // docked on the grid, so the grid itself is its scope.
+    function showUnreadableSchedules(grid, list) {
+        ANAS.showUnreadableNote(grid, 'schedUnreadableNote', list, t('Snapshot schedules'));
+    }
+
+    // The hidden top-docked line the grid names those units in.
+    function unreadableNoteCfg() {
+        return {
+            xtype: 'component',
+            dock: 'top',
+            itemId: 'schedUnreadableNote',
+            cls: 'anas-sched-unreadable-note',
+            hidden: true,
+            padding: '6 10',
+            html: ''
+        };
+    }
+
     // `quiet` skips the loading mask so the timed poll refreshes in place with
     // no visible flash; the selected row is restored by schedule id so the poll
     // doesn't drop it (the replication pattern, cr.46: a row picked while the
@@ -637,6 +658,9 @@
             } catch (e2) {
                 ANAS.warn('schedules grid load failed: ' + ANAS.errText(e2));
             }
+            showUnreadableSchedules(grid, res && res.unreadableSchedules);
+            // A good read clears the load-failure bar and restores the empty text.
+            ANAS.showLoadState(grid, t('The snapshot schedules'), null);
             if (priorId) {
                 try {
                     var idx = grid.getStore().findExact('id', priorId);
@@ -657,6 +681,12 @@
             // quiet or not (see the success branch) — a fresh FAILURE must
             // leave a quiet poll's mask down too.
             try { grid.setLoading(false); } catch (e) { /* non-fatal */ }
+            // A failed read clears the note — it described a list this read
+            // could not see.
+            showUnreadableSchedules(grid, []);
+            // A list that could not be read is not an empty list: say so on the
+            // grid, with the reason, instead of "No snapshot schedules defined".
+            ANAS.showLoadState(grid, t('The snapshot schedules'), err);
             ANAS.warn('schedules load failed: ' + ANAS.errText(err));
         });
     }
@@ -722,6 +752,10 @@
     ANAS.schedules.renderTarget = renderTarget;
     // The grid's Last run cell, exposed for the pill harness (lastrun-pill.harness.mjs).
     ANAS.schedules.renderLastRun = renderLastRun;
+    // own.13 change 5: the unreadable-unit note's entry point, exposed for
+    // cr3-followup.harness.mjs (a reply with rows shows the note; without, it
+    // hides). Its scope is the grid the note is docked on.
+    ANAS.schedules.showUnreadableTasks = showUnreadableSchedules;
     // The delete door, exposed for poll-selection.harness.mjs (cr.46) — it
     // must go through runJob, and that is only provable from the call site.
     ANAS.schedules.deleteSchedule = deleteSchedule;
@@ -2397,6 +2431,10 @@
                     store: store,
                     selModel: { mode: 'SINGLE' },
                     emptyText: t('No snapshot schedules defined'),
+                    // own.13 change 5: the units the daemon could not read
+                    // (`unreadableSchedules`), in the first top-docked item above
+                    // the rows; the load-failure bar (ANAS.showLoadState) is the second.
+                    dockedItems: [unreadableNoteCfg(), ANAS.loadFailCfg()],
                     columns: [
                         {
                             text: t('Name'),

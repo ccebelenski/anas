@@ -1,4 +1,5 @@
 import type { BackupRepo, BackupTask } from '@anas/shared'
+import type { TaskUnitKind } from '../task-units.js'
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -14,7 +15,7 @@ import { buildRestoreArgs } from '../backup-restore-files.js'
 import { imageRestoreArgs } from '../backup-restore.js'
 import { buildBackupEnv, buildRepoString, judgeTooSoon, newestBackupTime, pbcPositional, repoHostPart, runBackup } from '../backup-runner.js'
 import { destroyTaskZfsTransients } from '../backup-snapshots.js'
-import { BACKUP_UNIT_KIND, collectBackupWarnings, readAllTasksChecked } from '../backup-units.js'
+import { BACKUP_UNIT_KIND, backupTasks } from '../backup-units.js'
 import { pathSourceClaims } from '../source-claims.js'
 import { guardSourcePath, readSourceGuardFacts } from '../source-guard.js'
 import { removeTaskUnits, writeTaskUnitFiles } from '../task-units.js'
@@ -341,6 +342,37 @@ describe('BACKUP-L10: the unit store never keeps a write systemd refused, and ne
     }
   })
 
+  it('own.13 fold: the rollback names the kind\'s object, so a snapshot schedule reads "the schedule\'s previous units"', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'anas-own13-rollback-'))
+    try {
+      // The schedule's kind is the backup kind's shape with its own noun: the
+      // sentence must follow `objectLabel`, not hard-code "task".
+      const scheduleKind: TaskUnitKind = {
+        ...BACKUP_UNIT_KIND,
+        prefix: 'anas-snap-',
+        label: 'snapshot schedule',
+        title: 'Snapshot schedule',
+        objectLabel: 'schedule',
+      }
+      await writeFile(join(dir, 'anas-snap-weekly.service'), 'OLD SERVICE\n')
+      await writeFile(join(dir, 'anas-snap-weekly.timer'), 'OLD TIMER\n')
+      const failing = new MockExecutor()
+      failing.addFixture({ command: SYSTEMCTL, results: [
+        { stdout: '', stderr: 'Failed to reload daemon: Access denied', exitCode: 1 },
+        { stdout: '', stderr: '', exitCode: 0 },
+      ] })
+      await assert.rejects(
+        writeTaskUnitFiles(scheduleKind, failing, dir, { name: 'weekly', enabled: true }, { service: 'NEW SERVICE\n', timer: 'NEW TIMER\n' }),
+        /Access denied - the schedule's previous units were put back, so nothing was changed/,
+      )
+      assert.equal(await readFile(join(dir, 'anas-snap-weekly.service'), 'utf-8'), 'OLD SERVICE\n')
+      assert.equal(await readFile(join(dir, 'anas-snap-weekly.timer'), 'utf-8'), 'OLD TIMER\n')
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('cr3 review2 (8): an unparseable prior unit and a failed disable never claim "nothing was changed"', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'anas-cr3-l10p-'))
     try {
@@ -371,8 +403,46 @@ describe('BACKUP-L10: the unit store never keeps a write systemd refused, and ne
       const armed = new MockExecutor()
       armed.addFixture({ command: SYSTEMCTL, args: ['disable', '--now', 'anas-backup-docs.timer'], result: { stdout: '', stderr: 'Failed to disable', exitCode: 1 } })
       armed.addFixture({ command: SYSTEMCTL, args: ['show', '-p', 'ActiveState', '--value', 'anas-backup-docs.timer'], result: { stdout: 'active\n', stderr: '', exitCode: 0 } })
-      await assert.rejects(removeTaskUnits(KIND, armed, dir, 'docs'), /could not stop anas-backup-docs\.timer .* still active - nothing was removed/)
+      // own.13 2a step 4: the refusal names ANAS as the actor and the way out.
+      await assert.rejects(removeTaskUnits(KIND, armed, dir, 'docs'), {
+        message: 'ANAS could not stop anas-backup-docs.timer (Failed to disable) and it is still active, so ANAS removed nothing. Run \'systemctl stop anas-backup-docs.timer\', then delete the task again.',
+      })
       assert.equal(await readFile(service, 'utf-8'), 'S\n')
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('a timer whose state could not be read says so and gives the way out; nothing is removed', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'anas-cr3-l10u-'))
+    try {
+      const service = join(dir, 'anas-backup-docs.service')
+      await writeFile(service, 'S\n')
+      const blind = new MockExecutor()
+      blind.addFixture({ command: SYSTEMCTL, args: ['disable', '--now', 'anas-backup-docs.timer'], result: { stdout: '', stderr: 'Failed to disable', exitCode: 1 } })
+      blind.addFixture({ command: SYSTEMCTL, args: ['show', '-p', 'ActiveState', '--value', 'anas-backup-docs.timer'], result: { stdout: '', stderr: 'bus down', exitCode: 1 } })
+      await assert.rejects(removeTaskUnits(KIND, blind, dir, 'docs'), {
+        message: 'ANAS could not stop anas-backup-docs.timer (Failed to disable) and could not read whether it is still running, so ANAS removed nothing. Run \'systemctl status anas-backup-docs.timer\', stop it if it is running, then delete the task again.',
+      })
+      assert.equal(await readFile(service, 'utf-8'), 'S\n')
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('the object noun comes from the kind descriptor: a snapshot kind says "the schedule"', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'anas-cr3-l10n-'))
+    try {
+      await writeFile(join(dir, 'anas-snap-docs.service'), 'S\n')
+      const armed = new MockExecutor()
+      armed.addFixture({ command: SYSTEMCTL, args: ['disable', '--now', 'anas-snap-docs.timer'], result: { stdout: '', stderr: 'Failed to disable', exitCode: 1 } })
+      armed.addFixture({ command: SYSTEMCTL, args: ['show', '-p', 'ActiveState', '--value', 'anas-snap-docs.timer'], result: { stdout: 'active\n', stderr: '', exitCode: 0 } })
+      const snapshotKind = { ...KIND, prefix: 'anas-snap-', objectLabel: 'schedule' }
+      await assert.rejects(removeTaskUnits(snapshotKind, armed, dir, 'docs'), {
+        message: 'ANAS could not stop anas-snap-docs.timer (Failed to disable) and it is still active, so ANAS removed nothing. Run \'systemctl stop anas-snap-docs.timer\', then delete the schedule again.',
+      })
     }
     finally {
       await rm(dir, { recursive: true, force: true })
@@ -455,7 +525,7 @@ describe('cr3 review (3): a status or a unit that could not be read never makes 
       const mock = new MockExecutor()
       mock.addFixture({ command: SYSTEMCTL, result: { stdout: '', stderr: 'Failed to connect to bus: Connection refused', exitCode: 1 } })
       mock.addFixture({ command: JOURNALCTL, result: { stdout: '', stderr: 'Failed to get journal access', exitCode: 1 } })
-      await assert.rejects(collectBackupWarnings(mock, dir), /systemd could not be asked about backup task 'docs'/)
+      await assert.rejects(backupTasks(dir).collectWarnings(mock), /systemd could not be asked about backup task 'docs'/)
     }
     finally {
       await rm(dir, { recursive: true, force: true })
@@ -471,11 +541,11 @@ describe('cr3 review (3): a status or a unit that could not be read never makes 
       mock.addFixture({ command: SYSTEMCTL, result: { stdout: '', stderr: '', exitCode: 0 } })
       mock.addFixture({ command: JOURNALCTL, result: { stdout: '', stderr: '', exitCode: 0 } })
       const said: string[] = []
-      const warnings = await collectBackupWarnings(mock, dir, r => said.push(r))
+      const warnings = await backupTasks(dir).collectWarnings(mock, r => said.push(r))
       assert.deepEqual(warnings.map(w => w.ref), ['good'])
       assert.match(said.join(' '), /systemd could not be asked about backup task 'blind'/)
       // Without the callback the same answer is a failed section, never all clear.
-      await assert.rejects(collectBackupWarnings(mock, dir), /'blind'/)
+      await assert.rejects(backupTasks(dir).collectWarnings(mock), /'blind'/)
     }
     finally {
       await rm(dir, { recursive: true, force: true })
@@ -486,14 +556,15 @@ describe('cr3 review (3): a status or a unit that could not be read never makes 
     const dir = await store(['good'])
     try {
       await mkdir(join(dir, 'anas-backup-broken.service'))
-      const checked = await readAllTasksChecked(dir)
-      assert.deepEqual(checked.tasks.map(t => t.name), ['good'])
-      assert.deepEqual(checked.unreadable.map(u => u.name), ['broken'])
-      assert.match(checked.unreadable[0]!.reason, /could not be read \(EISDIR\)/)
+      const list = await backupTasks(dir).list()
+      assert.ok(list.code === 'ok')
+      assert.deepEqual(list.items.map(t => t.name), ['good'])
+      assert.deepEqual(list.unreadable.map(u => u.name), ['broken'])
+      assert.match(list.unreadable[0]!.reason, /could not be read \(EISDIR\)/)
       const mock = new MockExecutor()
       mock.addFixture({ command: SYSTEMCTL, result: { stdout: 'ActiveState=inactive\nResult=success\n', stderr: '', exitCode: 0 } })
       mock.addFixture({ command: JOURNALCTL, result: { stdout: '', stderr: '', exitCode: 0 } })
-      await assert.rejects(collectBackupWarnings(mock, dir), /Backup task 'broken': its unit file anas-backup-broken\.service could not be read/)
+      await assert.rejects(backupTasks(dir).collectWarnings(mock), /Backup task 'broken': its unit file anas-backup-broken\.service could not be read/)
     }
     finally {
       await rm(dir, { recursive: true, force: true })

@@ -76,7 +76,10 @@ function unitMock(opts: {
 }
 
 function derive(mock: MockExecutor, enabled = true): ReturnType<typeof deriveUnitRunStatus> {
-  return deriveUnitRunStatus(mock, { serviceUnit: SERVICE, timerUnit: TIMER, enabled })
+  // The journal read is the store's; here an unbounded read of the fixture unit
+  // (the shape the retired module default produced for a directory it cannot stat).
+  const readJournal = () => readUnitJournal(mock, SERVICE, { from: 'none' }, '/nonexistent-anas-dir')
+  return deriveUnitRunStatus(mock, { serviceUnit: SERVICE, timerUnit: TIMER, enabled, readJournal })
 }
 
 describe('unit run status — shape 1: live service properties win', () => {
@@ -285,7 +288,7 @@ describe('unit run status — a unit\'s journal starts at its unit file\'s birth
 
   it('no unit file → unbounded read (fail-open), same argv as before', async () => {
     const mock = unitMock({ service: REBOOTED, journal: SUCCESS_LINE })
-    assert.equal(await readUnitJournal(mock, SERVICE, '/nonexistent-anas-dir'), SUCCESS_LINE)
+    assert.equal(await readUnitJournal(mock, SERVICE, { from: 'file-birth' }, '/nonexistent-anas-dir'), SUCCESS_LINE)
   })
 
   it('a RE-CREATED unit with a predecessor\'s result lines in the journal reads never-run', async () => {
@@ -304,7 +307,7 @@ describe('unit run status — a unit\'s journal starts at its unit file\'s birth
         serviceUnit: SERVICE,
         timerUnit: TIMER,
         enabled: true,
-        readJournal: () => readUnitJournal(executor, SERVICE, dir),
+        readJournal: () => readUnitJournal(executor, SERVICE, { from: 'file-birth' }, dir),
       })
       assert.equal(st.lastRunResult, 'never-run')
       assert.equal(st.lastRunAt, null)
@@ -331,7 +334,7 @@ describe('unit run status — a unit\'s journal starts at its unit file\'s birth
         serviceUnit: SERVICE,
         timerUnit: TIMER,
         enabled: true,
-        readJournal: () => readUnitJournal(executor, SERVICE, dir),
+        readJournal: () => readUnitJournal(executor, SERVICE, { from: 'file-birth' }, dir),
       })
       assert.equal(st.source, 'journal')
       assert.equal(st.lastRunResult, 'failure')

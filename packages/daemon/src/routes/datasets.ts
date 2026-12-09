@@ -7,9 +7,11 @@ import type { ConfirmStore } from '../safety/confirm.js'
 import type { Advisory, Gate, GuardSpec, ObjectView, Refusal } from '../safety/guard.js'
 import type { AccessObject, AccessService, SetAccessPlan } from '../services/access.js'
 import type { IscsiPaths } from '../services/iscsi.js'
+import type { PoolReferenceStores } from '../services/pool-references.js'
 import type { PveFootprint } from '../services/pve-footprint.js'
 import type { ReplicaTargetRead } from '../services/replication-holds.js'
 import type { Transport } from '../services/replication-transport.js'
+import type { ReplicationTaskStore } from '../services/replication-units.js'
 import { CloneSnapshotRequest, configPathKey, CreateDatasetRequest as CreateDatasetRequestSchema, CreateSnapshotRequest, DatasetPath, DestroyDatasetQuery, lunGrowGuidance, PoolName, RenameSnapshotRequest, reservedDatasetSegment, RollbackSnapshotQuery, sameConfigPath, SetAccessRequest, SnapshotName, UpdateDatasetPropertiesRequest as UpdateDatasetPropertiesRequestSchema } from '@anas/shared'
 import { parseZfsJson } from '../parsers/utils.js'
 import { parseDatasetGet, parseSnapshotList, parseSnapshotNames, parseVolblocksizeDefault, parseZfsList, ZFS_DATASET_ABSENT_RE, zfsListArgs, zfsSnapshotDetailArgs, zfsSnapshotListArgs, zfsSweepSnapshotListArgs } from '../parsers/zfs-list.js'
@@ -444,6 +446,15 @@ export async function datasetRoutes(
      */
     systemdDir?: string
     /**
+     * The replication task store the server built once (own.13 2a fold) — the
+     * hold-description and replica-target reads ask it instead of building a
+     * second store on the same directory. Absent (a test registering these
+     * routes alone) the reads build one from `systemdDir`.
+     */
+    replicationStore?: ReplicationTaskStore
+    /** The server's task stores for the reference readers (own.13 2a fold); absent, each is built from `systemdDir`. */
+    stores?: PoolReferenceStores
+    /**
      * PVE's cluster members file (`/etc/pve/.members`): this node's name, from
      * which the replica-target predicate computes the hold tag of a peer chain
      * sending here (repl.guard). Defaults to the transport's own default.
@@ -472,6 +483,7 @@ export async function datasetRoutes(
     pveFootprint: () => loadPveFootprint(executor),
     transport,
     ...(opts.systemdDir ? { systemdDir: opts.systemdDir } : {}),
+    ...(opts.replicationStore ? { store: opts.replicationStore } : {}),
   })
 
   /**
@@ -933,7 +945,7 @@ export async function datasetRoutes(
     const named: string[] = []
     const nodename = (await readMembers(membersFile).catch(() => null))?.nodename ?? null
     for (const name of held)
-      named.push(`${name} ${(await describeHolds(holds.get(name)!, opts.systemdDir, { dataset: name.split('@')[0], nodename })).join(', ')}`)
+      named.push(`${name} ${(await describeHolds(holds.get(name)!, opts.systemdDir, { dataset: name.split('@')[0], nodename }, opts.replicationStore)).join(', ')}`)
     return named.join('; ')
   }
 
@@ -968,6 +980,7 @@ export async function datasetRoutes(
       ...(opts.smbConfPath ? { smbConfPath: opts.smbConfPath } : {}),
       ...(opts.exportsPath ? { exportsPath: opts.exportsPath } : {}),
       ...(opts.systemdDir ? { systemdDir: opts.systemdDir } : {}),
+      ...(opts.stores ? { stores: opts.stores } : {}),
       ...(opts.fstabPath ? { fstabPath: opts.fstabPath } : {}),
     })
     return [
@@ -1364,7 +1377,7 @@ export async function datasetRoutes(
     if (tags.length === 0)
       return null
     const nodename = (await readMembers(membersFile).catch(() => null))?.nodename ?? null
-    const holders = (await describeHolds(tags, opts.systemdDir, { dataset: o.dataset, nodename })).join(', ')
+    const holders = (await describeHolds(tags, opts.systemdDir, { dataset: o.dataset, nodename }, opts.replicationStore)).join(', ')
     return conflict(`Renaming '${o.snapName}' is refused: it is ${holders}. Replication into or from '${o.dataset}' finds its common snapshot by this name; `
       + 'renamed, the next run cannot see it and may report the target as diverged. Nothing was renamed. '
       + `To rename it anyway, release ${tags.length > 1 ? 'those holds' : 'that hold'} first (zfs release <tag> ${o.snapName}): `
@@ -2030,6 +2043,7 @@ export async function datasetRoutes(
       readonly: true,
       nodename: async () => (await readMembers(membersFile))?.nodename ?? null,
       ...(opts.systemdDir ? { systemdDir: opts.systemdDir } : {}),
+      ...(opts.replicationStore ? { store: opts.replicationStore } : {}),
     })
   }
 

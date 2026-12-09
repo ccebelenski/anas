@@ -170,86 +170,15 @@
         return false;
     }
 
-    // cr3: a list that could not be read is not an empty list. A grid whose
-    // load failed shows a line above its rows saying so, with the reason; the
-    // rows of the last successful read stay (marked as possibly out of date),
-    // and with none the empty-grid text is withheld — "No replication tasks
-    // defined" under a failed read would state what nobody read.
-    // `grid._anasEmptyText` keeps the grid's own empty text for a later
-    // successful load.
-    function showLoadState(grid, what, err) {
-        if (!grid || grid.destroyed || grid.destroying) {
-            return;
-        }
-        var bar = null;
-        var view = null;
-        try {
-            bar = grid.down('#loadFail');
-            view = grid.getView();
-        } catch (eFind) {
-            bar = null;
-        }
-        if (view && grid._anasEmptyText === undefined) {
-            grid._anasEmptyText = view.emptyText;
-        }
-        var failed = err !== undefined && err !== null;
-        var rows = 0;
-        try {
-            rows = grid.getStore().getCount();
-        } catch (eCount) {
-            rows = 0;
-        }
-        try {
-            if (failed) {
-                var reason = ANAS.errText(err);
-                var tail = rows
-                    ? t('the rows below are from the last successful read and may be out of date.')
-                    : t('the list is unknown, not empty.');
-                if (bar) {
-                    bar.update('<span style="color:var(--anas-danger,#c23b2c);">'
-                        + '<i class="fa fa-exclamation-triangle" aria-hidden="true" style="margin-right:6px;"></i>'
-                        + enc(what + ' ' + t('could not be read') + ': ' + reason + ' — ' + tail)
-                        + '</span>');
-                    bar.show();
-                }
-                if (typeof grid.addCls === 'function') {
-                    grid.addCls('anas-repl-load-failed');
-                }
-                if (view) {
-                    view.emptyText = '';
-                    if (typeof view.setStyle === 'function') {
-                        view.setStyle('opacity', rows ? '0.6' : '1');
-                    }
-                    if (typeof view.refresh === 'function') {
-                        view.refresh();
-                    }
-                }
-            } else {
-                if (bar) {
-                    bar.hide();
-                }
-                if (typeof grid.removeCls === 'function') {
-                    grid.removeCls('anas-repl-load-failed');
-                }
-                if (view) {
-                    view.emptyText = grid._anasEmptyText;
-                    if (typeof view.setStyle === 'function') {
-                        view.setStyle('opacity', '1');
-                    }
-                }
-            }
-        } catch (eShow) {
-            ANAS.warn('replication load state failed: ' + ANAS.errText(eShow));
-        }
-    }
-
-    // The hidden line a grid shows its load failure in (showLoadState).
-    function loadFailCfg() {
+    // own.13 change 5: the hidden top-docked line a TASK grid names the units
+    // the daemon could not read in (showUnreadableTasks). Docked on the grid
+    // like the load-failure bar, so the loader's scope is the grid itself.
+    function unreadableNoteCfg() {
         return {
             xtype: 'component',
             dock: 'top',
-            itemId: 'loadFail',
-            cls: 'anas-repl-load-fail',
+            itemId: 'replUnreadableNote',
+            cls: 'anas-repl-unreadable-note',
             hidden: true,
             padding: '6 10',
             html: '',
@@ -545,6 +474,14 @@
 
     // ---- Load / reload the task grid ---------------------------------------
 
+    // own.13 change 5: the task units the daemon could not read or parse
+    // (`unreadableTasks`) above the grid, or hidden when there are none. Filled
+    // on every list load and cleared when the read fails. The note is docked on
+    // the grid (like the load-failure bar), so the grid itself is its scope.
+    function showUnreadableTasks(grid, list) {
+        ANAS.showUnreadableNote(grid, 'replUnreadableNote', list, t('Replication tasks'));
+    }
+
     // `quiet` skips the loading mask so the timed poll refreshes in place with
     // no visible flash; the selected row is restored by task name so the poll
     // doesn't drop it (the mounts/backup pattern applied back here).
@@ -600,7 +537,8 @@
             } catch (e2) {
                 ANAS.warn('replication grid load failed: ' + ANAS.errText(e2));
             }
-            showLoadState(grid, t('The replication tasks'), null);
+            showUnreadableTasks(grid, res && res.unreadableTasks);
+            ANAS.showLoadState(grid, t('The replication tasks'), null);
             if (priorName) {
                 try {
                     var idx = grid.getStore().findExact('name', priorName);
@@ -626,9 +564,12 @@
                 // non-fatal
             }
             ANAS.warn('replication tasks load failed: ' + ANAS.errText(err));
+            // own.13 change 5: a failed read clears the unreadable-unit note —
+            // it described a list this read could not see.
+            showUnreadableTasks(grid, []);
             // cr3: said on the grid, not only in the console — and the rows
             // the grid already had stay, marked, instead of "no tasks".
-            showLoadState(grid, t('The replication tasks'), err);
+            ANAS.showLoadState(grid, t('The replication tasks'), err);
         });
     }
 
@@ -683,6 +624,10 @@
     ANAS.replication.deleteTask = deleteTask;
     // The grid's Last run cell, exposed for the pill harness (lastrun-pill.harness.mjs).
     ANAS.replication.renderLastRun = renderLastRun;
+    // own.13 change 5: the unreadable-unit note's entry point, exposed for
+    // cr3-followup.harness.mjs (a reply with rows shows the note; without, it
+    // hides). Its scope is the task grid the note is docked on.
+    ANAS.replication.showUnreadableTasks = showUnreadableTasks;
     ANAS.replication.renderPlan = renderPlan;
     // Review of cr3: exposed for cr3-replication.harness.mjs.
     ANAS.replication.loadOnceSnapshots = loadOnceSnapshots;
@@ -1338,7 +1283,7 @@
             } catch (eLoad) {
                 ANAS.warn('remotes grid load failed: ' + ANAS.errText(eLoad));
             }
-            showLoadState(grid, t('The remotes registry'), null);
+            ANAS.showLoadState(grid, t('The remotes registry'), null);
             // cr.62 (review L9): the GET only READS the cluster key — it no
             // longer creates one on first sight — so a node that never made one
             // answers ''. The window says so and offers Create, a POST (Sys.Modify).
@@ -1362,7 +1307,7 @@
             ANAS.alertMsg('Load failed', t('Failed to load the remotes registry') + ': ' + ANAS.errText(err));
             // cr3: the grid says so too — an empty grid under "No remotes
             // registered" was the failed first load's whole picture.
-            showLoadState(grid, t('The remotes registry'), err);
+            ANAS.showLoadState(grid, t('The remotes registry'), err);
         });
     }
 
@@ -1579,7 +1524,7 @@
                         store: store,
                         selModel: { mode: 'SINGLE' },
                         emptyText: t('No remotes registered'),
-                        dockedItems: [loadFailCfg()],
+                        dockedItems: [ANAS.loadFailCfg()],
                         columns: [
                             { text: t('Name'), dataIndex: 'name', width: 130, renderer: Ext.String.htmlEncode },
                             { text: t('Connection'), dataIndex: 'host', flex: 1, minWidth: 180,
@@ -3712,7 +3657,7 @@
                 store: store,
                 selModel: { mode: 'SINGLE' },
                 emptyText: t('No replication tasks defined'),
-                dockedItems: [loadFailCfg()],
+                dockedItems: [unreadableNoteCfg(), ANAS.loadFailCfg()],
                 columns: [
                     {
                         text: t('Name'),

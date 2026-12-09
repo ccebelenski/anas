@@ -1,7 +1,16 @@
 import type { CommandExecutor } from '../executor/types.js'
 
-/** `/usr/bin/systemctl` — the one spelling for every reload through systemd. */
+/**
+ * The binary paths the unit plumbing and the config-file reloads go through:
+ * one home so those callers cannot spell them apart. This module imports only
+ * a type, so the unit plumbing and the run-status reads can both import it
+ * with no cycle. It is not yet every systemd/journald call ANAS makes:
+ * routes/dashboard.ts, services/mounts.ts, services/smb-conf-owner.ts and
+ * services/zfs-import-unit.ts still hold their own systemctl literal,
+ * services/ahr-scrub.ts its own journalctl one, and server.ts its fixtures.
+ */
 export const SYSTEMCTL = '/usr/bin/systemctl'
+export const JOURNALCTL = '/usr/bin/journalctl'
 
 /**
  * An initramfs rebuild gets its own budget: it re-reads every module under

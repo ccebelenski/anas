@@ -29,6 +29,7 @@ import type { Gate, GuardPass, GuardSpec, ObjectView, Refusal } from '../safety/
 import type { ConsistencyFacts } from '../services/backup-consistency.js'
 import type { BackupReposPaths } from '../services/backup-repos.js'
 import type { PathKindProbe, SelectionFacts } from '../services/backup-restore-files.js'
+import type { BackupTaskStore } from '../services/backup-units.js'
 import type { TargetObject } from '../services/iscsi-guard.js'
 import type { BackingRefusal, ResolvedAhrPool, ResolvedBacking } from '../services/iscsi-mutate.js'
 import type { IscsiPaths, IscsiReadContext } from '../services/iscsi.js'
@@ -36,7 +37,6 @@ import type { SourceClaims } from '../services/source-claims.js'
 import type { TaskUnitRead, UnitTaskObject } from '../services/task-units.js'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
 import {
   BACKUP_SKIPPED_OFF_WEEK,
   BackupBrowseRequest,
@@ -127,31 +127,7 @@ import {
   tcpReachable,
 } from '../services/backup-runner.js'
 import { destroyTaskZfsTransients, listTaskZfsTransients } from '../services/backup-snapshots.js'
-import {
-  BACKUP_UNIT_KIND,
-  clearCancelledRunFailedState,
-  deriveTaskStatus,
-  DISABLED_HISTORY_NOTE,
-  effectiveSchedule,
-  gateRun,
-  mergeBackupTaskUpdate,
-  readAllTasks,
-  readAllTasksChecked,
-  readRecentJournal,
-  readRunActive,
-  readTask,
-  readTaskChecked,
-  readUnitTexts,
-  removeTaskUnits,
-  runningDirectJobFields,
-  runningDirectJobProgress,
-  runningRunConflictMessage,
-  serviceUnitName,
-  superviseRun,
-  taskFileExists,
-  validateSchedule,
-  writeTaskUnits,
-} from '../services/backup-units.js'
+import { DISABLED_HISTORY_NOTE, mergeBackupTaskUpdate, validateSchedule } from '../services/backup-units.js'
 import { fstabFile } from '../services/fstab-file.js'
 import { CONFIGFS_TARGET_ROOT } from '../services/iscsi-configfs.js'
 import { conflict, foreignGate, imageRestoreGates, lunClaims, lunNameFreeGate, saveableGate, targetView } from '../services/iscsi-guard.js'
@@ -165,7 +141,7 @@ import { imageArchiveScan, NESTED_SCAN_PREVIEW_TIMEOUT_S, scanArchives, scanNest
 import { FILE_RESTORE_MARK_ATTR, jobRecordLifetime, readRestoreMark, restoreEndSentence, restoreJobsOf } from '../services/restore-mark.js'
 import { datasetSourceClaims, pathSourceClaims, unlockedSourcesLine } from '../services/source-claims.js'
 import { notThereClause, readSourceGuardFacts, unmountedMountFor, unreadableFactsRefusal } from '../services/source-guard.js'
-import { activeRunDeleteRefusal, readUnitStoreEntry, readUnitTaskObject, runStateUnreadableRefusal, serviceUnitRevision, taskRunInFlight, unreadableTaskUnitRefusal } from '../services/task-units.js'
+import { activeRunDeleteRefusal, effectiveSchedule, runStateUnreadableRefusal, serviceUnitRevision, TaskUnitUnreadableError, unreadableUnitRows } from '../services/task-units.js'
 import { requireIdentity } from './identity.js'
 
 /**
@@ -252,8 +228,8 @@ export interface BackupRouteOptions {
   confirmStore?: ConfirmStore
   /** Registry + creds paths (pmxcfs registry / 0600 secret files). */
   paths: BackupReposPaths
-  /** systemd unit directory (the task store). Overridable for tests. */
-  systemdDir: string
+  /** The backup task store (the systemd units are it), built once by the server. */
+  store: BackupTaskStore
   /**
    * backup2.4 — the iSCSI read layer's paths, for the LUN-source picker. All
    * overridable for tests; absent means the real configfs / saveconfig /
@@ -313,7 +289,7 @@ function CONFLICT(version: number) {
 }
 
 export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOptions) {
-  const { executor, jobQueue, paths, systemdDir, confirmStore, fstabPath = fstabFile.configuredPath(), mdadmConfPath } = opts
+  const { executor, jobQueue, paths, store, confirmStore, fstabPath = fstabFile.configuredPath(), mdadmConfPath } = opts
   const iscsiPaths: IscsiPaths = opts.iscsiPaths ?? {}
 
   /**
@@ -603,7 +579,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
     // under password auth refuses a token writer, and vice-versa). Surface it.
     let advisory: string | undefined
     if (existing && existing.authType !== repo.authType) {
-      const referencing = (await readAllTasks(systemdDir)).filter(t => t.repository === name)
+      const referencing = (await store.readAllTasks()).filter(t => t.repository === name)
       if (referencing.length) {
         advisory = `Auth style changed to '${repo.authType}'. Tasks (${referencing.map(t => t.name).join(', ')}) `
           + 'write existing PBS groups owned by the previous auth-id; PBS will refuse the new auth-id until a '
@@ -722,15 +698,21 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
    * cannot tell whether it uses the repository.
    */
   async function repoReferencingTasks(name: string): Promise<{ referencing: string[] } | { unreadable: string }> {
-    const checked = await readAllTasksChecked(systemdDir)
-    if (checked.unreadable.length) {
-      const first = checked.unreadable[0]!
+    const list = await store.list()
+    // An unlistable directory was a thrown read here before own.13 0b; the
+    // store answers it as a value now, so the door throws the same sentence as
+    // a task unit ANAS could not read — the server answers both 503 UNAVAILABLE
+    // (own.13 4: "ANAS could not read its own store" is never a bare 500).
+    if (list.code === 'unlistable')
+      throw new TaskUnitUnreadableError(list.reason)
+    if (list.unreadable.length) {
+      const first = list.unreadable[0]!
       return {
-        unreadable: `Task unit ${join(systemdDir, serviceUnitName(first.name))} could not be read, `
+        unreadable: `Task unit ${store.serviceUnitPath(first.name)} could not be read, `
           + `so ANAS cannot tell whether it uses repository '${name}'. Fix or remove that file, then try again.`,
       }
     }
-    return { referencing: checked.tasks.filter(t => t.repository === name).map(t => t.name) }
+    return { referencing: list.items.filter(t => t.repository === name).map(t => t.name) }
   }
 
   // --- POST /backup/repos/test — staged diagnosis ---------------------------
@@ -882,10 +864,10 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
    */
   function logCancelledRun(name: string): null {
     server.log.info(`backup task '${name}' cancelled — no notification sent`)
-    void clearCancelledRunFailedState(executor, name)
+    void store.clearCancelledRunFailedState(executor, name)
       .then((reset) => {
         if (reset)
-          server.log.info(`backup task '${name}': ${serviceUnitName(name)} left systemd's failed list after its cancelled run`)
+          server.log.info(`backup task '${name}': ${store.serviceUnitName(name)} left systemd's failed list after its cancelled run`)
       })
       .catch(() => undefined)
     return null
@@ -1033,27 +1015,33 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
    * false on a collision.
    */
   async function guardGroupUnique(task: BackupTask, reply: FastifyReply, previous?: BackupTask | null): Promise<boolean> {
-    const [checked, reg, pbsRead] = await Promise.all([
-      readAllTasksChecked(systemdDir),
+    const [list, reg, pbsRead] = await Promise.all([
+      store.list(),
       readBackupRepos(paths),
       readPbsStoragesChecked(),
     ])
+    // An unlistable directory was a thrown read here before own.13 0b; the
+    // store answers it as a value now, so the door throws the same sentence as
+    // a task unit ANAS could not read — the server answers both 503 UNAVAILABLE
+    // (own.13 4).
+    if (list.code === 'unlistable')
+      throw new TaskUnitUnreadableError(list.reason)
     // cr3 review2 (7): a task whose unit could not be read or parsed may write
     // this very group — uniqueness cannot be judged, so the save is refused
     // (fail closed), naming it, rather than judged over a list that silently
     // lacks it.
-    if (checked.unreadable.length) {
+    if (list.unreadable.length) {
       reply.code(503)
       reply.send({
         error: {
           code: 'UNAVAILABLE',
-          message: `The backup group's uniqueness cannot be checked: ${checked.unreadable.map(u => `backup task '${u.name}' - ${u.reason}`).join('; ')}. `
+          message: `The backup group's uniqueness cannot be checked: ${list.unreadable.map(u => `backup task '${u.name}' - ${u.reason}`).join('; ')}. `
             + 'Nothing was saved; fix or delete that unit first.',
         },
       })
       return false
     }
-    const all = checked.tasks
+    const all = list.items
     // cr3.backup: without PVE's storages a pve:<id> task's namespace is unknown,
     // and a group collision could pass unseen — refuse rather than guess. The
     // group key carries the repository, so only a pve:<id> task (now or before
@@ -1089,17 +1077,22 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
     // cr3 (INVENTED-STATE-H1): a unit file that could not be read or parsed is
     // LISTED by name (additive `unreadableTasks`), never dropped as if the
     // task did not exist.
-    const [checked, reg] = await Promise.all([readAllTasksChecked(systemdDir), readBackupRepos(paths)])
-    const tasks = checked.tasks
+    const [list, reg] = await Promise.all([store.list(), readBackupRepos(paths)])
+    // own.13 4: the list's own store could not be read — 503 UNAVAILABLE with
+    // the list's sentence, as every other "ANAS could not read its own store"
+    // answer in this area, never a bare 500.
+    if (list.code === 'unlistable')
+      throw new TaskUnitUnreadableError(list.reason)
+    const tasks = list.items
     // Merge tier-1 PVE repos so a task targeting `pve:<id>` still joins its datastore.
     const joinRepos = await reposForJoin(reg.repos)
     const data = await Promise.all(
       tasks.map(async (task): Promise<BackupTaskEntry> => {
         const [st, revision] = await Promise.all([
-          deriveTaskStatus(executor, task),
+          store.deriveTaskStatus(executor, task),
           // cr3.backup: the revision the update guard binds, for the lost-update
           // check (`?expectedRevision=`). An unreadable unit leaves it absent.
-          readUnitTexts(systemdDir, task.name).then(u => serviceUnitRevision(u.unit), () => undefined),
+          store.readUnitTexts(task.name).then(u => serviceUnitRevision(u.unit), () => undefined),
         ])
         // rclone.3 human-pass finding 2 (backup parity): while the run actually
         // executes, the running DIRECT job's progress text rides on the row —
@@ -1112,7 +1105,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
           lastRunAt: st.lastRunAt,
           nextRunAt: st.nextRunAt,
           overdue: st.overdue,
-          ...(st.runActive ? runningDirectJobFields(jobQueue, task.name) : {}),
+          ...(st.runActive ? store.runningDirectJobFields(jobQueue, task.name) : {}),
           ...(st.lastRunNote ? { lastRunNote: st.lastRunNote } : {}),
         }
         // backup2.9 — a block task's LUN NAME is read live: the unit stores the
@@ -1133,7 +1126,9 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
         return entry
       }),
     )
-    return { data, ...(checked.unreadable.length ? { unreadableTasks: checked.unreadable } : {}) }
+    // The reply's row shape is { name, reason } — the list's own row also
+    // carries the file name and the why code, which no consumer reads.
+    return { data, ...(list.unreadable.length ? { unreadableTasks: unreadableUnitRows(list.unreadable) } : {}) }
   })
 
   // --- POST /backup/tasks/preview-nested — the wizard's boundary scan -------
@@ -1289,7 +1284,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
     }
     const name = nameParsed.data
 
-    const task = await readTask(systemdDir, name)
+    const task = await store.readTask(name)
     if (!task) {
       reply.code(404)
       return { error: { code: 'NOT_FOUND', message: `Backup task '${name}' not found` } }
@@ -1307,9 +1302,9 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
     // "not known" to the UI, so the schema's optional field is untouched.
     const [reg, st, units, journal] = await Promise.all([
       readBackupRepos(paths),
-      deriveTaskStatus(executor, task),
-      readUnitTexts(systemdDir, name),
-      readRecentJournal(executor, name),
+      store.deriveTaskStatus(executor, task),
+      store.readUnitTexts(name),
+      store.readRecentJournal(executor, name),
     ])
     const joinRepos = await reposForJoin(reg.repos)
     // The last run's NOTES (backup2 fix-ups): the run's completion toast points
@@ -1330,7 +1325,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
       lastRunAt: st.lastRunAt,
       nextRunAt: st.nextRunAt,
       overdue: st.overdue,
-      ...(st.runActive ? runningDirectJobFields(jobQueue, name) : {}),
+      ...(st.runActive ? store.runningDirectJobFields(jobQueue, name) : {}),
       ...(st.lastRunNote ? { lastRunNote: st.lastRunNote } : {}),
       unit: units.unit,
       timer: units.timer,
@@ -1356,7 +1351,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
 
   const backupTaskView = (name: string): ObjectView<UnitTaskObject<BackupTask>> => ({
     what: `Backup task '${name}'`,
-    read: () => readUnitTaskObject(readTask, readUnitTexts, systemdDir, name),
+    read: () => store.readUnitTaskObject(name),
     id: async o => ({ task: o.task.name }),
     notFound: () => ({ status: 404, code: 'NOT_FOUND', message: `Backup task '${name}' not found` }),
     unbound: () => `Could not read backup task '${name}' — refusing`,
@@ -1371,7 +1366,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
    */
   async function backupTaskActiveRunGate(name: string): Promise<Refusal | null> {
     try {
-      const inFlight = await taskRunInFlight(jobQueue, 'backup.task.run', executor, BACKUP_UNIT_KIND, name)
+      const inFlight = await store.taskRunInFlight(jobQueue, executor, name)
       return inFlight.job || inFlight.unit ? activeRunDeleteRefusal(`Backup task '${name}'`, inFlight) : null
     }
     catch {
@@ -1390,13 +1385,13 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
       operation: 'backup.task.create',
       object: {
         what: `Backup task '${name}'`,
-        read: async () => ({ existing: await readTaskChecked(systemdDir, name) }),
+        read: async () => ({ existing: await store.readTaskChecked(name) }),
         id: async () => ({ task: name }),
         unbound: () => `Could not read backup tasks — refusing`,
       },
       gates: [async (o) => {
         if (o.existing.state === 'unreadable')
-          return unreadableTaskUnitRefusal(BACKUP_UNIT_KIND, name, o.existing)
+          return store.unreadableTaskUnitRefusal(name, o.existing)
         return o.existing.state === 'task'
           ? { status: 409, code: 'CONFLICT', message: `Backup task '${name}' already exists` }
           : null
@@ -1427,7 +1422,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
       // read answers 503 naming the file, never a 404 saying it is not there.
       object: {
         what: `Backup task '${name}'`,
-        read: () => readUnitStoreEntry(readUnitTexts, systemdDir, name),
+        read: () => store.readUnitStoreEntry(name),
         id: async () => ({ task: name }),
         notFound: () => ({ status: 404, code: 'NOT_FOUND', message: `Backup task '${name}' not found` }),
         unbound: () => `Could not read backup task '${name}' — refusing`,
@@ -1489,7 +1484,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
       'backup.task.create',
       { ...identity, params: { task: task.name } },
       guarded(spec, pre, async () => {
-        await writeTaskUnits(executor, systemdDir, task)
+        await store.writeTaskUnits(executor, task)
         return { created: task.name }
       }),
       { locks: pre.locks },
@@ -1577,7 +1572,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
       'backup.task.update',
       { ...identity, params: { task: name } },
       guarded(spec, pre, async () => {
-        await writeTaskUnits(executor, systemdDir, task)
+        await store.writeTaskUnits(executor, task)
         return { updated: name }
       }),
       { locks: pre.locks },
@@ -1612,7 +1607,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
       'backup.task.remove',
       { ...identity, params: { task: name } },
       guarded(spec, pre, async (_now, ctx) => {
-        await removeTaskUnits(executor, systemdDir, name)
+        await store.removeTaskUnits(executor, name)
         // cr3.backup L9: no run of this task comes again, so nothing else
         // would ever sweep its transients (a run sweeps only where its
         // archives sit now). Destroyed here, under the dataset claims taken
@@ -1663,10 +1658,17 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
     if (direct && identity.user !== TASK_RUNNER_USER)
       return sendRefusal(reply, directFromClientRefusal(`Backup task '${name}'`))
 
-    if (!(await taskFileExists(systemdDir, name))) {
+    // own.13 2a (C4): Run-Now reads the task as the edit door does. Absent
+    // still answers 404; a unit that is present and cannot be read, does not
+    // parse or names another task answers the edit door's 503 naming the file
+    // (TaskUnitUnreadableError), so a task ANAS cannot read never starts.
+    const read = await store.readTaskChecked(name)
+    if (read.state === 'absent') {
       reply.code(404)
       return { error: { code: 'NOT_FOUND', message: `Backup task '${name}' not found` } }
     }
+    if (read.state === 'unreadable')
+      throw new TaskUnitUnreadableError(store.unreadableTaskUnitMessage(name, read))
 
     // rclone.3 human-pass finding 1 (backup parity — the same gate, the same
     // sentence shape, as the Cloud Sync run door): a run already in flight
@@ -1675,13 +1677,13 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
     // who can see the row. When the task's direct run is executing, its live
     // progress quotes in the sentence.
     if (!direct) {
-      const run = await readRunActive(executor, name)
+      const run = await store.readRunActive(executor, name)
       if (run.active) {
         reply.code(409)
         return {
           error: {
             code: 'CONFLICT',
-            message: runningRunConflictMessage(name, run, runningDirectJobProgress(jobQueue, name)),
+            message: store.runningRunConflictMessage(name, run, store.runningDirectJobProgress(jobQueue, name)),
           },
         }
       }
@@ -1700,7 +1702,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
     // ITS read and refuses STATE_CHANGED when it needs one the job does not
     // hold (an archive path edited onto another filesystem while the run
     // waited behind the update that holds the task key).
-    const sourceTask = direct ? await readTask(systemdDir, name) : null
+    const sourceTask = direct ? await store.readTask(name) : null
     const source = sourceTask
       ? await pathSourceClaims(executor, sourceTask.archives.map(a => a.path), readAhrTopology, mdadmConfPath)
       : { claims: [], unlocked: [], unread: [], resolved: new Map() }
@@ -1718,7 +1720,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
       async (updateProgress, ctx) => {
         if (!direct) {
           // The manual/UI path: run through the task's own unit and supervise it.
-          return superviseRun(executor, name, { onProgress: updateProgress })
+          return store.superviseRun(executor, name, { onProgress: updateProgress })
         }
         const unlocked = unlockedSourcesLine(source.unlocked)
         if (unlocked)
@@ -1737,7 +1739,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
         // service takes its own through `checkCancel`;
         // `assertRunNotCancelled` is the one shared check).
         // The unit's own execution: run pbc in the daemon (NEVER systemctl).
-        const task = await readTask(systemdDir, name)
+        const task = await store.readTask(name)
         if (!task)
           throw new Error(`Backup task '${name}' not found`)
 
@@ -1760,7 +1762,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
           // is not gated (explicit user intent), and every other cadence is pure
           // OnCalendar with nothing to gate. It NEVER notifies (16.12): the gate
           // produced no run, and the cron jobs it replaces produced no mail.
-          const gate = await gateRun(executor, task)
+          const gate = await store.gateRun(executor, task)
           if (!gate.run) {
             updateProgress(`backup task '${name}': ${gate.detail}`)
             return { status: BACKUP_SKIPPED_OFF_WEEK, archives: [], reason: gate.detail }
@@ -1909,7 +1911,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
     if (!identity)
       return
 
-    const stored = await readTask(systemdDir, name)
+    const stored = await store.readTask(name)
     const repository = req.repository ?? stored?.repository
     const backupId = req.backupId ?? stored?.backupId
     const retention = req.retention ?? stored?.retention
@@ -2052,7 +2054,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
     const given = bodyNs?.trim() || undefined
     if (!taskName)
       return readDepsFor(reference, reply, given)
-    const task = await readTask(systemdDir, taskName)
+    const task = await store.readTask(taskName)
     if (!task) {
       reply.code(404)
       reply.send({ error: { code: 'NOT_FOUND', message: `Backup task '${taskName}' not found` } })
@@ -2188,7 +2190,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
     }
     const name = nameParsed.data
 
-    const task = await readTask(systemdDir, name)
+    const task = await store.readTask(name)
     if (!task) {
       reply.code(404)
       return { error: { code: 'NOT_FOUND', message: `Backup task '${name}' not found` } }
@@ -3276,7 +3278,7 @@ export async function backupRoutes(server: FastifyInstance, opts: BackupRouteOpt
       // namespace and snapshot group must be exactly the task's. Before, any
       // snapshot whose archive shared the NAME was restored into the task's
       // live directory, with no confirm for a single file.
-      const task = await readTask(systemdDir, req.task)
+      const task = await store.readTask(req.task)
       const why = task
         ? taskHomeMismatch(task, effectiveNamespace(task, deps.repo), req.repo, deps.namespace, req.snapshot)
         : `there is no backup task '${req.task}'`

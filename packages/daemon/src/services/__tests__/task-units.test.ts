@@ -2,15 +2,15 @@ import type { TaskCadence } from '@anas/shared'
 import type { ExecResult } from '../../executor/types.js'
 import type { TaskStatusSubject, TaskUnitKind } from '../task-units.js'
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
-import { BACKUP_SKIP_EXIT_CODE, TASK_CANCELLED_EXIT_CODE } from '@anas/shared'
+import { BACKUP_SKIP_EXIT_CODE, CloudSyncTask as CloudSyncTaskSchema, TASK_CANCELLED_EXIT_CODE } from '@anas/shared'
 import { MockExecutor } from '../../executor/mock.js'
 import { JobCancelledError, JobQueue } from '../../jobs/queue.js'
 import { BACKUP_UNIT_KIND } from '../backup-units.js'
-import { CLOUD_UNIT_KIND } from '../cloud-units.js'
+import { CLOUD_UNIT_KIND, cloudTasks, parseServiceUnit, renderServiceUnit, renderTimerUnit } from '../cloud-units.js'
 import {
   buildTaskWarnings,
   classifyTrigger,
@@ -34,7 +34,6 @@ import {
   serviceUnitName,
   superviseTaskRun,
   sweepOrphanTaskStamps,
-  taskFileExists,
   taskStampPath,
   timerUnitName,
   validateSchedule,
@@ -60,6 +59,8 @@ import { withStampDir } from './stamp-dir.js'
 const SYSTEMCTL = '/usr/bin/systemctl'
 const SYSTEMD_ANALYZE = '/usr/bin/systemd-analyze'
 const JOURNALCTL = '/usr/bin/journalctl'
+/** No unit exists at this dir, so a journal read stays unbounded — the fixtures' argv (no --since). */
+const NO_DIR = '/nonexistent/anas-task-units'
 const TASK = 'offsite'
 const SERVICE = 'anas-cloud-offsite.service'
 const TIMER = 'anas-cloud-offsite.timer'
@@ -80,6 +81,24 @@ function showBlob(props: Record<string, string>): string {
 
 function ok(stdout: string): ExecResult {
   return { stdout, stderr: '', exitCode: 0 }
+}
+
+/** The marked task JSON a unit file carries, as written (the store's own fields included). */
+function markedJson(text: string): Record<string, unknown> {
+  const line = text.split('\n').find(l => l.includes('X-ANAS-Task='))!
+  return JSON.parse(line.slice(line.indexOf('X-ANAS-Task=') + 'X-ANAS-Task='.length)) as Record<string, unknown>
+}
+
+/** A valid cloud sync task under `name`. */
+function cloudSyncTask(name: string) {
+  return CloudSyncTaskSchema.parse({ name, source: '/tank/p', remote: 'gt', path: '', schedule: 'daily' })
+}
+
+/** A MockExecutor answering every systemctl call with success (unit writes/removals). */
+function systemctlOk(): MockExecutor {
+  const mock = new MockExecutor()
+  mock.addFixture({ command: SYSTEMCTL, result: ok('') })
+  return mock
 }
 
 /** `systemctl show` fixtures for the status derivation (service + timer). */
@@ -194,6 +213,14 @@ const OK_JOURNAL = [
   '2026-09-20T02:00:07+0000 anas-pve systemd[1]: anas-cloud-offsite.service: Deactivated successfully.',
 ].join('\n')
 
+/** A journalctl mock for one unit bounded at `sinceMs` (no `--since` when null). */
+function boundedJournalMock(unit: string, sinceMs: number | null, journal = OK_JOURNAL): MockExecutor {
+  const since = sinceMs === null ? [] : ['--since', `@${Math.floor(sinceMs / 1000)}`]
+  const mock = new MockExecutor()
+  mock.addFixture({ command: JOURNALCTL, args: ['-u', unit, ...since, '-n', '200', '-o', 'short-iso', '--no-pager'], result: ok(journal) })
+  return mock
+}
+
 const SKIPPED_JOURNAL = [
   '2026-09-20T02:00:01+0000 anas-pve anas-cloud-offsite[1001]: {"task":"offsite","result":{"status":"skipped-off-week","reason":"ISO week 39 is odd, this task runs even weeks"}}',
   '2026-09-20T02:00:01+0000 anas-pve systemd[1]: anas-cloud-offsite.service: Deactivated successfully.',
@@ -236,11 +263,7 @@ describe('task units — status derivation under the cloud prefix', () => {
   })
 
   it('ENABLED with a future next run reads success and is not overdue', async () => {
-    const st = await deriveTaskStatus(
-      CLOUD_UNIT_KIND,
-      statusMock({ exitTs: 'Sun 2026-09-20 02:00:07 UTC', nextTs: futureUsec }),
-      task(),
-    )
+    const st = await deriveTaskStatus(CLOUD_UNIT_KIND, NO_DIR, statusMock({ exitTs: 'Sun 2026-09-20 02:00:07 UTC', nextTs: futureUsec }), task())
     assert.equal(st.lastRunResult, 'success')
     assert.equal(st.lastRunAt, '2026-09-20T02:00:07.000Z')
     assert.equal(st.overdue, false)
@@ -248,36 +271,24 @@ describe('task units — status derivation under the cloud prefix', () => {
   })
 
   it('ENABLED with a next elapse in the PAST is overdue (the timer never caught up)', async () => {
-    const st = await deriveTaskStatus(
-      CLOUD_UNIT_KIND,
-      statusMock({ exitTs: 'Sun 2026-09-20 02:00:07 UTC', nextTs: pastUsec }),
-      task({ enabled: true }),
-    )
+    const st = await deriveTaskStatus(CLOUD_UNIT_KIND, NO_DIR, statusMock({ exitTs: 'Sun 2026-09-20 02:00:07 UTC', nextTs: pastUsec }), task({ enabled: true }))
     assert.equal(st.overdue, true)
   })
 
   it('DISABLED reports `disabled` with no run to date, and is never overdue (F9)', async () => {
-    const st = await deriveTaskStatus(
-      CLOUD_UNIT_KIND,
-      statusMock({ nextTs: pastUsec }),
-      task({ enabled: false }),
-    )
+    const st = await deriveTaskStatus(CLOUD_UNIT_KIND, NO_DIR, statusMock({ nextTs: pastUsec }), task({ enabled: false }))
     assert.equal(st.lastRunResult, 'disabled')
     assert.equal(st.lastRunAt, null)
     assert.equal(st.overdue, false)
   })
 
   it('ENABLED with no retained history reads `never-run`, never a fabricated success', async () => {
-    const st = await deriveTaskStatus(CLOUD_UNIT_KIND, statusMock({ nextTs: futureUsec }), task())
+    const st = await deriveTaskStatus(CLOUD_UNIT_KIND, NO_DIR, statusMock({ nextTs: futureUsec }), task())
     assert.equal(st.lastRunResult, 'never-run')
   })
 
   it('a FAILED unit reads failure', async () => {
-    const st = await deriveTaskStatus(
-      CLOUD_UNIT_KIND,
-      statusMock({ active: 'failed', result: 'exit-code', execStatus: '1', exitTs: 'Sun 2026-09-20 02:00:03 UTC' }),
-      task(),
-    )
+    const st = await deriveTaskStatus(CLOUD_UNIT_KIND, NO_DIR, statusMock({ active: 'failed', result: 'exit-code', execStatus: '1', exitTs: 'Sun 2026-09-20 02:00:03 UTC' }), task())
     assert.equal(st.lastRunResult, 'failure')
   })
 
@@ -291,22 +302,12 @@ describe('task units — status derivation under the cloud prefix', () => {
       nextTs: futureTs,
     }
 
-    const recent = await deriveTaskStatus(
-      CLOUD_UNIT_KIND,
-      statusMock({ ...skipped, journal: successJournal(stamp(now - 8 * DAY_MS)) }),
-      task({ cadence: BIWEEKLY }),
-      now,
-    )
+    const recent = await deriveTaskStatus(CLOUD_UNIT_KIND, NO_DIR, statusMock({ ...skipped, journal: successJournal(stamp(now - 8 * DAY_MS)) }), task({ cadence: BIWEEKLY }), now)
     assert.equal(recent.lastRunResult, 'skipped')
     assert.equal(recent.lastSuccessAt, new Date(now - 8 * DAY_MS).toISOString())
     assert.equal(recent.overdue, false)
 
-    const stale = await deriveTaskStatus(
-      CLOUD_UNIT_KIND,
-      statusMock({ ...skipped, journal: successJournal(stamp(now - 15 * DAY_MS)) }),
-      task({ cadence: BIWEEKLY }),
-      now,
-    )
+    const stale = await deriveTaskStatus(CLOUD_UNIT_KIND, NO_DIR, statusMock({ ...skipped, journal: successJournal(stamp(now - 15 * DAY_MS)) }), task({ cadence: BIWEEKLY }), now)
     assert.equal(stale.overdue, true)
   })
 
@@ -314,13 +315,13 @@ describe('task units — status derivation under the cloud prefix', () => {
     // A live skipped run (this boot's exit timestamp): with no record at all the
     // reboot fallback reads the journal by design (taskstatus.1).
     const mock = statusMock({ execStatus: String(BACKUP_SKIP_EXIT_CODE), exitTs: 'Tue 2026-09-22 02:00:01 UTC', journal: '' })
-    const st = await deriveTaskStatus(CLOUD_UNIT_KIND, mock, task(), Date.now())
+    const st = await deriveTaskStatus(CLOUD_UNIT_KIND, NO_DIR, mock, task(), Date.now())
     assert.equal(st.lastSuccessAt, null)
     assert.equal(mock.calls.some(c => c.command === JOURNALCTL), false)
   })
 
   it('every source fails OPEN: an executor with no fixtures blanks nothing', async () => {
-    const st = await deriveTaskStatus(CLOUD_UNIT_KIND, new MockExecutor(), task())
+    const st = await deriveTaskStatus(CLOUD_UNIT_KIND, NO_DIR, new MockExecutor(), task())
     assert.equal(st.lastRunResult, 'unknown')
     assert.equal(st.lastRunAt, null)
     assert.equal(st.nextRunAt, null)
@@ -333,7 +334,7 @@ describe('task units — the last run survives a reboot (taskstatus.1 wiring)', 
   // proves the task kinds reach it with their own units and result map.
   it('empty post-reboot props + the runner\'s result line → that verdict and time (backup and cloud)', async () => {
     for (const kind of [BACKUP_UNIT_KIND, CLOUD_UNIT_KIND]) {
-      const st = await deriveTaskStatus(kind, statusMock({ kind, journal: successJournal('2026-10-05T02:00:07+0000', [], kind) }), task())
+      const st = await deriveTaskStatus(kind, NO_DIR, statusMock({ kind, journal: successJournal('2026-10-05T02:00:07+0000', [], kind) }), task())
       assert.equal(st.lastRunResult, 'success')
       assert.equal(st.lastRunAt, '2026-10-05T02:00:07.000Z')
       assert.equal(st.lastRunNote, undefined)
@@ -345,7 +346,7 @@ describe('task units — the last run survives a reboot (taskstatus.1 wiring)', 
     // reads the journal AND the weekly cadence asks for the last success.
     const skip = `2026-10-05T02:00:09+0000 anas-pve anas-cloud-${TASK}[901]: {"task":"${TASK}","result":{"status":"skipped-off-week"}}`
     const mock = statusMock({ journal: successJournal('2026-09-28T02:00:07+0000', [skip]), lastTrigger: 'Mon 2026-10-05 02:00:00 UTC' })
-    const st = await deriveTaskStatus(CLOUD_UNIT_KIND, mock, task({ cadence: { kind: 'weekly', days: ['Mon'], time: '02:00' } }), Date.UTC(2026, 9, 6))
+    const st = await deriveTaskStatus(CLOUD_UNIT_KIND, NO_DIR, mock, task({ cadence: { kind: 'weekly', days: ['Mon'], time: '02:00' } }), Date.UTC(2026, 9, 6))
     assert.equal(st.lastRunResult, 'skipped')
     assert.equal(st.lastSuccessAt, '2026-09-28T02:00:07.000Z')
     assert.equal(mock.calls.filter(c => c.command === JOURNALCTL).length, 1)
@@ -355,7 +356,7 @@ describe('task units — the last run survives a reboot (taskstatus.1 wiring)', 
 
   it('a disabled task with no live record reads disabled without touching the journal', async () => {
     const mock = statusMock({ journal: successJournal('2026-10-05T02:00:07+0000') })
-    const st = await deriveTaskStatus(CLOUD_UNIT_KIND, mock, task({ enabled: false }))
+    const st = await deriveTaskStatus(CLOUD_UNIT_KIND, NO_DIR, mock, task({ enabled: false }))
     assert.equal(st.lastRunResult, 'disabled')
     assert.equal(st.lastRunAt, null)
     assert.equal(mock.calls.some(c => c.command === JOURNALCTL), false)
@@ -363,7 +364,7 @@ describe('task units — the last run survives a reboot (taskstatus.1 wiring)', 
 
   it('empty post-reboot props + no result line + the timer stamp → unknown with the note', async () => {
     const mock = statusMock({ journal: '', lastTrigger: 'Mon 2026-10-05 02:00:00 UTC' })
-    const st = await deriveTaskStatus(CLOUD_UNIT_KIND, mock, task())
+    const st = await deriveTaskStatus(CLOUD_UNIT_KIND, NO_DIR, mock, task())
     assert.equal(st.lastRunResult, 'unknown')
     assert.equal(st.lastRunAt, '2026-10-05T02:00:00.000Z')
     assert.equal(st.lastRunNote, 'ran at 2026-10-05 02:00 UTC; result not retained across the reboot')
@@ -373,11 +374,11 @@ describe('task units — the last run survives a reboot (taskstatus.1 wiring)', 
 describe('task units — journald reads under the cloud prefix', () => {
   it('readRecentJournal reads the CLOUD unit and fails open to ""', async () => {
     const mock = journalMock(OK_JOURNAL)
-    assert.match(await readRecentJournal(CLOUD_UNIT_KIND, mock, TASK), /anas-cloud-offsite/)
+    assert.match(await readRecentJournal(CLOUD_UNIT_KIND, NO_DIR, mock, TASK), /anas-cloud-offsite/)
     assert.deepEqual(mock.calls[0].args, ['-u', SERVICE, '-n', '200', '-o', 'short-iso', '--no-pager'])
     // A journal fixture for the BACKUP unit is not this task's journal.
-    assert.equal(await readRecentJournal(BACKUP_UNIT_KIND, mock, TASK), '')
-    assert.equal(await readRecentJournal(CLOUD_UNIT_KIND, new MockExecutor(), TASK), '')
+    assert.equal(await readRecentJournal(BACKUP_UNIT_KIND, NO_DIR, mock, TASK), '')
+    assert.equal(await readRecentJournal(CLOUD_UNIT_KIND, NO_DIR, new MockExecutor(), TASK), '')
   })
 
   it('messageFromJournalLine strips the syslog prefix, bracket or not', () => {
@@ -406,10 +407,10 @@ describe('task units — journald reads under the cloud prefix', () => {
       '2026-09-15T02:00:01+0000 anas-pve anas-cloud-offsite[930]: {"task":"offsite","result":{"status":"skipped-off-week","reason":"off week"}}',
       '2026-09-22T02:00:03+0000 anas-pve anas-cloud-offsite[940]: Error: directory not found',
     ])
-    assert.equal(await readLastSuccessAt(CLOUD_UNIT_KIND, journalMock(journal), TASK), '2026-09-08T02:00:07.000Z')
+    assert.equal(await readLastSuccessAt(CLOUD_UNIT_KIND, NO_DIR, journalMock(journal), TASK), '2026-09-08T02:00:07.000Z')
     // No record (rotated journal / never run) is null, never a guess.
-    assert.equal(await readLastSuccessAt(CLOUD_UNIT_KIND, journalMock(''), TASK), null)
-    assert.equal(await readLastSuccessAt(CLOUD_UNIT_KIND, new MockExecutor(), TASK), null)
+    assert.equal(await readLastSuccessAt(CLOUD_UNIT_KIND, NO_DIR, journalMock(''), TASK), null)
+    assert.equal(await readLastSuccessAt(CLOUD_UNIT_KIND, NO_DIR, new MockExecutor(), TASK), null)
   })
 
   it('failureDetailFromJournal prefers the verbatim Error line over systemd boilerplate', () => {
@@ -467,6 +468,260 @@ describe('task units — journald reads under the cloud prefix', () => {
   })
 })
 
+describe('task units — the store binds kind and directory once (own.13 0a)', () => {
+  it('a journal read bounds at the unit\'s createdAt in the STORE\'S dir', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'anas-store-dir-'))
+    try {
+      const stored = CloudSyncTaskSchema.parse({
+        name: TASK,
+        source: '/tank/pictures',
+        remote: 'backblaze',
+        path: 'pve1/pictures',
+        mode: 'copy',
+        schedule: '*-*-* 02:00:00',
+      })
+      const store = cloudTasks(dir)
+      const writes = new MockExecutor()
+      writes.addFixture({ command: SYSTEMCTL, result: ok('') })
+      await store.writeTaskUnits(writes, stored)
+      // The bound is when the UNIT was created, carried in the marked JSON
+      // (own.13 0b) and read from THIS dir's file — what is new here is that
+      // the store, not the caller, supplies the directory.
+      const created = markedJson(await readFile(join(dir, SERVICE), 'utf-8')).createdAt as string
+      assert.ok(Date.parse(created) > 0)
+      const argv = ['-u', SERVICE, '--since', `@${Math.floor(Date.parse(created) / 1000)}`, '-n', '200', '-o', 'short-iso', '--no-pager']
+      const mock = new MockExecutor()
+      mock.addFixture({ command: JOURNALCTL, args: argv, result: ok(OK_JOURNAL) })
+      assert.match(await store.readRecentJournal(mock, TASK), /anas-cloud-offsite/)
+      assert.deepEqual(mock.calls[0].args, argv)
+      // No unit file in its dir → no bound, exactly as before.
+      const unbounded = journalMock(OK_JOURNAL)
+      await cloudTasks(NO_DIR).readRecentJournal(unbounded, TASK)
+      assert.deepEqual(unbounded.calls[0].args, ['-u', SERVICE, '-n', '200', '-o', 'short-iso', '--no-pager'])
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('task units — own.13 0b: one list answer', () => {
+  it('a missing directory and a file where the directory should be are both unlistable (own.13 2a)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'anas-list-'))
+    try {
+      const missingDir = join(dir, 'absent')
+      const missing = await cloudTasks(missingDir).list()
+      assert.ok(missing.code === 'unlistable')
+      assert.equal(missing.reason, `the cloud sync task units in ${missingDir} could not be listed (the directory does not exist)`)
+      const notDir = join(dir, 'systemd')
+      await writeFile(notDir, 'not a directory', 'utf-8')
+      const list = await cloudTasks(notDir).list()
+      assert.ok(list.code === 'unlistable')
+      assert.equal(list.reason, `the cloud sync task units in ${notDir} could not be listed (ENOTDIR)`)
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('one good unit, and the three rows that are not a task', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'anas-list-'))
+    try {
+      await writeFile(join(dir, 'anas-cloud-good.service'), renderServiceUnit(cloudSyncTask('good')), 'utf-8')
+      await mkdir(join(dir, 'anas-cloud-unread.service'))
+      await writeFile(join(dir, 'anas-cloud-legacy.service'), '# X-ANAS-Task={not json\n', 'utf-8')
+      await writeFile(join(dir, 'anas-cloud-renamed.service'), renderServiceUnit(cloudSyncTask('original')), 'utf-8')
+      const list = await cloudTasks(dir).list()
+      assert.ok(list.code === 'ok')
+      assert.deepEqual(list.items.map(t => t.name), ['good'])
+      assert.deepEqual(list.unreadable.map(u => [u.name, u.file, u.why]), [
+        ['legacy', 'anas-cloud-legacy.service', 'parsed'],
+        ['renamed', 'anas-cloud-renamed.service', 'name-mismatch'],
+        ['unread', 'anas-cloud-unread.service', 'read'],
+      ])
+      const renamed = list.unreadable.find(u => u.why === 'name-mismatch')!
+      assert.equal(renamed.reason, 'its unit file anas-cloud-renamed.service names the task \'original\', not \'renamed\'')
+      assert.match(list.unreadable.find(u => u.why === 'read')!.reason, /its unit file anas-cloud-unread\.service could not be read \(EISDIR\)/)
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('the fail-open reader skips a mismatched unit with a warning naming both names', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'anas-list-'))
+    const warnings: string[] = []
+    const original = console.warn
+    try {
+      await writeFile(join(dir, 'anas-cloud-good.service'), renderServiceUnit(cloudSyncTask('good')), 'utf-8')
+      await writeFile(join(dir, 'anas-cloud-renamed.service'), renderServiceUnit(cloudSyncTask('original')), 'utf-8')
+      console.warn = (msg?: unknown) => {
+        warnings.push(String(msg))
+      }
+      assert.deepEqual((await cloudTasks(dir).readAllTasks()).map(t => t.name), ['good'])
+    }
+    finally {
+      console.warn = original
+      await rm(dir, { recursive: true, force: true })
+    }
+    assert.ok(warnings.some(w => /\[cloud\] skipping anas-cloud-renamed\.service: its unit file anas-cloud-renamed\.service names the task 'original', not 'renamed'/.test(w)), warnings.join('\n'))
+  })
+
+  it('a single read refuses a unit whose stored name contradicts its file name', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'anas-list-'))
+    try {
+      await writeFile(join(dir, 'anas-cloud-renamed.service'), renderServiceUnit(cloudSyncTask('original')), 'utf-8')
+      const read = await cloudTasks(dir).readTaskChecked('renamed')
+      assert.ok(read.state === 'unreadable')
+      assert.equal(read.path, join(dir, 'anas-cloud-renamed.service'))
+      assert.equal(read.reason, 'its unit file anas-cloud-renamed.service names the task \'original\', not \'renamed\'')
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('a mismatched unit is still deletable: the raw-text entry answers it', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'anas-list-'))
+    try {
+      await writeFile(join(dir, 'anas-cloud-renamed.service'), renderServiceUnit(cloudSyncTask('original')), 'utf-8')
+      const entry = await cloudTasks(dir).readUnitStoreEntry('renamed')
+      assert.ok(entry)
+      assert.match(entry.unit, /X-ANAS-Task=/)
+      assert.match(entry.unit, /"name":"original"/)
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('task units — own.13 0b: a task\'s history survives an edit', () => {
+  const OLD = '2020-05-01T12:00:00.000Z'
+  const OLD_MS = Date.parse(OLD)
+
+  it('an edit keeps the createdAt an existing unit carries, and the journal bound with it', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'anas-history-'))
+    try {
+      // A unit created years ago, written out by hand.
+      await writeFile(join(dir, SERVICE), renderServiceUnit(cloudSyncTask(TASK), OLD), 'utf-8')
+      const before = boundedJournalMock(SERVICE, OLD_MS)
+      await cloudTasks(dir).readRecentJournal(before, TASK)
+      const argv = ['-u', SERVICE, '--since', `@${Math.floor(OLD_MS / 1000)}`, '-n', '200', '-o', 'short-iso', '--no-pager']
+      assert.deepEqual(before.calls[0].args, argv)
+      // The edit rewrites the files (atomic rename: a NEW file birth) but must
+      // keep the task's own birthday.
+      await cloudTasks(dir).writeTaskUnits(systemctlOk(), { ...cloudSyncTask(TASK), path: 'pve1/moved' })
+      assert.equal(markedJson(await readFile(join(dir, SERVICE), 'utf-8')).createdAt, OLD)
+      const after = boundedJournalMock(SERVICE, OLD_MS)
+      await cloudTasks(dir).readRecentJournal(after, TASK)
+      assert.deepEqual(after.calls[0].args, argv)
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('a unit without the field keeps its birth-time bound and gains the field at its next save with that instant', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'anas-history-'))
+    try {
+      await writeFile(join(dir, SERVICE), renderServiceUnit(cloudSyncTask(TASK)), 'utf-8')
+      const st = await stat(join(dir, SERVICE))
+      const birth = st.birthtimeMs > 0 ? st.birthtimeMs : st.ctimeMs
+      const argv = ['-u', SERVICE, '--since', `@${Math.floor(birth / 1000)}`, '-n', '200', '-o', 'short-iso', '--no-pager']
+      const born = boundedJournalMock(SERVICE, birth)
+      await cloudTasks(dir).readRecentJournal(born, TASK)
+      assert.deepEqual(born.calls[0].args, argv)
+      // The next save records the instant the unit was born — the history it
+      // already had does not move.
+      await cloudTasks(dir).writeTaskUnits(systemctlOk(), cloudSyncTask(TASK))
+      const saved = markedJson(await readFile(join(dir, SERVICE), 'utf-8')).createdAt as string
+      assert.equal(Math.floor(Date.parse(saved) / 1000), Math.floor(birth / 1000))
+      const next = boundedJournalMock(SERVICE, Date.parse(saved))
+      await cloudTasks(dir).readRecentJournal(next, TASK)
+      assert.deepEqual(next.calls[0].args, argv)
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('a createdAt in the future is not believed: the journal binds at the file birth and the next save records that', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'anas-history-'))
+    try {
+      // A unit hand-written with a createdAt far past any clock this store will
+      // see. Believed, it would bound every journal read past the task's own
+      // history (the two reviews of 0b reproduced exactly this).
+      const FUTURE = '2099-01-01T00:00:00.000Z'
+      await writeFile(join(dir, SERVICE), renderServiceUnit(cloudSyncTask(TASK), FUTURE), 'utf-8')
+      const st = await stat(join(dir, SERVICE))
+      const birth = st.birthtimeMs > 0 ? st.birthtimeMs : st.ctimeMs
+      assert.ok(Date.parse(FUTURE) > Date.now(), 'the fixture carries a future instant')
+      const argv = ['-u', SERVICE, '--since', `@${Math.floor(birth / 1000)}`, '-n', '200', '-o', 'short-iso', '--no-pager']
+      const bounded = boundedJournalMock(SERVICE, birth)
+      await cloudTasks(dir).readRecentJournal(bounded, TASK)
+      assert.deepEqual(bounded.calls[0].args, argv, 'the read falls back to the file birth, not the future instant')
+      // The next save records the birth it fell back to — a future field is
+      // replaced, exactly as a missing or unparseable one is.
+      await cloudTasks(dir).writeTaskUnits(systemctlOk(), cloudSyncTask(TASK))
+      const saved = markedJson(await readFile(join(dir, SERVICE), 'utf-8')).createdAt as string
+      assert.equal(Math.floor(Date.parse(saved) / 1000), Math.floor(birth / 1000))
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('delete and re-create starts a new createdAt and a new journal bound', async () => {
+    await withStampDir(async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'anas-history-'))
+      try {
+        await writeFile(join(dir, SERVICE), renderServiceUnit(cloudSyncTask(TASK), OLD), 'utf-8')
+        const store = cloudTasks(dir)
+        await store.removeTaskUnits(systemctlOk(), TASK)
+        assert.deepEqual(await readdir(dir), [])
+        await new Promise(r => setTimeout(r, 10))
+        await store.writeTaskUnits(systemctlOk(), cloudSyncTask(TASK))
+        const ms = Date.parse(markedJson(await readFile(join(dir, SERVICE), 'utf-8')).createdAt as string)
+        assert.ok(ms > OLD_MS)
+        const argv = ['-u', SERVICE, '--since', `@${Math.floor(ms / 1000)}`, '-n', '200', '-o', 'short-iso', '--no-pager']
+        const bound = boundedJournalMock(SERVICE, ms)
+        await store.readRecentJournal(bound, TASK)
+        assert.deepEqual(bound.calls[0].args, argv)
+      }
+      finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    })
+  })
+
+  it('a failed edit puts the previous text back, createdAt and all', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'anas-history-'))
+    try {
+      const original = renderServiceUnit(cloudSyncTask(TASK), OLD)
+      await writeFile(join(dir, SERVICE), original, 'utf-8')
+      await writeFile(join(dir, TIMER), renderTimerUnit(cloudSyncTask(TASK)), 'utf-8')
+      const failing = new MockExecutor()
+      failing.addFixture({ command: SYSTEMCTL, args: ['daemon-reload'], result: { stdout: '', stderr: 'boom', exitCode: 1 } })
+      failing.addFixture({ command: SYSTEMCTL, result: ok('') })
+      await assert.rejects(cloudTasks(dir).writeTaskUnits(failing, { ...cloudSyncTask(TASK), path: 'pve1/moved' }), /boom/)
+      assert.equal(await readFile(join(dir, SERVICE), 'utf-8'), original)
+    }
+    finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('a task parsed from a unit carrying createdAt has no createdAt key', async () => {
+    // The shared schemas strip it (no `.strict()`), so no API reply or request
+    // ever carries the store's own field.
+    const parsed = parseServiceUnit(renderServiceUnit(cloudSyncTask(TASK), OLD))
+    assert.ok(parsed)
+    assert.equal('createdAt' in parsed, false)
+    assert.equal('createdAt' in CloudSyncTaskSchema.parse({ ...cloudSyncTask(TASK), createdAt: OLD }), false)
+  })
+})
+
 describe('task units — trigger classification under the cloud prefix', () => {
   it('classifyTrigger: the TIMER fired it iff its last trigger is not older than this run', () => {
     const started = 'Tue 2026-09-22 02:00:00 UTC'
@@ -491,7 +746,7 @@ describe('task units — trigger classification under the cloud prefix', () => {
 describe('task units — the biweekly parity gate under the cloud prefix', () => {
   it('no cadence: never gated, and nothing is read at all', async () => {
     const mock = new MockExecutor()
-    const d = await gateRun(CLOUD_UNIT_KIND, mock, task(), new Date(2026, 8, 22))
+    const d = await gateRun(CLOUD_UNIT_KIND, NO_DIR, mock, task(), new Date(2026, 8, 22))
     assert.equal(d.run, true)
     assert.equal(d.reason, 'ungated')
     assert.equal(mock.calls.length, 0)
@@ -501,7 +756,7 @@ describe('task units — the biweekly parity gate under the cloud prefix', () =>
   // (EVEN) — and the cadence above runs EVEN weeks.
   it('an EVEN-week scheduled fire of an even-parity task runs, without a journal read', async () => {
     const mock = triggerFixtures(journalMock(successJournal('2026-09-15T02:00:07+0000')), 'Tue 2026-09-29 02:00:00 UTC')
-    const d = await gateRun(CLOUD_UNIT_KIND, mock, task({ cadence: BIWEEKLY }), new Date(2026, 8, 29, 2, 0))
+    const d = await gateRun(CLOUD_UNIT_KIND, NO_DIR, mock, task({ cadence: BIWEEKLY }), new Date(2026, 8, 29, 2, 0))
     assert.equal(d.run, true)
     assert.equal(d.reason, 'on-week')
     assert.equal(mock.calls.some(c => c.command === JOURNALCTL), false)
@@ -509,7 +764,7 @@ describe('task units — the biweekly parity gate under the cloud prefix', () =>
 
   it('an ODD-week scheduled fire skips, reading the journal for the heal check', async () => {
     const mock = triggerFixtures(journalMock(successJournal('2026-09-15T02:00:07+0000')), 'Tue 2026-09-22 02:00:00 UTC')
-    const d = await gateRun(CLOUD_UNIT_KIND, mock, task({ cadence: BIWEEKLY }), new Date(2026, 8, 22, 2, 0))
+    const d = await gateRun(CLOUD_UNIT_KIND, NO_DIR, mock, task({ cadence: BIWEEKLY }), new Date(2026, 8, 22, 2, 0))
     assert.equal(d.run, false)
     assert.equal(d.reason, 'off-week')
     assert.ok(mock.calls.some(c => c.command === JOURNALCTL))
@@ -518,14 +773,14 @@ describe('task units — the biweekly parity gate under the cloud prefix', () =>
   it('the HEAL rule: an off week runs anyway when a full period passed without a success', async () => {
     const stale = new Date(Date.UTC(2026, 7, 25, 2, 0, 0)).toISOString().replace('.000Z', '+0000')
     const mock = triggerFixtures(journalMock(successJournal(stale)), 'Tue 2026-09-22 02:00:00 UTC')
-    const d = await gateRun(CLOUD_UNIT_KIND, mock, task({ cadence: BIWEEKLY }), new Date(2026, 8, 22, 2, 0))
+    const d = await gateRun(CLOUD_UNIT_KIND, NO_DIR, mock, task({ cadence: BIWEEKLY }), new Date(2026, 8, 22, 2, 0))
     assert.equal(d.run, true)
     assert.equal(d.reason, 'heal')
   })
 
   it('no last-success record at all: run rather than risk a missed one', async () => {
     const mock = triggerFixtures(journalMock(''), 'Tue 2026-09-22 02:00:00 UTC')
-    const d = await gateRun(CLOUD_UNIT_KIND, mock, task({ cadence: BIWEEKLY }), new Date(2026, 8, 22, 2, 0))
+    const d = await gateRun(CLOUD_UNIT_KIND, NO_DIR, mock, task({ cadence: BIWEEKLY }), new Date(2026, 8, 22, 2, 0))
     assert.equal(d.run, true)
     assert.equal(d.reason, 'no-record')
   })
@@ -533,7 +788,7 @@ describe('task units — the biweekly parity gate under the cloud prefix', () =>
   it('a MANUAL run of an off-week task is never gated', async () => {
     // No timer trigger stamp → classifyTrigger says manual, and the gate opens.
     const mock = journalMock(successJournal('2026-09-15T02:00:07+0000'))
-    const d = await gateRun(CLOUD_UNIT_KIND, mock, task({ cadence: BIWEEKLY }), new Date(2026, 8, 22, 2, 0))
+    const d = await gateRun(CLOUD_UNIT_KIND, NO_DIR, mock, task({ cadence: BIWEEKLY }), new Date(2026, 8, 22, 2, 0))
     assert.equal(d.run, true)
     assert.equal(d.reason, 'manual')
   })
@@ -568,12 +823,7 @@ describe('task units — Run-Now supervision under the cloud prefix', () => {
       journal: OK_JOURNAL,
     })
     const progress: string[] = []
-    const run = await superviseTaskRun<{ status?: string, bytes?: number }>(
-      CLOUD_UNIT_KIND,
-      mock,
-      TASK,
-      { ...FAST, onProgress: m => progress.push(m) },
-    )
+    const run = await superviseTaskRun<{ status?: string, bytes?: number }>(CLOUD_UNIT_KIND, NO_DIR, mock, TASK, { ...FAST, onProgress: m => progress.push(m) })
     assert.equal(run.status, 'success')
     assert.equal(run.alreadyRunning, false)
     assert.equal(run.reason, undefined)
@@ -592,7 +842,7 @@ describe('task units — Run-Now supervision under the cloud prefix', () => {
       ],
       journal: FAILED_JOURNAL,
     })
-    await assert.rejects(superviseTaskRun(CLOUD_UNIT_KIND, mock, TASK, FAST), /couldn't connect SSH/)
+    await assert.rejects(superviseTaskRun(CLOUD_UNIT_KIND, NO_DIR, mock, TASK, FAST), /couldn't connect SSH/)
   })
 
   it('a failed run with NO journal line still throws, naming the kind and the task', async () => {
@@ -604,7 +854,7 @@ describe('task units — Run-Now supervision under the cloud prefix', () => {
       journal: '',
     })
     await assert.rejects(
-      superviseTaskRun(CLOUD_UNIT_KIND, mock, TASK, FAST),
+      superviseTaskRun(CLOUD_UNIT_KIND, NO_DIR, mock, TASK, FAST),
       /cloud sync task 'offsite' failed \(see the recent journal\)/,
     )
   })
@@ -618,7 +868,7 @@ describe('task units — Run-Now supervision under the cloud prefix', () => {
       ],
       journal: SKIPPED_JOURNAL,
     })
-    const run = await superviseTaskRun<{ status?: string, reason?: string }>(CLOUD_UNIT_KIND, mock, TASK, FAST)
+    const run = await superviseTaskRun<{ status?: string, reason?: string }>(CLOUD_UNIT_KIND, NO_DIR, mock, TASK, FAST)
     assert.equal(run.status, 'skipped')
     assert.match(run.helper?.reason ?? '', /ISO week 39 is odd/)
   })
@@ -633,7 +883,7 @@ describe('task units — Run-Now supervision under the cloud prefix', () => {
       journal: OK_JOURNAL,
     })
     const progress: string[] = []
-    const run = await superviseTaskRun(CLOUD_UNIT_KIND, mock, TASK, { ...FAST, onProgress: m => progress.push(m) })
+    const run = await superviseTaskRun(CLOUD_UNIT_KIND, NO_DIR, mock, TASK, { ...FAST, onProgress: m => progress.push(m) })
     assert.equal(run.alreadyRunning, true)
     assert.equal(run.status, 'success')
     assert.equal(mock.calls.some(c => c.args[0] === 'start'), false)
@@ -649,7 +899,7 @@ describe('task units — Run-Now supervision under the cloud prefix', () => {
       journal: '',
     })
     let clock = 0
-    const run = await superviseTaskRun(CLOUD_UNIT_KIND, mock, TASK, {
+    const run = await superviseTaskRun(CLOUD_UNIT_KIND, NO_DIR, mock, TASK, {
       pollIntervalMs: 0,
       timeoutMs: 10,
       sleep: noopSleep,
@@ -671,7 +921,7 @@ describe('task units — Run-Now supervision under the cloud prefix', () => {
       startExit: 1,
       startStderr: `Failed to start ${SERVICE}: Unit not found.`,
     })
-    await assert.rejects(superviseTaskRun(CLOUD_UNIT_KIND, mock, TASK, FAST), /Unit not found/)
+    await assert.rejects(superviseTaskRun(CLOUD_UNIT_KIND, NO_DIR, mock, TASK, FAST), /Unit not found/)
   })
 })
 
@@ -760,7 +1010,7 @@ describe('task units — the Run-Now gate inputs (rclone.3 human-pass findings)'
       result: ok(showBlob({ ActiveState: 'active', Result: 'success' })),
     })
     mock.addFixture({ command: SYSTEMCTL, args: ['show', TIMER, '-p', TIMER_STATUS_PROPS], result: ok('NextElapseUSecRealtime=n/a\n') })
-    const st = await deriveTaskStatus(CLOUD_UNIT_KIND, mock, task())
+    const st = await deriveTaskStatus(CLOUD_UNIT_KIND, NO_DIR, mock, task())
     assert.equal(st.runActive, true)
   })
 })
@@ -784,11 +1034,7 @@ describe('task units — a cancelled run (rclone.5)', () => {
   })
 
   it('the status carries "cancelled by <user> at <time>" from the runner\'s result line, and never warns', async () => {
-    const st = await deriveTaskStatus(
-      CLOUD_UNIT_KIND,
-      statusMock({ active: 'failed', result: 'exit-code', execStatus: '130', exitTs: 'Thu 2026-09-25 14:02:20 UTC', journal: CANCELLED_JOURNAL }),
-      task(),
-    )
+    const st = await deriveTaskStatus(CLOUD_UNIT_KIND, NO_DIR, statusMock({ active: 'failed', result: 'exit-code', execStatus: '130', exitTs: 'Thu 2026-09-25 14:02:20 UTC', journal: CANCELLED_JOURNAL }), task())
     assert.equal(st.lastRunResult, 'cancelled')
     assert.equal(st.lastRunNote, 'cancelled by alice@pve at 2026-09-25T14:02:11.000Z')
     assert.equal(st.lastRunAt, '2026-09-25T14:02:20.000Z')
@@ -796,14 +1042,10 @@ describe('task units — a cancelled run (rclone.5)', () => {
   })
 
   it('no note once the journal has rotated past the line — and none for any other result', async () => {
-    const rotated = await deriveTaskStatus(
-      CLOUD_UNIT_KIND,
-      statusMock({ active: 'failed', result: 'exit-code', execStatus: '130', exitTs: 'Thu 2026-09-25 14:02:20 UTC', journal: '' }),
-      task(),
-    )
+    const rotated = await deriveTaskStatus(CLOUD_UNIT_KIND, NO_DIR, statusMock({ active: 'failed', result: 'exit-code', execStatus: '130', exitTs: 'Thu 2026-09-25 14:02:20 UTC', journal: '' }), task())
     assert.equal(rotated.lastRunResult, 'cancelled')
     assert.equal(rotated.lastRunNote, undefined)
-    const ok = await deriveTaskStatus(CLOUD_UNIT_KIND, statusMock({ exitTs: 'Sun 2026-09-20 02:00:07 UTC', journal: CANCELLED_JOURNAL }), task())
+    const ok = await deriveTaskStatus(CLOUD_UNIT_KIND, NO_DIR, statusMock({ exitTs: 'Sun 2026-09-20 02:00:07 UTC', journal: CANCELLED_JOURNAL }), task())
     assert.equal(ok.lastRunNote, undefined)
   })
 
@@ -817,7 +1059,7 @@ describe('task units — a cancelled run (rclone.5)', () => {
       journal: CANCELLED_JOURNAL,
     })
     await assert.rejects(
-      superviseTaskRun(CLOUD_UNIT_KIND, mock, TASK, FAST),
+      superviseTaskRun(CLOUD_UNIT_KIND, NO_DIR, mock, TASK, FAST),
       (err: unknown) => err instanceof JobCancelledError && err.message === 'cancelled by alice@pve at 2026-09-25T14:02:11.000Z',
     )
   })
@@ -912,33 +1154,32 @@ describe('task units — dashboard warnings in the kind\'s own category', () => 
     assert.equal(warnings[1].message, 'Cloud sync task \'overdue\' is overdue — check the Cloud Sync view')
   })
 
-  it('collectTaskWarnings derives from the store\'s own reader; a failed read throws (cr3 INVENTED-STATE-H1)', async () => {
+  it('collectTaskWarnings derives from the store\'s own list; an unlistable read throws (cr3 INVENTED-STATE-H1)', async () => {
     const mock = statusMock({ active: 'failed', result: 'exit-code', execStatus: '1', exitTs: 'Sun 2026-09-20 02:00:03 UTC' })
     const warnings = await collectTaskWarnings(
       CLOUD_UNIT_KIND,
       mock,
       '/etc/systemd/system',
-      async () => [task()],
+      { code: 'ok', items: [task()], unreadable: [] },
     )
     assert.equal(warnings.length, 1)
     assert.equal(warnings[0].category, 'cloud')
     assert.match(warnings[0].message, /last run failed/)
 
-    // cr3 INVENTED-STATE-H1: a reader that throws is a FAILED read, never "no
+    // cr3 INVENTED-STATE-H1: an unlistable store is a FAILED read, never "no
     // warnings" — the dashboard's readDashboardSection marks the section
-    // unavailable on the throw.
-    await assert.rejects(collectTaskWarnings(CLOUD_UNIT_KIND, mock, '/etc/systemd/system', async () => {
-      throw new Error('unit dir unreadable')
-    }), /unit dir unreadable/)
-    // A unit directory that cannot be listed is the same failure (here: not a
-    // directory); an ABSENT one is an empty store, as before.
-    await assert.rejects(collectTaskWarnings(CLOUD_UNIT_KIND, mock, '/dev/null', async () => []), /could not be listed/)
-    assert.deepEqual(await collectTaskWarnings(CLOUD_UNIT_KIND, mock, '/nonexistent/anas-cr3/systemd', async () => []), [])
+    // unavailable on the throw. A unit directory that cannot be listed is the
+    // same failure (here: not a directory); an ABSENT one is an empty store.
+    await assert.rejects(
+      collectTaskWarnings(CLOUD_UNIT_KIND, mock, '/dev/null', { code: 'unlistable', reason: 'could not be listed (ENOTDIR)' }),
+      /could not be listed/,
+    )
+    assert.deepEqual(await collectTaskWarnings(CLOUD_UNIT_KIND, mock, '/nonexistent/anas-cr3/systemd', { code: 'ok', items: [], unreadable: [] }), [])
   })
 })
 
 describe('task units — the store plumbing that is prefix-only', () => {
-  it('taskFileExists / readUnitTexts / removeTaskUnits work off the cloud names', async () => {
+  it('readUnitTexts / removeTaskUnits work off the cloud names', async () => {
     // The removal deletes the timer's Persistent stamp — the stamp dir MUST be
     // pointed at a scratch dir first, or the unlink reaches the real
     // /var/lib/systemd/timers (review D1: this test omitted the override).
@@ -951,15 +1192,12 @@ describe('task units — the store plumbing that is prefix-only', () => {
         await writeFile(join(dir, TIMER), '[Timer]\nOnCalendar=Tue 02:00\n')
         await writeFile(join(dir, 'keep.txt'), 'x')
 
-        assert.equal(await taskFileExists(CLOUD_UNIT_KIND, dir, TASK), true)
-        assert.equal(await taskFileExists(CLOUD_UNIT_KIND, dir, 'absent'), false)
-        // Backup's descriptor does not see the cloud store's files.
-        assert.equal(await taskFileExists(BACKUP_UNIT_KIND, dir, TASK), false)
-
         const texts = await readUnitTexts(CLOUD_UNIT_KIND, dir, TASK)
         assert.match(texts.unit, /cloud sync task offsite/)
         assert.match(texts.timer, /OnCalendar=Tue 02:00/)
         assert.deepEqual(await readUnitTexts(CLOUD_UNIT_KIND, dir, 'absent'), { unit: '', timer: '' })
+        // Backup's descriptor does not see the cloud store's files.
+        assert.deepEqual(await readUnitTexts(BACKUP_UNIT_KIND, dir, TASK), { unit: '', timer: '' })
 
         await removeTaskUnits(CLOUD_UNIT_KIND, mock, dir, TASK)
         assert.deepEqual(await readdir(dir), ['keep.txt'])
@@ -1306,7 +1544,7 @@ describe('task units — both descriptors, identical inputs, identical answers',
         args: ['show', timerUnitName(kind, TASK), '-p', TIMER_STATUS_PROPS],
         result: ok(`NextElapseUSecRealtime=${nextTs}\n`),
       })
-      return deriveTaskStatus(kind, mock, task(), Date.UTC(2026, 8, 22, 2, 0, 0))
+      return deriveTaskStatus(kind, NO_DIR, mock, task(), Date.UTC(2026, 8, 22, 2, 0, 0))
     }
     assert.deepEqual(await forKind(CLOUD_UNIT_KIND), await forKind(BACKUP_UNIT_KIND))
   })
@@ -1326,7 +1564,7 @@ describe('task units — both descriptors, identical inputs, identical answers',
         'Tue 2026-09-22 02:00:00 UTC',
         kind,
       )
-      return gateRun(kind, mock, task({ cadence: BIWEEKLY }), new Date(nowMs))
+      return gateRun(kind, NO_DIR, mock, task({ cadence: BIWEEKLY }), new Date(nowMs))
     }
     const cloud = await forKind(CLOUD_UNIT_KIND)
     const backup = await forKind(BACKUP_UNIT_KIND)
@@ -1364,7 +1602,7 @@ describe('task units — both descriptors, identical inputs, identical answers',
         args: ['-u', service, '-n', '200', '-o', 'short-iso', '--no-pager'],
         result: ok(`2026-09-20T02:00:07+0000 anas-pve ${kind.prefix}${TASK}[999]: {"task":"${TASK}","result":{"status":"success","bytes":4096}}`),
       })
-      return superviseTaskRun(kind, mock, TASK, FAST)
+      return superviseTaskRun(kind, NO_DIR, mock, TASK, FAST)
     }
     assert.deepEqual(await forKind(CLOUD_UNIT_KIND), await forKind(BACKUP_UNIT_KIND))
   })

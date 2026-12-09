@@ -1,8 +1,10 @@
 import type { ReplicationLocation } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import type { ResolvedLocation, Transport } from './replication-transport.js'
+import type { ReplicationTaskStore } from './replication-units.js'
 import { createHash } from 'node:crypto'
-import { DEFAULT_SYSTEMD_DIR, readAllTasksChecked, resolveTaskDatasets } from './replication-units.js'
+import { DEFAULT_SYSTEMD_DIR, replicationTasks, resolveTaskDatasets } from './replication-units.js'
+import { listIsComplete } from './task-units.js'
 
 /**
  * Replication hold tags (story ident.4 (a), audit #13).
@@ -147,7 +149,7 @@ export async function readLocalHoldsChecked(executor: CommandExecutor, snapFulls
  * `held by a replication sent here from another cluster node (its task is on
  * that node)`.
  */
-export async function describeHolds(tags: string[], systemdDir: string = DEFAULT_SYSTEMD_DIR, here?: { dataset: string, nodename: string | null }): Promise<string[]> {
+export async function describeHolds(tags: string[], systemdDir: string = DEFAULT_SYSTEMD_DIR, here?: { dataset: string, nodename: string | null }, store?: ReplicationTaskStore): Promise<string[]> {
   const fromPeer = new Set<string>()
   if (here?.nodename) {
     for (const name of selfAndAncestors(here.dataset))
@@ -155,7 +157,12 @@ export async function describeHolds(tags: string[], systemdDir: string = DEFAULT
   }
   const byTag = new Map<string, string>()
   if (tags.some(t => t.startsWith(REPLICATION_HOLD_TAG_PREFIX))) {
-    const { tasks } = await readAllTasksChecked(systemdDir).catch(() => ({ tasks: [] }))
+    // Best-effort: only the holder's NAME comes from the store, and the hold
+    // refuses whether or not a task is found (fail-open to no names). The
+    // server passes its store; a caller with no route above it builds one on
+    // the same directory.
+    const list = await (store ?? replicationTasks(systemdDir)).list()
+    const tasks = list.code === 'ok' ? list.items : []
     for (const task of tasks)
       byTag.set(replicationHoldTag(task.target.location, resolveTaskDatasets(task).targetFull), task.name)
   }
@@ -232,6 +239,8 @@ export interface ReplicaTargetInput {
   nodename: () => Promise<string | null>
   /** The replication task units (`anas-repl-*`), read only for a tag this node cannot compute. */
   systemdDir?: string
+  /** The server's one replication store; absent (no route above the call) it is built from `systemdDir`. */
+  store?: ReplicationTaskStore
 }
 
 /** `pool/a/b` → `['pool/a/b', 'pool/a', 'pool']`: the dataset and every ancestor. */
@@ -332,9 +341,10 @@ export async function readReplicaTarget(executor: CommandExecutor, input: Replic
   //    not be read in full cannot say "no task" — unreadable, not a guess.
   if (!input.readonly)
     return { replica: false }
-  const { tasks, complete } = await readAllTasksChecked(input.systemdDir ?? DEFAULT_SYSTEMD_DIR)
-    .catch(() => ({ tasks: [], complete: false }))
-  if (!complete)
+  // The server passes its store; a caller with no route above it builds one.
+  const list = await (input.store ?? replicationTasks(input.systemdDir ?? DEFAULT_SYSTEMD_DIR)).list()
+  const tasks = list.code === 'ok' ? list.items : []
+  if (!listIsComplete(list))
     return { unreadable: 'the replication task list could not be read in full' }
   const lineage = new Set(selfAndAncestors(dataset))
   const sendsFromHere = tasks
@@ -549,11 +559,12 @@ export interface LegacyReleaseVerdict {
  */
 export async function legacyReleasableOnSource(
   executor: CommandExecutor,
-  input: { sourceFull: string, ownTag: string, sourceSnapshotNames: string[], systemdDir?: string },
+  input: { sourceFull: string, ownTag: string, sourceSnapshotNames: string[], systemdDir?: string, store?: ReplicationTaskStore },
 ): Promise<LegacyReleaseVerdict> {
-  const { tasks, complete } = await readAllTasksChecked(input.systemdDir ?? DEFAULT_SYSTEMD_DIR)
-    .catch(() => ({ tasks: [], complete: false }))
-  if (!complete) {
+  // The server passes its store; a caller with no route above it builds one.
+  const list = await (input.store ?? replicationTasks(input.systemdDir ?? DEFAULT_SYSTEMD_DIR)).list()
+  const tasks = list.code === 'ok' ? list.items : []
+  if (!listIsComplete(list)) {
     return {
       releasable: false,
       warning: `Kept the legacy ${LEGACY_REPLICATION_HOLD_TAG} hold on ${input.sourceFull}: the replication task list could not be read in full, so another task may still rely on it`,

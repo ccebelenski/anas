@@ -8,6 +8,7 @@ import type { ParsedPoolStatus } from '../parsers/zpool-status.js'
 import type { ConfirmStore } from '../safety/confirm.js'
 import type { Advisory, Gate, GuardReads, GuardSpec, ObjectView, Refusal } from '../safety/guard.js'
 import type { IscsiPaths } from '../services/iscsi.js'
+import type { PoolReferenceStores } from '../services/pool-references.js'
 import type { PveFootprint } from '../services/pve-footprint.js'
 import type { ResolvedVdev } from '../services/zfs-vdev-remove.js'
 import { AddVdevRequest, AttachDiskRequest, CreatePoolRequest, DestroyPoolQuery, ExportPoolRequest, ImportPoolRequest, isComposableDisk, isRemovableVdevRole, PoolMountpointRequest, PoolName, pveStoragePath, RemoveVdevRequest, ScrubRequest, TrimPoolRequest, UpdatePoolPropertiesRequest } from '@anas/shared'
@@ -796,6 +797,8 @@ export async function poolRoutes(
      * unit-store kinds are not checked.
      */
     systemdDir?: string
+    /** The server's task stores (own.13 2a fold); absent, each is built from `systemdDir`. */
+    stores?: PoolReferenceStores
     /**
      * storage.cfg path for PVE-managed detection (story 3.25). Defaults to the
      *  real PVE file; overridable so the hands-off guard is testable.
@@ -854,6 +857,7 @@ export async function poolRoutes(
       ...(opts.smbConfPath ? { smbConfPath: opts.smbConfPath } : {}),
       ...(opts.exportsPath ? { exportsPath: opts.exportsPath } : {}),
       ...(opts.systemdDir ? { systemdDir: opts.systemdDir } : {}),
+      ...(opts.stores ? { stores: opts.stores } : {}),
       ...(opts.fstabPath ? { fstabPath } : {}),
     })
   }

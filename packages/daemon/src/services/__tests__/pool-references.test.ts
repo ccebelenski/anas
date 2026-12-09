@@ -201,7 +201,7 @@ describe('pool-references — one helper answers "what references this path"', (
   it('a backup ZVOL source (img) counts by its dataset name, not a mountpoint path', async () => {
     const f = await track(await makeFixtures())
     await writeFile(
-      join(f.systemdDir, 'anas-backup-lun.service'),
+      join(f.systemdDir, 'anas-backup-lun-backup.service'),
       renderBackupService({
         ...BACKUP_TASK,
         name: 'lun-backup',
@@ -355,6 +355,14 @@ describe('pool-references — unreadable sources are disclosed, never skipped', 
       assert.match(poolReferenceWarnings({ refs: [], unreadableSources: [source] }, 'tank')[0], /could not (read|check)/i)
   })
 
+  it('own.13 2a fold (d): a backup unit file that does not parse is disclosed, never read as "no task references it"', async () => {
+    const f = await track(await makeFixtures())
+    await writeTaskUnits(f)
+    await writeFile(join(f.systemdDir, 'anas-backup-broken.service'), '[Unit]\nDescription=broken\n', 'utf-8')
+    const { unreadableSources } = await readFor(f)
+    assert.deepEqual(unreadableSources, [{ kind: 'backup', unreadable: true }])
+  })
+
   it('cr.57: a path list the caller could not read is disclosed as unreadable:pool-paths, and what it did read still counts', async () => {
     const f = await track(await makeFixtures())
     const { refs, unreadableSources } = await readPoolReferences({
@@ -418,7 +426,7 @@ describe('pool-references — what rides a MOUNT\'s path (cr.39)', () => {
   it('lists the share, the export, the path-sourced tasks and a nested mount — never the mount\'s own line, never a dataset-matched kind', async () => {
     const f = await track(await makeFixtures(MOUNT_FIXTURES))
     await writeFile(join(f.systemdDir, 'anas-backup-nas.service'), renderBackupService({ ...BACKUP_TASK, name: 'nas', backupId: 'nas', archives: [{ name: 'media', path: `${MP}/media`, excludes: [] }] }), 'utf-8')
-    await writeFile(join(f.systemdDir, 'anas-cloud-nas.service'), renderCloudService({ ...CLOUD_TASK, name: 'nas-sync', source: `${MP}/media` }), 'utf-8')
+    await writeFile(join(f.systemdDir, 'anas-cloud-nas-sync.service'), renderCloudService({ ...CLOUD_TASK, name: 'nas-sync', source: `${MP}/media` }), 'utf-8')
     // A replication task and a snapshot schedule exist; they address datasets, which a mount path never is.
     await writeFile(join(f.systemdDir, 'anas-repl-media-repl.service'), renderReplicationService(REPLICATION_TASK), 'utf-8')
     await writeFile(join(f.systemdDir, 'anas-snap-media-hourly.service'), renderSnapshotService(SNAPSHOT_SCHEDULE), 'utf-8')

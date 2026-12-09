@@ -7,7 +7,7 @@ import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { MockExecutor } from '../../executor/mock.js'
 import { zfsSnapshotDetailArgs } from '../../parsers/zfs-list.js'
-import { deriveTaskStatus } from '../replication-units.js'
+import { replicationTasks } from '../replication-units.js'
 
 /**
  * cr3 REPLICATION-L6 = INVENTED-STATE-M5 (the cross-cutting sweep's
@@ -18,6 +18,7 @@ import { deriveTaskStatus } from '../replication-units.js'
  * not exist" is still the truth "nothing replicated yet".
  */
 
+const NO_DIR = '/nonexistent/anas-repl-cr3'
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), '../../fixtures/zfs')
 const SNAPS = readFileSync(join(FIXTURES, 'zfs-snapshots-media.json'), 'utf-8')
 // The same snapshot names on the target (a fully replicated target).
@@ -43,26 +44,26 @@ function executorWith(target: { stdout: string, stderr: string, exitCode: number
 
 describe('cr3 — task lag from a listing that could not be read is unknown', () => {
   it('a readable, fully replicated target: current (the control)', async () => {
-    const s = await deriveTaskStatus(executorWith({ stdout: TARGET, stderr: '', exitCode: 0 }), task)
+    const s = await replicationTasks(NO_DIR).deriveStatus(executorWith({ stdout: TARGET, stderr: '', exitCode: 0 }), task)
     assert.equal(s.lastReplicatedSnapshot, 'snap2')
     assert.equal(s.snapshotsBehind, 0)
   })
 
   it('the probe: a LOCAL target listing that FAILED reads unknown, never "every snapshot behind"', async () => {
-    const s = await deriveTaskStatus(executorWith({ stdout: '', stderr: 'cannot iterate filesystems: I/O error', exitCode: 1 }), task)
+    const s = await replicationTasks(NO_DIR).deriveStatus(executorWith({ stdout: '', stderr: 'cannot iterate filesystems: I/O error', exitCode: 1 }), task)
     assert.equal(s.snapshotsBehind, null)
     assert.equal(s.lastReplicatedSnapshot, null)
     assert.equal(s.lastReplicatedAt, null)
   })
 
   it('a target ZFS says does not exist is "nothing replicated yet": every source snapshot behind', async () => {
-    const s = await deriveTaskStatus(executorWith({ stdout: '', stderr: 'cannot open \'backup/media\': dataset does not exist', exitCode: 1 }), task)
+    const s = await replicationTasks(NO_DIR).deriveStatus(executorWith({ stdout: '', stderr: 'cannot open \'backup/media\': dataset does not exist', exitCode: 1 }), task)
     assert.equal(s.snapshotsBehind, 2)
     assert.equal(s.lastReplicatedSnapshot, null)
   })
 
   it('a SOURCE listing that failed leaves the lag unknown too', async () => {
-    const s = await deriveTaskStatus(
+    const s = await replicationTasks(NO_DIR).deriveStatus(
       executorWith({ stdout: TARGET, stderr: '', exitCode: 0 }, { stdout: '', stderr: 'cannot iterate filesystems: I/O error', exitCode: 1 }),
       task,
     )
@@ -72,7 +73,7 @@ describe('cr3 — task lag from a listing that could not be read is unknown', ()
   it('a non-local target the resolver could not read stays unknown (null passes through)', async () => {
     const remoteTask = { ...task, target: { ...task.target, location: { kind: 'remote', name: 'nas1' } } } as ReplicationTask
     const unreadable: TargetNamesResolver = async () => null
-    const s = await deriveTaskStatus(executorWith({ stdout: '', stderr: 'unused', exitCode: 1 }), remoteTask, unreadable)
+    const s = await replicationTasks(NO_DIR).deriveStatus(executorWith({ stdout: '', stderr: 'unused', exitCode: 1 }), remoteTask, unreadable)
     assert.equal(s.snapshotsBehind, null)
   })
 })

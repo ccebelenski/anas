@@ -10,7 +10,7 @@ import { MockExecutor } from '../executor/mock.js'
 import { zfsSnapshotDetailArgs } from '../parsers/zfs-list.js'
 import { runDriftCheck } from '../repl-drift-check.js'
 import { DRIFT_CHECK_SERVICE, DRIFT_CHECK_TIMER, renderDriftCheckService, renderDriftCheckTimer, syncDriftCheckUnits } from '../services/replication-check-units.js'
-import { renderServiceUnit, serviceUnitName, timerUnitName } from '../services/replication-units.js'
+import { renderServiceUnit, replicationTasks, serviceUnitName, timerUnitName } from '../services/replication-units.js'
 
 /**
  * repl.drift, ruling 3 (operator 2026-11-15: "Daily alerts could be useful,
@@ -302,7 +302,7 @@ describe('repl.drift daily check — the node-wide units come with the first tas
   it('the first task installs and enables them; the last one\'s removal removes them, stamp and all', async () => {
     const units = await store(task('one'))
     const m = systemctl()
-    assert.equal(await syncDriftCheckUnits(m, units), 'installed')
+    assert.equal(await syncDriftCheckUnits(m, replicationTasks(units)), 'installed')
     assert.equal(await readFile(join(units, DRIFT_CHECK_SERVICE), 'utf-8'), renderDriftCheckService())
     assert.equal(await readFile(join(units, DRIFT_CHECK_TIMER), 'utf-8'), renderDriftCheckTimer())
     assert.deepEqual(m.calls.map(c => c.args.join(' ')), ['daemon-reload', `enable --now ${DRIFT_CHECK_TIMER}`])
@@ -310,14 +310,14 @@ describe('repl.drift daily check — the node-wide units come with the first tas
     // A second task: nothing to do.
     await writeFile(join(units, serviceUnitName('two')), renderServiceUnit(task('two')))
     m.calls.length = 0
-    assert.equal(await syncDriftCheckUnits(m, units), 'unchanged')
+    assert.equal(await syncDriftCheckUnits(m, replicationTasks(units)), 'unchanged')
     assert.deepEqual(m.calls, [])
 
     // The last task goes.
     await rm(join(units, serviceUnitName('one')))
     await rm(join(units, serviceUnitName('two')))
     await writeFile(join(dir, 'stamps', `stamp-${DRIFT_CHECK_TIMER}`), '')
-    assert.equal(await syncDriftCheckUnits(m, units), 'removed')
+    assert.equal(await syncDriftCheckUnits(m, replicationTasks(units)), 'removed')
     await assert.rejects(readFile(join(units, DRIFT_CHECK_SERVICE)))
     await assert.rejects(readFile(join(units, DRIFT_CHECK_TIMER)))
     await assert.rejects(readFile(join(dir, 'stamps', `stamp-${DRIFT_CHECK_TIMER}`)))
@@ -329,7 +329,7 @@ describe('repl.drift daily check — the node-wide units come with the first tas
     const units = await store(task('one'))
     await writeFile(join(units, DRIFT_CHECK_SERVICE), '[Service]\nExecStart=/bin/true\n')
     const m = systemctl()
-    assert.equal(await syncDriftCheckUnits(m, units), 'foreign')
+    assert.equal(await syncDriftCheckUnits(m, replicationTasks(units)), 'foreign')
     assert.equal(await readFile(join(units, DRIFT_CHECK_SERVICE), 'utf-8'), '[Service]\nExecStart=/bin/true\n')
     assert.deepEqual(m.calls, [])
   })
@@ -348,10 +348,10 @@ describe('repl.drift daily check — the node-wide units come with the first tas
         await new Promise(r => setTimeout(r, 50))
       return slow(cmd, args, o as never)
     }) as typeof m.exec
-    const deleting = syncDriftCheckUnits(m, units) // the store has no task
+    const deleting = syncDriftCheckUnits(m, replicationTasks(units)) // the store has no task
     await new Promise(r => setTimeout(r, 10))
     await writeFile(join(units, serviceUnitName('b')), renderServiceUnit(task('b'))) // the create job wrote its units
-    const creating = syncDriftCheckUnits(m, units)
+    const creating = syncDriftCheckUnits(m, replicationTasks(units))
     assert.equal(await deleting, 'removed')
     assert.equal(await creating, 'installed')
     assert.equal(await readFile(join(units, DRIFT_CHECK_SERVICE), 'utf-8'), renderDriftCheckService())
@@ -363,10 +363,10 @@ describe('repl.drift daily check — the node-wide units come with the first tas
     const failing = { exec: async () => {
       throw new Error('spawn EAGAIN')
     } } as unknown as MockExecutor
-    await assert.rejects(syncDriftCheckUnits(failing, units))
+    await assert.rejects(syncDriftCheckUnits(failing, replicationTasks(units)))
     await rm(join(units, DRIFT_CHECK_SERVICE), { force: true })
     await rm(join(units, DRIFT_CHECK_TIMER), { force: true })
-    assert.equal(await syncDriftCheckUnits(systemctl(), units), 'installed')
+    assert.equal(await syncDriftCheckUnits(systemctl(), replicationTasks(units)), 'installed')
   })
 
   it('a task store that could not be read in full and lists nothing leaves the units as they are', async () => {
@@ -375,7 +375,7 @@ describe('repl.drift daily check — the node-wide units come with the first tas
     await writeFile(join(units, DRIFT_CHECK_SERVICE), renderDriftCheckService())
     await writeFile(join(units, DRIFT_CHECK_TIMER), renderDriftCheckTimer())
     const m = systemctl()
-    assert.equal(await syncDriftCheckUnits(m, units), 'unchanged')
+    assert.equal(await syncDriftCheckUnits(m, replicationTasks(units)), 'unchanged')
     assert.equal(await readFile(join(units, DRIFT_CHECK_SERVICE), 'utf-8'), renderDriftCheckService())
   })
 })

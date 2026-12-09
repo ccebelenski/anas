@@ -1,17 +1,22 @@
 import type { CommandExecutor } from '../executor/types.js'
+import type { BackupTaskStore } from './backup-units.js'
+import type { CloudTaskStore } from './cloud-units.js'
+import type { ReplicationTaskStore } from './replication-units.js'
+import type { SnapshotScheduleStore } from './snapshot-schedule-units.js'
 import { effectiveArchiveKind, isPathWithin, zvolDatasetFromPath } from '@anas/shared'
 import { parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
 import { parsePoolMountpoints } from '../parsers/zfs-list.js'
-import { BACKUP_UNIT_KIND, readAllTasks as readAllBackupTasks } from './backup-units.js'
-import { CLOUD_UNIT_KIND, readAllTasks as readAllCloudTasks } from './cloud-units.js'
+import { backupTasks } from './backup-units.js'
+import { cloudTasks } from './cloud-units.js'
 import { nfsExports } from './exports-owner.js'
 import { fstabMounts } from './fstab-owner.js'
-import { readAllTasksChecked as readAllReplicationTasks } from './replication-units.js'
+import { replicationTasks } from './replication-units.js'
 import { readScrubSchedule, SCRUB_SERVICE_NAME } from './scrub-schedule-units.js'
 import { smbConfFile } from './smb-conf-file.js'
 import { SMB_OTHER_CONFIG_WARNING, smbShares } from './smb-conf-owner.js'
-import { readScheduleList } from './snapshot-schedule-units.js'
+import { snapshotSchedules } from './snapshot-schedule-units.js'
 import { listServiceUnitsChecked } from './systemd-unit-store.js'
+import { listIsComplete } from './task-units.js'
 
 /**
  * Story cr.24 — ONE helper answering "what references this path?".
@@ -27,10 +32,11 @@ import { listServiceUnitsChecked } from './systemd-unit-store.js'
  * Every source is read through the module's existing reader (Principle 11), and
  * a source that CANNOT be read is reported as an {@link UnreadablePoolSource} —
  * never silently skipped, because "could not read" must not read as "nothing
- * references the pool". The existing fail-open store readers (a corrupt unit
- * file skips with a journald warn) are respected; the UNREADABLE store (its
- * unit directory cannot be listed) is surfaced through the same readers where
- * they carry a `complete` flag, and `listServiceUnitsChecked` elsewhere.
+ * references the pool". Every task store answers completeness from its one
+ * list answer — the factory stores' `listIsComplete`, the schedules'
+ * `readScheduleList().complete` (own.13 2a fold d) — so a unit file that cannot
+ * be read, does not parse, or names another task, and an unlistable directory,
+ * are all disclosed. The scrub timer keeps `listServiceUnitsChecked`.
  *
  * Path matching uses the shared `isPathWithin` (never a string prefix).
  * References that are intrinsic to the pool itself — the snapshot target, the
@@ -98,6 +104,19 @@ export interface PoolReferenceRead {
   unreadableSources: UnreadablePoolSource[]
 }
 
+/**
+ * The task stores the server built once (own.13 2a fold) — a reference reader
+ * asks these instead of building a second store on the same directory. Each
+ * kind is optional: absent (a caller with no route above it, e.g. a test) it
+ * is built from `systemdDir`.
+ */
+export interface PoolReferenceStores {
+  backup?: BackupTaskStore
+  cloud?: CloudTaskStore
+  replication?: ReplicationTaskStore
+  schedule?: SnapshotScheduleStore
+}
+
 /** What the helper needs to answer "what references this pool". */
 export interface PoolReferenceContext {
   executor: CommandExecutor
@@ -135,6 +154,8 @@ export interface PoolReferenceContext {
    * checked at all, and no `unreadable` is reported for them.
    */
   systemdDir?: string
+  /** The server's task stores; absent, each is built from `systemdDir`. */
+  stores?: PoolReferenceStores
   /** /etc/fstab location for the ANAS-mount reference. Absent ⇒ not checked. */
   fstabPath?: string
   /**
@@ -265,12 +286,16 @@ export async function readPoolReferences(ctx: PoolReferenceContext): Promise<Poo
   // --- Unit-store kinds (backup, cloud, replication, schedules, AHR scrub) --
   if (ctx.systemdDir) {
     const dir = ctx.systemdDir
+    // The server's stores where it passed them (own.13 2a fold); a caller with
+    // no route above it (a test) builds each on the same directory.
     if (wanted('backup')) {
-      const backup = await readAllBackupTasks(dir)
-      const backupListed = await listServiceUnitsChecked(dir, BACKUP_UNIT_KIND.prefix)
-      if (!backupListed.complete)
+      // own.13 2a fold (d): every kind's completeness is the SAME answer — the
+      // factory stores read listIsComplete; the schedule store's `complete`
+      // from readScheduleList agrees (an unlistable directory is not complete).
+      const backupList = await (ctx.stores?.backup ?? backupTasks(dir)).list()
+      if (!listIsComplete(backupList))
         unreadableSources.push({ kind: 'backup', unreadable: true })
-      for (const task of backup) {
+      for (const task of backupList.code === 'ok' ? backupList.items : []) {
         for (const archive of task.archives ?? []) {
           if (onPoolPath(archive.path)) {
             refs.push({ kind: 'backup', name: task.name, path: archive.path })
@@ -287,21 +312,20 @@ export async function readPoolReferences(ctx: PoolReferenceContext): Promise<Poo
     }
 
     if (wanted('cloud')) {
-      const cloud = await readAllCloudTasks(dir)
-      const cloudListed = await listServiceUnitsChecked(dir, CLOUD_UNIT_KIND.prefix)
-      if (!cloudListed.complete)
+      const cloudList = await (ctx.stores?.cloud ?? cloudTasks(dir)).list()
+      if (!listIsComplete(cloudList))
         unreadableSources.push({ kind: 'cloud', unreadable: true })
-      for (const task of cloud) {
+      for (const task of cloudList.code === 'ok' ? cloudList.items : []) {
         if (onPoolPath(task.source))
           refs.push({ kind: 'cloud', name: task.name, path: task.source })
       }
     }
 
     if (wanted('replication')) {
-      const replication = await readAllReplicationTasks(dir)
-      if (!replication.complete)
+      const replication = await (ctx.stores?.replication ?? replicationTasks(dir)).list()
+      if (!listIsComplete(replication))
         unreadableSources.push({ kind: 'replication', unreadable: true })
-      for (const task of replication.tasks) {
+      for (const task of replication.code === 'ok' ? replication.items : []) {
         // cr5.dr: the task's FULL dataset names are matched against the scope,
         // not its pool part alone — a dataset destroy names a task whose
         // source dataset IS the dataset or sits below it. For a pool scope
@@ -324,7 +348,7 @@ export async function readPoolReferences(ctx: PoolReferenceContext): Promise<Poo
     }
 
     if (wanted('snapshot-schedule')) {
-      const schedules = await readScheduleList(dir)
+      const schedules = await (ctx.stores?.schedule ?? snapshotSchedules(dir)).readScheduleList()
       if (!schedules.complete)
         unreadableSources.push({ kind: 'snapshot-schedule', unreadable: true })
       for (const schedule of schedules.schedules) {
@@ -519,6 +543,8 @@ export interface MountReferenceContext {
   smbConfPath?: string
   exportsPath?: string
   systemdDir?: string
+  /** The server's task stores; absent, each is built from `systemdDir`. */
+  stores?: PoolReferenceStores
   fstabPath?: string
 }
 
@@ -541,6 +567,7 @@ export async function readMountReferences(ctx: MountReferenceContext): Promise<P
     ...(ctx.smbConfPath ? { smbConfPath: ctx.smbConfPath } : {}),
     ...(ctx.exportsPath ? { exportsPath: ctx.exportsPath } : {}),
     ...(ctx.systemdDir ? { systemdDir: ctx.systemdDir } : {}),
+    ...(ctx.stores ? { stores: ctx.stores } : {}),
     ...(ctx.fstabPath ? { fstabPath: ctx.fstabPath } : {}),
   })
 }
@@ -613,6 +640,8 @@ export interface DatasetReferenceContext {
   smbConfPath?: string
   exportsPath?: string
   systemdDir?: string
+  /** The server's task stores; absent, each is built from `systemdDir`. */
+  stores?: PoolReferenceStores
   fstabPath?: string
 }
 
@@ -637,6 +666,7 @@ export async function readDatasetReferences(ctx: DatasetReferenceContext): Promi
     ...(ctx.smbConfPath ? { smbConfPath: ctx.smbConfPath } : {}),
     ...(ctx.exportsPath ? { exportsPath: ctx.exportsPath } : {}),
     ...(ctx.systemdDir ? { systemdDir: ctx.systemdDir } : {}),
+    ...(ctx.stores ? { stores: ctx.stores } : {}),
     ...(ctx.fstabPath ? { fstabPath: ctx.fstabPath } : {}),
   })
 }

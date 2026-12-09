@@ -2,8 +2,7 @@ import type { DashboardWarning, ReplicationTargetDrift, ReplicationTask, Replica
 import type { CommandExecutor, ExecResult } from '../executor/types.js'
 import type { TreeUnchecked } from './replication-drift.js'
 import type { Transport } from './replication-transport.js'
-import { readFile, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import type { TaskUnitKind } from './task-units.js'
 import { DatasetPath, LenientReplicationTask as LenientReplicationTaskSchema, ReplicationTask as ReplicationTaskSchema, SnapshotName } from '@anas/shared'
 import { parseTreeSnapshots, zfsTreeSnapshotsArgs } from '../parsers/zfs-tree.js'
 import { checkTargetDrift, nextIncrementalBase, readBaseHeld, treeUncheckedClause, treeUncheckedSentence, worstTargetDrift, writeOrAtimeRead } from './replication-drift.js'
@@ -12,11 +11,14 @@ import { readLocalSnapshots, readRemoteSnapshotNames } from './replication-snaps
 import { judgeTreeTargets } from './replication-tree-gate.js'
 import { readFailureReason, readTreeFactsWith } from './replication-tree-read.js'
 import { isTransientRunSnapshot } from './snapshot-naming.js'
-// The unit-store plumbing (marker regex, unlink, systemctl, unit-dir listing)
-// is the ONE shared copy in systemd-unit-store.ts — this store was its fourth
-// hand-copy and its last private leftovers (third pass).
-import { listServiceUnitsChecked, markerRegex, quoteExecArg, readUnitFile, refuseControlChars, runSystemctl, systemdTimersStampDir, unlinkQuiet } from './systemd-unit-store.js'
-import { deriveUnitRunStatus, newestHelperResult, readOnce, readUnitJournal, toSystemdRunResult, TRIGGER_SLACK_MS } from './unit-run-status.js'
+// The unit-store plumbing (marker regex, the ExecStart quoting, the control-
+// character refusal) is the ONE shared copy in systemd-unit-store.ts — this
+// store was its fourth hand-copy and its last private leftovers (third pass).
+import { markerRegex, quoteExecArg, refuseControlChars } from './systemd-unit-store.js'
+import { DEFAULT_SYSTEMD_DIR, taskStore } from './task-units.js'
+import { deriveUnitRunStatus, newestHelperResult, readOnce, toSystemdRunResult, TRIGGER_SLACK_MS } from './unit-run-status.js'
+
+export { DEFAULT_SYSTEMD_DIR }
 
 /**
  * Recurring replication TASKS (Epic 5.5.3) — the systemd units ARE the store.
@@ -36,9 +38,7 @@ import { deriveUnitRunStatus, newestHelperResult, readOnce, readUnitJournal, toS
  * nulls/'unknown' so one broken source never blanks the view.
  */
 
-const SYSTEMCTL = '/usr/bin/systemctl'
 const ZFS = '/usr/sbin/zfs'
-const SYSTEMD_ANALYZE = '/usr/bin/systemd-analyze'
 /** The timer executes this compiled runner (ships in dist — see replicate-task.ts). */
 const RUNNER_NODE = '/usr/bin/node'
 const RUNNER_SCRIPT = '/opt/anas/packages/daemon/dist/replicate-task.js'
@@ -53,25 +53,23 @@ export const REPLICATION_UNIT_PREFIX = UNIT_PREFIX
 /** The service-file line that carries the canonical task JSON (as a comment). */
 const TASK_MARKER = 'X-ANAS-Task='
 
-/** Default systemd unit directory; overridable (env/dep) for tests. */
-export const DEFAULT_SYSTEMD_DIR = process.env.ANAS_SYSTEMD_DIR ?? '/etc/systemd/system'
+/** Replication's descriptor — the ONE place this store's identity is written down (own.13). */
+export const REPLICATION_UNIT_KIND: TaskUnitKind = {
+  prefix: UNIT_PREFIX,
+  marker: TASK_MARKER,
+  runnerScript: RUNNER_SCRIPT,
+  warningCategory: 'replication',
+  label: 'replication',
+  title: 'Replication',
+  view: 'Replication',
+  logTag: '[replication]',
+}
 
 export function serviceUnitName(name: string): string {
   return `${UNIT_PREFIX}${name}.service`
 }
 export function timerUnitName(name: string): string {
   return `${UNIT_PREFIX}${name}.timer`
-}
-
-/**
- * Where systemd records a Persistent timer's last fire for ONE task: the
- * timers stamp dir (shared {@link systemdTimersStampDir}) + `stamp-<timer>` —
- * e.g. `/var/lib/systemd/timers/stamp-anas-repl-<name>.timer`. A stamp a
- * removed task leaves behind makes the task's re-creation fire at once (the
- * stamp reads as a missed run — SCHEDULES-GT-17), so removal deletes it.
- */
-export function replicationStampPath(name: string): string {
-  return `${systemdTimersStampDir()}/stamp-${timerUnitName(name)}`
 }
 
 // --- Runner argv -------------------------------------------------------------
@@ -134,19 +132,25 @@ export function runnerArgs(task: ReplicationTask): string[] {
  * task JSON (single line) — the ONLY thing the parser reads back. ExecStart is
  * for systemd to actually run; it is never parsed by us.
  *
+ * `createdAt` (own.13 0b, the store's own field) is when the unit came into
+ * being, ISO 8601 UTC; the store writes it beside the task's fields so an edit
+ * (an atomic rename that gives the file a new birth) keeps the task's journal
+ * history. A caller rendering for a parse proof may omit it, and no task schema
+ * ever sees it (zod strips it on the way back in).
+ *
  * Injection refusal (cr.51r / review C1 possibles): the ExecStart tokens have
  * refused control characters since cr.51 (via {@link quoteExecArg}); `name`
  * lands in `Description=` and now asks too — the unit file is a security
  * boundary in its own right, so a direct renderer call refuses like the route
  * does. Throws — the caller writes NOTHING.
  */
-export function renderServiceUnit(task: ReplicationTask): string {
+export function renderServiceUnit(task: ReplicationTask, createdAt?: string): string {
   refuseControlChars(task.name, 'task name')
   const execStart = [RUNNER_NODE, RUNNER_SCRIPT, ...runnerArgs(task).map(quoteExecArg)].join(' ')
   return [
     '[Unit]',
     `Description=ANAS replication task ${task.name}`,
-    `# ${TASK_MARKER}${JSON.stringify(task)}`,
+    `# ${TASK_MARKER}${JSON.stringify(createdAt === undefined ? task : { ...task, createdAt })}`,
     '',
     '[Service]',
     'Type=oneshot',
@@ -221,145 +225,42 @@ export function parseServiceUnit(content: string): ReplicationTask | null {
   return null
 }
 
-// --- Store: read ------------------------------------------------------------
+// --- The store object (own.13) ----------------------------------------------
 
 /**
- * All valid tasks parsed from `anas-repl-*.service` files in `dir`. Invalid or
- *  unparseable files are skipped with a warning (fail-open); a missing/unreadable
- *  dir yields an empty list.
+ * Replication's task store (own.13): the factory object with REPLICATION_UNIT_KIND,
+ * the LENIENT parseServiceUnit, the unit rendering and the directory bound ONCE,
+ * plus the members this store adds — its ZFS lag/drift status on top of the
+ * shared systemd derivation. Reads, writes and removes are all the store's
+ * (own.13 2a: the module's private writer and remover are gone).
  */
-export async function readAllTasks(dir: string): Promise<ReplicationTask[]> {
-  return (await readAllTasksChecked(dir)).tasks
-}
-
-/**
- * Every task, plus whether the store was read IN FULL (`complete: false` = the
- * unit dir could not be listed, or a task file could not be read or parsed).
- * A caller whose release decision depends on what the OTHER tasks are — the
- * legacy hold migration — must not mistake "unreadable" for "no other task".
- */
-export async function readAllTasksChecked(dir: string): Promise<{ tasks: ReplicationTask[], complete: boolean }> {
-  const listed = await listServiceUnitsChecked(dir, UNIT_PREFIX)
-  const tasks: ReplicationTask[] = []
-  let complete = listed.complete
-  for (const file of listed.files) {
-    // Fail-open per file: an unreadable file skips with the same warning as an
-    // unparseable one — never a broken read for the whole store.
-    const content = await readUnitFile(dir, file)
-    const task = content === null ? null : parseServiceUnit(content)
-    if (task) {
-      tasks.push(task)
-    }
-    else {
-      complete = false
-      process.stderr.write(`[replication] skipping ${file}: no parseable X-ANAS-Task JSON\n`)
-    }
-  }
-  return { tasks, complete }
-}
-
-/** One task by name, or null if its service file is absent/invalid. */
-export async function readTask(dir: string, name: string): Promise<ReplicationTask | null> {
-  try {
-    const content = await readFile(join(dir, serviceUnitName(name)), 'utf-8')
-    return parseServiceUnit(content)
-  }
-  catch {
-    return null
+export function replicationTasks(dir: string) {
+  const store = taskStore<ReplicationTask>({
+    kind: REPLICATION_UNIT_KIND,
+    parse: parseServiceUnit,
+    keyOf: task => task.name,
+    render: (task, createdAt) => ({ service: renderServiceUnit(task, createdAt), timer: renderTimerUnit(task) }),
+    runOperation: 'replication.task.run',
+  }, dir)
+  return {
+    ...store,
+    deriveStatus: (executor: CommandExecutor, task: ReplicationTask, remoteTargetNames?: TargetNamesResolver, remoteTargetZfs?: TargetZfsRunner, opts: ReplicationStatusOptions = {}) =>
+      deriveTaskStatus(store, executor, task, remoteTargetNames, remoteTargetZfs, opts),
+    collectStatuses: (executor: CommandExecutor, tasks: ReplicationTask[], remoteTargetNames?: TargetNamesResolver, remoteTargetZfs?: TargetZfsRunner) =>
+      collectTaskStatuses(store, executor, tasks, remoteTargetNames, remoteTargetZfs),
   }
 }
 
-/** Does a task's service file exist on disk? (the store is the files). */
-export async function taskFileExists(dir: string, name: string): Promise<boolean> {
-  try {
-    await readFile(join(dir, serviceUnitName(name)), 'utf-8')
-    return true
-  }
-  catch {
-    return false
-  }
-}
+/** The replication task store as a consumer sees it (the factory's object, one kind). */
+export type ReplicationTaskStore = ReturnType<typeof replicationTasks>
 
-// --- Store: validate + write + remove ---------------------------------------
-
-/**
- * Validate a schedule with `systemd-analyze calendar <expr>` — honest
- * validation for free (systemd is the authority on OnCalendar syntax). Returns
- * the tool's own stderr on failure so the caller can 400 with it.
- */
-export async function validateSchedule(
-  executor: CommandExecutor,
-  schedule: string,
-): Promise<{ ok: true } | { ok: false, error: string }> {
-  try {
-    const r = await executor.exec(SYSTEMD_ANALYZE, ['calendar', schedule])
-    if (r.exitCode === 0)
-      return { ok: true }
-    return { ok: false, error: r.stderr.trim() || r.stdout.trim() || `invalid OnCalendar expression '${schedule}'` }
-  }
-  catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : String(err) }
-  }
-}
-
-/**
- * Write (or rewrite) a task's service+timer, reload systemd, then bring the
- * timer to match `enabled` (`enable --now` / `disable --now`). Throws on any
- * systemctl failure so the mutation surfaces it.
- */
-export async function writeTaskUnits(
-  executor: CommandExecutor,
-  dir: string,
-  task: ReplicationTask,
-): Promise<void> {
-  // Render BOTH before writing either (cr.51r / review possible 3): the service
-  // used to be written before the timer was even rendered, so a timer-render
-  // refusal left a half-written pair — a service whose timer no longer matches
-  // it (or, on a first create, a service with no timer at all).
-  const serviceText = renderServiceUnit(task)
-  const timerText = renderTimerUnit(task)
-  await writeFile(join(dir, serviceUnitName(task.name)), serviceText, 'utf-8')
-  await writeFile(join(dir, timerUnitName(task.name)), timerText, 'utf-8')
-
-  await runSystemctl(executor, ['daemon-reload'])
-  const timer = timerUnitName(task.name)
-  if (task.enabled)
-    await runSystemctl(executor, ['enable', '--now', timer])
-  else
-    await runSystemctl(executor, ['disable', '--now', timer])
-}
-
-/**
- * Remove a task: stop+disable the timer, delete both unit files AND the
- * timer's Persistent stamp, reset the units' failed state, reload systemd.
- * Deliberately touches NOTHING in ZFS — data, snapshots and `anas-repl` holds
- * are left exactly as they are (deleting a schedule is not deleting a backup).
- *
- * The stamp and the failed state are systemd's OWN bookkeeping about the task,
- * and leaving either behind poisons the task's NEXT life: a leftover stamp
- * makes the re-created timer fire immediately (`Persistent=true` reads the
- * stamp as a missed run — SCHEDULES-GT-17), and a removed oneshot that failed
- * stays in the failed state as a `not-found` ghost. Same shape as the task
- * stores' `removeTaskUnits`: the stamp unlinked beside the unit files, and
- * `systemctl reset-failed` issued as TWO calls (service, then timer), each
- * with its exit IGNORED — a reset of nothing must never fail the removal.
- */
-export async function removeTaskUnits(
-  executor: CommandExecutor,
-  dir: string,
-  name: string,
-): Promise<void> {
-  // Best-effort disable first (ignore failure — the unit may already be gone).
-  await executor.exec(SYSTEMCTL, ['disable', '--now', timerUnitName(name)])
-  await Promise.all([
-    unlinkQuiet(join(dir, serviceUnitName(name))),
-    unlinkQuiet(join(dir, timerUnitName(name))),
-    unlinkQuiet(replicationStampPath(name)),
-  ])
-  // Best-effort: not failed / already gone is exactly the goal state.
-  await executor.exec(SYSTEMCTL, ['reset-failed', serviceUnitName(name)]).catch(() => undefined)
-  await executor.exec(SYSTEMCTL, ['reset-failed', timerUnitName(name)]).catch(() => undefined)
-  await runSystemctl(executor, ['daemon-reload'])
+/** Options for replication's status derivation. */
+export interface ReplicationStatusOptions {
+  /**
+   * repl.drift, the dashboard: a peer or remote target is never read here
+   * (no ssh); its drift is what the task's last run recorded, as of then.
+   */
+  remoteDriftFromLastRun?: boolean
 }
 
 // --- Status derivation ------------------------------------------------------
@@ -442,7 +343,7 @@ function recordedDrift(journal: string, lastRunAt: string | null): ReplicationTa
 }
 
 /** A task's lag and target state, read from ZFS (no systemd). */
-export interface TaskTargetRead {
+interface TaskTargetRead {
   lastReplicatedSnapshot: string | null
   lastReplicatedAt: string | null
   snapshotsBehind: number | null
@@ -617,18 +518,23 @@ export async function readTaskTarget(
   return { lastReplicatedSnapshot, lastReplicatedAt, snapshotsBehind, ...(targetDrift ? { targetDrift } : {}), ...(confirmUnchanged ? { confirmUnchanged } : {}) }
 }
 
-export async function deriveTaskStatus(
+/**
+ * What a status read asks of its store (own.13 2a fold b): the journal read
+ * that bounds a task's history. It is the factory object's own member —
+ * nowhere else can a journal read come from. The statuses are derived over the
+ * list the CALLER read (its one list answer), never a list the store hands back.
+ */
+interface ReplicationStatusStore {
+  readRecentJournal: (executor: CommandExecutor, name: string) => Promise<string>
+}
+
+async function deriveTaskStatus(
+  store: ReplicationStatusStore,
   executor: CommandExecutor,
   task: ReplicationTask,
   remoteTargetNames?: TargetNamesResolver,
   remoteTargetZfs?: TargetZfsRunner,
-  opts: {
-    /**
-     * repl.drift, the dashboard: a peer or remote target is never read here
-     * (no ssh); its drift is what the task's last run recorded, as of then.
-     */
-    remoteDriftFromLastRun?: boolean
-  } = {},
+  opts: ReplicationStatusOptions = {},
 ): Promise<ReplicationTaskStatus> {
   const read = await readTaskTarget(executor, task, remoteTargetNames, remoteTargetZfs)
   const { lastReplicatedSnapshot, lastReplicatedAt, snapshotsBehind } = read
@@ -640,12 +546,15 @@ export async function deriveTaskStatus(
   // run; its "when" is the ZFS-derived lastReplicatedAt above, not the unit's.
   const isRemote = !!task.target.location && task.target.location.kind !== 'local'
   const fromLastRun = opts.remoteDriftFromLastRun === true && isRemote
-  const readJournal = readOnce(() => readUnitJournal(executor, serviceUnitName(task.name)))
+  // own.13 2a fold (b): the STORE's journal read is the only one — its bound is
+  // asked of the unit file in the store's own directory, so no caller can hand
+  // in a second, differently-bounded read.
+  const readJournal = readOnce(() => store.readRecentJournal(executor, task.name))
   const run = await deriveUnitRunStatus(executor, {
     serviceUnit: serviceUnitName(task.name),
     timerUnit: timerUnitName(task.name),
     enabled: task.enabled,
-    ...(fromLastRun ? { readJournal } : {}),
+    readJournal,
   })
   if (fromLastRun && targetDrift === undefined) {
     const recorded = recordedDrift(await readJournal(), run.lastRunAt)
@@ -700,15 +609,15 @@ export function remoteTargetReaders(transport: Transport): { names: TargetNamesR
   return { names, zfs }
 }
 
-/** Derive statuses for every task in the store (fail-open per task). */
-export async function collectTaskStatuses(
+/** Derive statuses for every task in the store (fail-open per task) — the store's `collectStatuses`. */
+async function collectTaskStatuses(
+  store: ReplicationStatusStore,
   executor: CommandExecutor,
-  dir: string,
+  tasks: ReplicationTask[],
   remoteTargetNames?: TargetNamesResolver,
   remoteTargetZfs?: TargetZfsRunner,
 ): Promise<ReplicationTaskStatus[]> {
-  const tasks = await readAllTasks(dir)
-  return Promise.all(tasks.map(t => deriveTaskStatus(executor, t, remoteTargetNames, remoteTargetZfs)))
+  return Promise.all(tasks.map(t => deriveTaskStatus(store, executor, t, remoteTargetNames, remoteTargetZfs)))
 }
 
 /**

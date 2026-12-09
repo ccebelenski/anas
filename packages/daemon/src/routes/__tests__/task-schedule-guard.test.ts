@@ -10,10 +10,10 @@ import { afterEach, beforeEach, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { BackupTask, CloudSyncTask, ReplicationTask, SnapshotSchedule } from '@anas/shared'
 import { createServer } from '../../server.js'
-import { parseServiceUnit as parseBackupServiceUnit, writeTaskUnits as writeBackupTask } from '../../services/backup-units.js'
-import { writeTaskUnits as writeCloudTask } from '../../services/cloud-units.js'
-import { writeTaskUnits as writeReplicationTask } from '../../services/replication-units.js'
-import { writeScheduleUnits } from '../../services/snapshot-schedule-units.js'
+import { backupTasks, parseServiceUnit } from '../../services/backup-units.js'
+import { cloudTasks } from '../../services/cloud-units.js'
+import { replicationTasks } from '../../services/replication-units.js'
+import { snapshotSchedules } from '../../services/snapshot-schedule-units.js'
 import { settleJobs } from './settle-jobs.js'
 
 /**
@@ -318,7 +318,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
 
   it('backup: an update whose task was deleted while it waited refuses — no resurrection, no rewrite', async () => {
     await registerRepo()
-    await writeBackupTask(QUIET, systemdDir, BackupTask.parse(BACKUP_TASK))
+    await backupTasks(systemdDir).writeTaskUnits(QUIET, BackupTask.parse(BACKUP_TASK))
     const { id, release } = await acceptedBehindFullQueue({
       method: 'PUT',
       url: '/v1/backup/tasks/media-nightly',
@@ -334,7 +334,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
 
   it('cloud: an update whose task was deleted while it waited refuses', async () => {
     await seedRcloneRemote()
-    await writeCloudTask(QUIET, systemdDir, CloudSyncTask.parse(CLOUD_TASK))
+    await cloudTasks(systemdDir).writeTaskUnits(QUIET, CloudSyncTask.parse(CLOUD_TASK))
     const { id, release } = await acceptedBehindFullQueue({
       method: 'PUT',
       url: '/v1/cloud/tasks/offsite',
@@ -350,7 +350,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
 
   it('replication: an update whose task was deleted while it waited refuses', async () => {
     await seedRemoteRegistry()
-    await writeReplicationTask(QUIET, systemdDir, ReplicationTask.parse(REPLICATION_TASK_LOCAL))
+    await replicationTasks(systemdDir).writeTaskUnits(QUIET, ReplicationTask.parse(REPLICATION_TASK_LOCAL))
     const { id, release } = await acceptedBehindFullQueue({
       method: 'PUT',
       url: '/v1/replication/tasks/repl-nas1',
@@ -369,13 +369,13 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
     // X-ANAS-Task JSON changes them), so an edit landed between the request and
     // the job is not silently overwritten — it is refused, nothing written.
     await seedRemoteRegistry()
-    await writeReplicationTask(QUIET, systemdDir, ReplicationTask.parse(REPLICATION_TASK_LOCAL))
+    await replicationTasks(systemdDir).writeTaskUnits(QUIET, ReplicationTask.parse(REPLICATION_TASK_LOCAL))
     const { id, release } = await acceptedBehindFullQueue({
       method: 'PUT',
       url: '/v1/replication/tasks/repl-nas1',
       payload: { ...REPLICATION_TASK_LOCAL, schedule: '*-*-* 03:00:00' },
     })
-    await writeReplicationTask(QUIET, systemdDir, ReplicationTask.parse({ ...REPLICATION_TASK_LOCAL, schedule: '*-*-* 04:00:00' }))
+    await replicationTasks(systemdDir).writeTaskUnits(QUIET, ReplicationTask.parse({ ...REPLICATION_TASK_LOCAL, schedule: '*-*-* 04:00:00' }))
     release()
     const job = await finished(id)
     assert.equal(job.status, 'failed', JSON.stringify(job.error))
@@ -385,7 +385,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
   })
 
   it('schedule: an update whose schedule was deleted while it waited refuses', async () => {
-    await writeScheduleUnits(QUIET, systemdDir, SnapshotSchedule.parse(SCHEDULE))
+    await snapshotSchedules(systemdDir).writeTaskUnits(QUIET, SnapshotSchedule.parse(SCHEDULE))
     const { id, release } = await acceptedBehindFullQueue({
       method: 'PUT',
       url: '/v1/schedules/nightly-media',
@@ -400,7 +400,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
   })
 
   it('schedule: a FIRE whose schedule was deleted while it waited refuses — no snapshot was taken', async () => {
-    await writeScheduleUnits(QUIET, systemdDir, SnapshotSchedule.parse(SCHEDULE))
+    await snapshotSchedules(systemdDir).writeTaskUnits(QUIET, SnapshotSchedule.parse(SCHEDULE))
     const { id, release } = await acceptedBehindFullQueue({ method: 'POST', url: '/v1/schedules/nightly-media/run', payload: {} })
     await writeTaskFiles('anas-snap-', 'nightly-media')
     release()
@@ -412,7 +412,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
   // --- Q1: a delete during an ACTIVE run refuses at the route AND in the job ---
 
   it('backup: a delete while the run is active (the unit systemd reports running) refuses at the route, naming the run and how to cancel', async () => {
-    await writeBackupTask(QUIET, systemdDir, BackupTask.parse(BACKUP_TASK))
+    await backupTasks(systemdDir).writeTaskUnits(QUIET, BackupTask.parse(BACKUP_TASK))
     taskActiveFixture('anas-backup-media-nightly.service', 'ActiveState,InactiveExitTimestamp')
     const res = await send({ method: 'DELETE', url: '/v1/backup/tasks/media-nightly' })
     assert.equal(res.statusCode, 409, res.body)
@@ -427,7 +427,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
   })
 
   it('backup: a delete whose run became active while the job waited refuses IN the job', async () => {
-    await writeBackupTask(QUIET, systemdDir, BackupTask.parse(BACKUP_TASK))
+    await backupTasks(systemdDir).writeTaskUnits(QUIET, BackupTask.parse(BACKUP_TASK))
     const { id, release } = await acceptedBehindFullQueue({ method: 'DELETE', url: '/v1/backup/tasks/media-nightly' })
     taskActiveFixture('anas-backup-media-nightly.service', 'ActiveState,InactiveExitTimestamp')
     release()
@@ -439,7 +439,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
   })
 
   it('cloud: a delete whose run became active while the job waited refuses IN the job', async () => {
-    await writeCloudTask(QUIET, systemdDir, CloudSyncTask.parse(CLOUD_TASK))
+    await cloudTasks(systemdDir).writeTaskUnits(QUIET, CloudSyncTask.parse(CLOUD_TASK))
     const { id, release } = await acceptedBehindFullQueue({ method: 'DELETE', url: '/v1/cloud/tasks/offsite' })
     taskActiveFixture('anas-cloud-offsite.service', 'ActiveState,InactiveExitTimestamp')
     release()
@@ -450,7 +450,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
   })
 
   it('replication: a delete while the unit is active refuses at the route', async () => {
-    await writeReplicationTask(QUIET, systemdDir, ReplicationTask.parse(REPLICATION_TASK_LOCAL))
+    await replicationTasks(systemdDir).writeTaskUnits(QUIET, ReplicationTask.parse(REPLICATION_TASK_LOCAL))
     taskActiveFixture('anas-repl-repl-nas1.service', 'ActiveState')
     const res = await send({ method: 'DELETE', url: '/v1/replication/tasks/repl-nas1' })
     assert.equal(res.statusCode, 409, res.body)
@@ -462,7 +462,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
   })
 
   it('schedule: a delete while the fire is active (a schedule.run job is in flight) refuses at the route, naming the job', async () => {
-    await writeScheduleUnits(QUIET, systemdDir, SnapshotSchedule.parse(SCHEDULE))
+    await snapshotSchedules(systemdDir).writeTaskUnits(QUIET, SnapshotSchedule.parse(SCHEDULE))
     // An in-flight schedule.run job: its first `zfs snapshot` is parked.
     let park!: () => void
     const held = new Promise<void>((resolve) => {
@@ -522,7 +522,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
       method: 'DELETE',
       url: `/v1/backup/repos/pbs-main?expectedVersion=${version}`,
     })
-    await writeBackupTask(QUIET, systemdDir, BackupTask.parse(BACKUP_TASK))
+    await backupTasks(systemdDir).writeTaskUnits(QUIET, BackupTask.parse(BACKUP_TASK))
     release()
     const job = await finished(id)
     assert.equal(job.status, 'failed', JSON.stringify(job.error))
@@ -539,7 +539,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
     const { id, release } = await acceptedBehindFullQueue({ method: 'DELETE', url: '/v1/replication/remotes/nas1?expectedVersion=0' })
     // The reference check must find a task that TARGETS the remote — the local
     // task would not be a referencing task and the removal would succeed.
-    await writeReplicationTask(QUIET, systemdDir, ReplicationTask.parse(REPLICATION_TASK_REMOTE))
+    await replicationTasks(systemdDir).writeTaskUnits(QUIET, ReplicationTask.parse(REPLICATION_TASK_REMOTE))
     release()
     const job = await finished(id)
     assert.equal(job.status, 'failed', JSON.stringify(job.error))
@@ -552,7 +552,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
   it('cloud remote: the reference checks re-run in the job — a task created while the remove waited refuses, remote intact', async () => {
     await seedRcloneRemote()
     const { id, release } = await acceptedBehindFullQueue({ method: 'DELETE', url: '/v1/cloud/remotes/gt' })
-    await writeCloudTask(QUIET, systemdDir, CloudSyncTask.parse(CLOUD_TASK))
+    await cloudTasks(systemdDir).writeTaskUnits(QUIET, CloudSyncTask.parse(CLOUD_TASK))
     release()
     const job = await finished(id)
     assert.equal(job.status, 'failed', JSON.stringify(job.error))
@@ -595,7 +595,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
     const backups = files.filter(f => f === 'anas-backup-media-nightly.service')
     assert.equal(backups.length, 1)
     const text = await readFile(join(systemdDir, 'anas-backup-media-nightly.service'), 'utf-8')
-    const stored = parseBackupServiceUnit(text)
+    const stored = parseServiceUnit(text)
     assert.equal(stored?.name, 'media-nightly')
     assert.equal(stored?.schedule, BACKUP_TASK.schedule, 'the surviving unit is the first create\'s, not the second\'s')
   })
@@ -609,7 +609,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
   // STORED: a `.service` on disk reads present, and DELETE answers 202.
 
   it('backup: a corrupted X-ANAS-Task unit is not in the list, and DELETE removes its units (cr.41b)', async () => {
-    await writeBackupTask(QUIET, systemdDir, BackupTask.parse(BACKUP_TASK))
+    await backupTasks(systemdDir).writeTaskUnits(QUIET, BackupTask.parse(BACKUP_TASK))
     const servicePath = join(systemdDir, 'anas-backup-media-nightly.service')
     const timerPath = join(systemdDir, 'anas-backup-media-nightly.timer')
     await corruptTaskMarker(servicePath, 'X-ANAS-Task=')
@@ -629,7 +629,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
 
   it('cloud: a corrupted X-ANAS-Task unit is not in the list, and DELETE removes its units (cr.41b)', async () => {
     await seedRcloneRemote()
-    await writeCloudTask(QUIET, systemdDir, CloudSyncTask.parse(CLOUD_TASK))
+    await cloudTasks(systemdDir).writeTaskUnits(QUIET, CloudSyncTask.parse(CLOUD_TASK))
     const servicePath = join(systemdDir, 'anas-cloud-offsite.service')
     const timerPath = join(systemdDir, 'anas-cloud-offsite.timer')
     await corruptTaskMarker(servicePath, 'X-ANAS-Task=')
@@ -648,7 +648,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
   })
 
   it('replication: a corrupted X-ANAS-Task unit is not in the list, and DELETE removes its units (cr.41b)', async () => {
-    await writeReplicationTask(QUIET, systemdDir, ReplicationTask.parse(REPLICATION_TASK_LOCAL))
+    await replicationTasks(systemdDir).writeTaskUnits(QUIET, ReplicationTask.parse(REPLICATION_TASK_LOCAL))
     const servicePath = join(systemdDir, 'anas-repl-repl-nas1.service')
     const timerPath = join(systemdDir, 'anas-repl-repl-nas1.timer')
     await corruptTaskMarker(servicePath, 'X-ANAS-Task=')
@@ -667,7 +667,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
   })
 
   it('schedule: a corrupted X-ANAS-Schedule unit is not in the list, and DELETE removes its units (cr.41b)', async () => {
-    await writeScheduleUnits(QUIET, systemdDir, SnapshotSchedule.parse(SCHEDULE))
+    await snapshotSchedules(systemdDir).writeTaskUnits(QUIET, SnapshotSchedule.parse(SCHEDULE))
     const servicePath = join(systemdDir, 'anas-snap-nightly-media.service')
     const timerPath = join(systemdDir, 'anas-snap-nightly-media.timer')
     await corruptTaskMarker(servicePath, 'X-ANAS-Schedule=')
@@ -695,7 +695,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
   // this would delete under is strict.
 
   it('backup: a delete whose run state systemd cannot read refuses — the gate fails closed (cr.41b)', async () => {
-    await writeBackupTask(QUIET, systemdDir, BackupTask.parse(BACKUP_TASK))
+    await backupTasks(systemdDir).writeTaskUnits(QUIET, BackupTask.parse(BACKUP_TASK))
     systemctlUnreadableFixture('anas-backup-media-nightly.service', 'ActiveState,InactiveExitTimestamp')
     const res = await send({ method: 'DELETE', url: '/v1/backup/tasks/media-nightly' })
     assert.equal(res.statusCode, 409, res.body)
@@ -707,7 +707,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
   })
 
   it('cloud: a delete whose run state systemd cannot read refuses — the gate fails closed (cr.41b)', async () => {
-    await writeCloudTask(QUIET, systemdDir, CloudSyncTask.parse(CLOUD_TASK))
+    await cloudTasks(systemdDir).writeTaskUnits(QUIET, CloudSyncTask.parse(CLOUD_TASK))
     systemctlUnreadableFixture('anas-cloud-offsite.service', 'ActiveState,InactiveExitTimestamp')
     const res = await send({ method: 'DELETE', url: '/v1/cloud/tasks/offsite' })
     assert.equal(res.statusCode, 409, res.body)
@@ -719,7 +719,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
   })
 
   it('replication: a delete whose run state systemd cannot read refuses — the gate fails closed (cr.41b)', async () => {
-    await writeReplicationTask(QUIET, systemdDir, ReplicationTask.parse(REPLICATION_TASK_LOCAL))
+    await replicationTasks(systemdDir).writeTaskUnits(QUIET, ReplicationTask.parse(REPLICATION_TASK_LOCAL))
     systemctlUnreadableFixture('anas-repl-repl-nas1.service', 'ActiveState')
     const res = await send({ method: 'DELETE', url: '/v1/replication/tasks/repl-nas1' })
     assert.equal(res.statusCode, 409, res.body)
@@ -731,7 +731,7 @@ describe('cr.41 — a task/schedule/registry state that flips while the job wait
   })
 
   it('schedule: a delete whose run state systemd cannot read refuses — the gate fails closed (cr.41b)', async () => {
-    await writeScheduleUnits(QUIET, systemdDir, SnapshotSchedule.parse(SCHEDULE))
+    await snapshotSchedules(systemdDir).writeTaskUnits(QUIET, SnapshotSchedule.parse(SCHEDULE))
     systemctlUnreadableFixture('anas-snap-nightly-media.service', 'ActiveState')
     const res = await send({ method: 'DELETE', url: '/v1/schedules/nightly-media' })
     assert.equal(res.statusCode, 409, res.body)

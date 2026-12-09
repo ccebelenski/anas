@@ -366,7 +366,7 @@ export {
   userHeaderNeedsEncoding,
   UUID,
 } from './schemas/common.js'
-export type { ExcludeOwner } from './schemas/common.js'
+export type { ExcludeOwner, UnreadableUnitRow } from './schemas/common.js'
 
 // Dashboard schemas (Epic 2)
 export {

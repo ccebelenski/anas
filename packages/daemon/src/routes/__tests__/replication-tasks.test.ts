@@ -4,13 +4,13 @@ import type { JobQueue } from '../../jobs/queue.js'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import { createServer } from '../../server.js'
 import { buildSshArgv, resolvedRemoteFields } from '../../services/replication-transport.js'
-import { parseServiceUnit } from '../../services/replication-units.js'
+import { parseServiceUnit, renderServiceUnit } from '../../services/replication-units.js'
 import { zfsTreeListArgs } from '../../services/zfs-snapshot.js'
 import { settleJobs } from './settle-jobs.js'
 
@@ -167,6 +167,31 @@ describe('replication task routes (Epic 5.5.3)', () => {
     assert.match(res.json().error.message, /Source pool 'nopool' does not exist/)
   })
 
+  it('own.13 fold: a unit directory that cannot be listed answers 503, not an empty grid', async () => {
+    // A FILE where the unit directory should be: the store cannot list it.
+    await rm(dir, { recursive: true, force: true })
+    await writeFile(dir, 'not a directory', 'utf-8')
+    const res = await server.inject({ method: 'GET', url: '/v1/replication/tasks', headers: IDENTITY })
+    assert.equal(res.statusCode, 503, res.body)
+    assert.equal((res.json() as { error: { code: string } }).error.code, 'UNAVAILABLE')
+    assert.match((res.json() as { error: { message: string } }).error.message, /could not be listed/)
+  })
+
+  it('own.13 change 5: GET names the units it could not read, beside the tasks it could, and omits the field when all parse', async () => {
+    await waitForJob(server, (await create()).json().job.id)
+    await writeFile(join(dir, 'anas-repl-broken.service'), '[Unit]\nDescription=broken\n')
+    const res = await server.inject({ method: 'GET', url: '/v1/replication/tasks', headers: IDENTITY })
+    const body = res.json() as { data: ReplicationTaskStatus[], unreadableTasks?: { name: string, reason: string }[] }
+    assert.equal(body.data.length, 1, 'the readable task still lists')
+    assert.equal(body.data[0]!.task.name, 'nightly-media')
+    assert.deepEqual(body.unreadableTasks?.map(u => u.name), ['broken'])
+    assert.match(body.unreadableTasks![0]!.reason, /no valid X-ANAS-Task JSON/)
+
+    await rm(join(dir, 'anas-repl-broken.service'))
+    const clean = await server.inject({ method: 'GET', url: '/v1/replication/tasks', headers: IDENTITY })
+    assert.equal((clean.json() as { unreadableTasks?: unknown }).unreadableTasks, undefined)
+  })
+
   it('PUT onto a non-existent SOURCE pool → 400 (the guard holds on edit too)', async () => {
     await waitForJob(server, (await create()).json().job.id)
     const res = await server.inject({
@@ -314,6 +339,105 @@ describe('replication task routes (Epic 5.5.3)', () => {
     assert.equal(res.statusCode, 404)
   })
 
+  // --- own.13 2a: the gates, backup's answers for a unit ANAS cannot use ----
+  const RUN_ARGV = 'start --no-block anas-repl-nightly-media.service'
+
+  /**
+   * The three states of a PRESENT unit that is not this task: unparseable,
+   * unreadable (a directory where the file should be), and a stored name the
+   * file name contradicts. Each is planted at `nightly-media.service`.
+   */
+  async function plantUnusableUnit(state: 'unparseable' | 'unreadable' | 'name-mismatch'): Promise<string> {
+    const path = join(dir, 'anas-repl-nightly-media.service')
+    if (state === 'unreadable')
+      await mkdir(path)
+    else if (state === 'name-mismatch')
+      await writeFile(path, renderServiceUnit({ ...TASK, name: 'original', notify: 'on-failure' }))
+    else
+      await writeFile(path, '[Unit]\nDescription=broken\n')
+    return path
+  }
+
+  it('own.13 2a C1: a create over a present unit ANAS cannot use refuses 409 naming the file, never overwrites', async () => {
+    for (const [state, reason] of [
+      ['unparseable', /no valid X-ANAS-Task JSON/],
+      ['unreadable', /\(EISDIR\)/],
+      ['name-mismatch', /names the task 'original', not 'nightly-media'/],
+    ] as const) {
+      const path = await plantUnusableUnit(state)
+      const res = await create()
+      assert.equal(res.statusCode, 409, `${state}: ${res.body}`)
+      assert.equal(res.json().error.code, 'CONFLICT', state)
+      const message = res.json().error.message as string
+      assert.match(message, new RegExp(`A unit file for replication task 'nightly-media' already exists at ${path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`), state)
+      assert.match(message, reason, state)
+      assert.match(message, /ANAS will not overwrite it\. Fix or remove that file, then try again\./, state)
+      // Nothing was written over it: the planted bytes are still what is there.
+      assert.ok(!(await readdir(dir)).includes('anas-repl-nightly-media.timer'), `${state}: no timer was written`)
+      await rm(path, { recursive: true, force: true })
+    }
+  })
+
+  it('own.13 2a C4: an edit of a present unit ANAS cannot use answers 503 naming the file', async () => {
+    for (const [state, reason] of [
+      ['unparseable', /no valid X-ANAS-Task JSON/],
+      ['unreadable', /\(EISDIR\)/],
+      ['name-mismatch', /names the task 'original', not 'nightly-media'/],
+    ] as const) {
+      const path = await plantUnusableUnit(state)
+      const res = await server.inject({ method: 'PUT', url: '/v1/replication/tasks/nightly-media', headers: JSON_HEADERS, payload: JSON.stringify(TASK) })
+      assert.equal(res.statusCode, 503, `${state}: ${res.body}`)
+      assert.equal(res.json().error.code, 'UNAVAILABLE', state)
+      const message = res.json().error.message as string
+      assert.match(message, new RegExp(`A unit file for replication task 'nightly-media' already exists at ${path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`), state)
+      assert.match(message, reason, state)
+      assert.match(message, /Fix or remove that file, then try again\./, state)
+      await rm(path, { recursive: true, force: true })
+    }
+  })
+
+  it('own.13 2a: DELETE still removes a present unit ANAS cannot parse (the raw-text entry)', async () => {
+    await plantUnusableUnit('unparseable')
+    const res = await server.inject({ method: 'DELETE', url: '/v1/replication/tasks/nightly-media', headers: IDENTITY })
+    assert.equal(res.statusCode, 202, res.body)
+    const done = await waitForJob(server, res.json().job.id)
+    assert.equal(done.status, 'completed', JSON.stringify(done.error))
+    assert.deepEqual(await readdir(dir), [])
+  })
+
+  it('own.13 2a fold C4: run-now of a present unit ANAS cannot use answers 503 naming the file; a lenient invalid record still runs', async () => {
+    for (const [state, reason] of [
+      ['unparseable', /no valid X-ANAS-Task JSON/],
+      ['unreadable', /\(EISDIR\)/],
+      ['name-mismatch', /names the task 'original', not 'nightly-media'/],
+    ] as const) {
+      const path = await plantUnusableUnit(state)
+      const mock = mockOf(server)
+      mock.calls.length = 0
+      const res = await server.inject({ method: 'POST', url: '/v1/replication/tasks/nightly-media/run', headers: IDENTITY })
+      assert.equal(res.statusCode, 503, `${state}: ${res.body}`)
+      assert.equal(res.json().error.code, 'UNAVAILABLE', state)
+      const message = res.json().error.message as string
+      assert.match(message, new RegExp(`A unit file for replication task 'nightly-media' already exists at ${path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`), state)
+      assert.match(message, reason, state)
+      assert.ok(!mock.calls.some(c => c.command === SYSTEMCTL && c.args.join(' ') === RUN_ARGV), `${state}: systemctl start never ran`)
+      await rm(path, { recursive: true, force: true })
+    }
+    // A record that fails STRICT validation but parses leniently is a TASK: it
+    // stays runnable (it fires on its timer today), so Run-Now starts it.
+    // A space is legal in a SingleLine (the lenient read) but not in a
+    // DatasetPath (the strict rule), so this record parses leniently alone.
+    const invalid = { ...TASK, notify: 'on-failure', source: { pool: 'testpool', dataset: 'media dir' } } as unknown as Parameters<typeof renderServiceUnit>[0]
+    await writeFile(join(dir, 'anas-repl-nightly-media.service'), renderServiceUnit(invalid))
+    const mock = mockOf(server)
+    mock.calls.length = 0
+    const res = await server.inject({ method: 'POST', url: '/v1/replication/tasks/nightly-media/run', headers: IDENTITY })
+    assert.equal(res.statusCode, 202, res.body)
+    const done = await waitForJob(server, res.json().job.id)
+    assert.equal(done.status, 'completed', JSON.stringify(done.error))
+    assert.ok(mock.calls.some(c => c.command === SYSTEMCTL && c.args.join(' ') === RUN_ARGV))
+  })
+
   it('DELETE removes the unit files → 202', async () => {
     await waitForJob(server, (await create()).json().job.id)
     const res = await server.inject({ method: 'DELETE', url: '/v1/replication/tasks/nightly-media', headers: IDENTITY })
@@ -326,8 +450,6 @@ describe('replication task routes (Epic 5.5.3)', () => {
     const res = await server.inject({ method: 'DELETE', url: '/v1/replication/tasks/ghost', headers: IDENTITY })
     assert.equal(res.statusCode, 404)
   })
-
-  const RUN_ARGV = 'start --no-block anas-repl-nightly-media.service'
 
   it('cr.64b2-ii: run answers its job reference like the file\'s other 202s and the job fires the unit', async () => {
     await waitForJob(server, (await create()).json().job.id)

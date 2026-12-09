@@ -8,6 +8,7 @@ import type { ChangeStep, MountChange, MountItem } from '../services/fstab-owner
 import type { IscsiPaths } from '../services/iscsi.js'
 import type { LiveAtTarget } from '../services/mount-match.js'
 import type { CredentialsFileContent, MountTestStages, StoredProbeCredentials } from '../services/mounts.js'
+import type { PoolReferenceStores } from '../services/pool-references.js'
 import { readdir, readFile, rm } from 'node:fs/promises'
 import { join, resolve as resolvePath } from 'node:path'
 import { AbsolutePath, CreateMountRequest, DeleteMountQuery, MountCifsSec, MountNfsSec, MountStateRequest, MountTestRequest, normalizeMountTarget, sameConfigPath, UpdateMountRequest } from '@anas/shared'
@@ -120,6 +121,8 @@ export interface MountsRouteOptions {
   smbConfPath?: string
   exportsPath?: string
   systemdDir?: string
+  /** The server's task stores (own.13 2a fold); absent, each is built from `systemdDir`. */
+  stores?: PoolReferenceStores
   /**
    * TEST SEAM for POST /mounts/test's network stages (DNS + TCP to 2049/445):
    * a test host has no share server on those ports, so the mount stage — and
@@ -752,6 +755,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
       ...(opts.smbConfPath ? { smbConfPath: opts.smbConfPath } : {}),
       ...(opts.exportsPath ? { exportsPath: opts.exportsPath } : {}),
       ...(opts.systemdDir ? { systemdDir: opts.systemdDir } : {}),
+      ...(opts.stores ? { stores: opts.stores } : {}),
     })
     return [
       ...read.refs.map(ref => ({ key: `ref:${poolReferenceKey(ref)}`, warning: mountReferenceWarning(ref) })),

@@ -361,6 +361,29 @@ describe('cloud sync task routes (rclone.2)', () => {
       const rows = (res.json() as { data: CloudSyncTaskView[] }).data
       assert.equal(rows[0].runningProgress, undefined)
     })
+
+    it('own.13 fold: a unit directory that cannot be listed answers 503, not an empty grid', async () => {
+      // A FILE where the unit directory should be: the store cannot list it.
+      await rm(systemdDir, { recursive: true, force: true })
+      await writeFile(systemdDir, 'not a directory', 'utf-8')
+      const res = await server.inject({ method: 'GET', url: '/v1/cloud/tasks', headers: IDENTITY })
+      assert.equal(res.statusCode, 503, res.body)
+      assert.equal((res.json() as { error: { code: string } }).error.code, 'UNAVAILABLE')
+      assert.match((res.json() as { error: { message: string } }).error.message, /could not be listed/)
+    })
+
+    it('own.13 change 5: names the units it could not read, and omits the field when it could read them all', async () => {
+      await createTask()
+      const clean = await server.inject({ method: 'GET', url: '/v1/cloud/tasks', headers: IDENTITY })
+      assert.equal((clean.json() as { unreadableTasks?: unknown }).unreadableTasks, undefined)
+
+      await writeFile(join(systemdDir, 'anas-cloud-broken.service'), '[Unit]\nDescription=broken\n')
+      const res = await server.inject({ method: 'GET', url: '/v1/cloud/tasks', headers: IDENTITY })
+      const body = res.json() as { data: CloudSyncTaskView[], unreadableTasks?: { name: string, reason: string }[] }
+      assert.equal(body.data.length, 1, 'the readable task still lists')
+      assert.deepEqual(body.unreadableTasks?.map(u => u.name), ['broken'])
+      assert.match(body.unreadableTasks![0]!.reason, /no valid X-ANAS-Task JSON/)
+    })
   })
 
   describe('GET /v1/cloud/tasks/:name', () => {
@@ -449,6 +472,39 @@ describe('cloud sync task routes (rclone.2)', () => {
       await createTask()
       const bad = await server.inject({ method: 'POST', url: '/v1/cloud/tasks/offsite/run', headers: JSON_HEADERS, payload: { direct: 'yes' } })
       assert.equal(bad.statusCode, 400)
+    })
+
+    it('own.13 2a fold C4: run-now of a present unit ANAS cannot use answers 503 naming the file', async () => {
+      const path = join(systemdDir, 'anas-cloud-offsite.service')
+      for (const [state, reason] of [
+        ['unparseable', /no valid X-ANAS-Task JSON/],
+        ['unreadable', /\(EISDIR\)/],
+        ['name-mismatch', /names the task 'original', not 'offsite'/],
+      ] as const) {
+        await createTask()
+        if (state === 'unreadable') {
+          await rm(path, { force: true })
+          await mkdir(path)
+        }
+        else if (state === 'name-mismatch') {
+          const text = await readFile(path, 'utf-8')
+          await writeFile(path, text.replace(/"name":"offsite"/, '"name":"original"'))
+        }
+        else {
+          await writeFile(path, '[Unit]\nDescription=broken\n')
+        }
+        const mock = mockOf(server)
+        mock.calls.length = 0
+        const res = await server.inject({ method: 'POST', url: '/v1/cloud/tasks/offsite/run', headers: JSON_HEADERS, payload: {} })
+        assert.equal(res.statusCode, 503, `${state}: ${res.body}`)
+        assert.equal((res.json() as { error: { code: string } }).error.code, 'UNAVAILABLE', state)
+        const message = (res.json() as { error: { message: string } }).error.message
+        assert.match(message, new RegExp(`A unit file for cloud sync task 'offsite' already exists at ${path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`), state)
+        assert.match(message, reason, state)
+        assert.match(message, /Fix or remove that file, then try again\./, state)
+        assert.ok(!mock.calls.some(c => c.command === SYSTEMCTL && c.args[0] === 'start'), `${state}: systemctl start never ran`)
+        await rm(path, { recursive: true, force: true })
+      }
     })
 
     it('a Run-Now on a run already in flight answers 409 naming the run, and submits no job (rclone.3 human-pass finding 1)', async () => {

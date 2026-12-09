@@ -1,24 +1,23 @@
 import type { DashboardWarning, SnapshotCadence, SnapshotFireShape, SnapshotSchedule, SnapshotScheduleDetail, SnapshotScheduleStatus } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import type { KeepsSiblings } from './snapshot-retention.js'
-import { readFile, stat, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import type { TaskUnitKind, TaskUnitList, TaskUnitUnreadableFacts } from './task-units.js'
 import { SNAPSHOT_FIRE_DEFAULTS, SnapshotDayOfMonth, snapshotFireShapeIssues, SnapshotMonth, SnapshotSchedule as SnapshotScheduleSchema, TaskTimeOfDay, TaskWeekday } from '@anas/shared'
 import { scheduleKeeps } from './snapshot-retention.js'
 import { DISABLED_HISTORY_NOTE } from './systemd-status.js'
-// The unit-store plumbing (marker parse, dir listing, unlink/systemctl) is the
-// ONE shared copy in systemd-unit-store.ts — snapshot was its second hand-copy.
+// The unit-store plumbing (marker parse, the ExecStart quoting, the control-
+// character refusal) is the ONE shared copy in systemd-unit-store.ts — snapshot
+// was its second hand-copy; the write and remove are the task store's (2b).
 import {
-  listServiceUnitsChecked,
   markerRegex,
   parseMarkedJson,
   quoteExecArg,
   refuseControlChars,
-  runSystemctl,
-  systemdTimersStampDir,
-  unlinkQuiet,
 } from './systemd-unit-store.js'
-import { deriveUnitRunStatus, readUnitJournal, toSystemdRunResult } from './unit-run-status.js'
+import { DEFAULT_SYSTEMD_DIR, taskStore } from './task-units.js'
+import { deriveUnitRunStatus, readOnce, toSystemdRunResult } from './unit-run-status.js'
+
+export { DEFAULT_SYSTEMD_DIR }
 
 /**
  * Snapshot SCHEDULES (Epic 17.3/17.4/17.5) — the systemd units ARE the store,
@@ -42,7 +41,6 @@ import { deriveUnitRunStatus, readUnitJournal, toSystemdRunResult } from './unit
  * stored (Principle 7), and every derivation fails open to nulls/'unknown'.
  */
 
-const SYSTEMCTL = '/usr/bin/systemctl'
 /** The timer executes this compiled runner (ships in dist — see snapshot-task.ts). */
 const RUNNER_NODE = '/usr/bin/node'
 const RUNNER_SCRIPT = '/opt/anas/packages/daemon/dist/snapshot-task.js'
@@ -56,6 +54,39 @@ const UNIT_PREFIX = 'anas-snap-'
 export const SNAPSHOT_UNIT_PREFIX = UNIT_PREFIX
 /** The service-file line that carries the canonical schedule JSON (as a comment). */
 const SCHEDULE_MARKER = 'X-ANAS-Schedule='
+
+/**
+ * The schedule store's descriptor — the ONE place this store's identity is
+ * written down (own.13 1b), the same shape every task kind has. The key is the
+ * schedule's `id` (its `name` is the display label the unit's Description
+ * carries), so `keyOf` reads `id` rather than the task stores' `name`. The
+ * `reasonFor` keeps the schedule doors' own sentences: they name the file, tell
+ * "no marker" from "JSON invalid" from the content already in hand, and call an
+ * id/file disagreement what it is — a schedule unit the file name contradicts.
+ */
+const SNAPSHOT_UNIT_KIND: TaskUnitKind = {
+  prefix: UNIT_PREFIX,
+  marker: SCHEDULE_MARKER,
+  runnerScript: RUNNER_SCRIPT,
+  warningCategory: 'schedule',
+  label: 'snapshot schedule',
+  title: 'Snapshot schedule',
+  view: 'Snapshots',
+  logTag: '[schedules]',
+  objectLabel: 'schedule',
+  reasonFor: (facts: TaskUnitUnreadableFacts) => {
+    switch (facts.why) {
+      case 'read':
+        return facts.error instanceof Error ? facts.error.message : String(facts.error)
+      case 'parsed':
+        return facts.content !== null && hasMarkerLine(facts.content)
+          ? 'its X-ANAS-Schedule JSON does not parse or validate'
+          : 'no X-ANAS-Schedule marker'
+      case 'name-mismatch':
+        return `its X-ANAS-Schedule id '${facts.storedKey}' does not match the file name`
+    }
+  },
+}
 
 /** Every `%` in a unit value (systemd expands `%n`, `%H`, ... as specifiers). */
 const PERCENT_RE = /%/g
@@ -78,25 +109,11 @@ export function unitDescriptionText(name: string): string {
   return run % 2 === 1 ? `${escaped}\\` : escaped
 }
 
-/** Default systemd unit directory; overridable (env/dep) for tests. */
-export const DEFAULT_SYSTEMD_DIR = process.env.ANAS_SYSTEMD_DIR ?? '/etc/systemd/system'
-
 export function serviceUnitName(id: string): string {
   return `${UNIT_PREFIX}${id}.service`
 }
 export function timerUnitName(id: string): string {
   return `${UNIT_PREFIX}${id}.timer`
-}
-
-/**
- * Where systemd records a Persistent timer's last fire for ONE schedule: the
- * timers stamp dir (shared {@link systemdTimersStampDir}) + `stamp-<timer>` —
- * e.g. `/var/lib/systemd/timers/stamp-anas-snap-<id>.timer`. A stamp a removed
- * schedule leaves behind makes the schedule's re-creation fire at once (the
- * stamp reads as a missed run — SCHEDULES-GT-17), so removal deletes it.
- */
-export function snapshotStampPath(id: string): string {
-  return `${systemdTimersStampDir()}/stamp-${timerUnitName(id)}`
 }
 
 // --- Cadence → OnCalendar ----------------------------------------------------
@@ -310,8 +327,14 @@ function withoutClearedFireFields(schedule: SnapshotSchedule): SnapshotSchedule 
  * fixed calendar strings, and the fire fields (snaptime.1) are validated by
  * the shared schema at both boundaries and refused for control characters by
  * {@link cadenceToOnCalendar} — no free text reaches `OnCalendar=`.
+ *
+ * `createdAt` (own.13 2b, the store's own field) is when the unit came into
+ * being, ISO 8601 UTC; the store writes it beside the schedule's fields so an
+ * edit (an atomic rename that gives the file a new birth) keeps the schedule's
+ * journal history. A caller rendering for a parse proof may omit it, and no
+ * schedule schema ever sees it (zod strips it on the way back in).
  */
-export function renderServiceUnit(schedule: SnapshotSchedule): string {
+export function renderServiceUnit(schedule: SnapshotSchedule, createdAt?: string): string {
   refuseControlChars(schedule.name, 'schedule name')
   const execStart = [RUNNER_NODE, RUNNER_SCRIPT, ...runnerArgs(schedule).map(quoteExecArg)].join(' ')
   // A `null` fire field is a PUT's CLEAR instruction, never a stored value
@@ -324,10 +347,11 @@ export function renderServiceUnit(schedule: SnapshotSchedule): string {
   // none) keeps a unit byte-identical to one that never had the field.
   const { exclude, ...withoutExclude } = normalized
   const stored = exclude && exclude.length > 0 ? normalized : withoutExclude
+  const marked = createdAt === undefined ? stored : { ...stored, createdAt }
   return [
     '[Unit]',
     `Description=ANAS snapshot schedule ${unitDescriptionText(schedule.name)}`,
-    `# ${SCHEDULE_MARKER}${JSON.stringify(stored)}`,
+    `# ${SCHEDULE_MARKER}${JSON.stringify(marked)}`,
     '',
     '[Service]',
     'Type=oneshot',
@@ -407,141 +431,125 @@ function hasMarkerLine(content: string): boolean {
 }
 
 /**
- * Read every schedule and say whether the list is whole (snapprune.1 review).
- * A destroy decision that rests on what other schedules say (who covers a
- * dataset, the most generous count) must not be made on a partial list — the
- * recursive prune checks `complete` and prunes only the target when it is false.
- * The skipped files still get their stderr note, and (cr.51r) every one of
- * them is also RETURNED as an `unparseable` entry so the dashboard and the
- * daemon-start journal can name it — a unit we cannot read is never silently
- * empty. A marker whose id does not match the file name is one of them: the
- * unit claims to be a schedule the file name contradicts, so neither the list
- * nor a delete-by-id can be trusted to own it.
+ * Shape the store's ONE list answer the way the schedule doors have always
+ * read it (snapprune.1 review): every valid schedule, whether the list is
+ * whole, and every file that did not parse back with the kind's own sentence.
+ * The skipped files still get their stderr note (cr.51r), and every one is also
+ * RETURNED as an `unparseable` entry so the dashboard and the daemon-start
+ * journal can name it — a unit we cannot read is never silently empty.
  */
-export async function readScheduleList(dir: string): Promise<ScheduleListRead> {
-  const listed = await listServiceUnitsChecked(dir, UNIT_PREFIX)
-  let complete = listed.complete
-  const schedules: SnapshotSchedule[] = []
-  const unparseable: UnparseableScheduleUnit[] = []
-  for (const file of listed.files) {
-    try {
-      const content = await readFile(join(dir, file), 'utf-8')
-      const schedule = parseServiceUnit(content)
-      if (schedule) {
-        const expectedId = file.slice(UNIT_PREFIX.length, -'.service'.length)
-        if (schedule.id === expectedId) {
-          schedules.push(schedule)
-          continue
-        }
-        complete = false
-        const reason = `its X-ANAS-Schedule id '${schedule.id}' does not match the file name`
-        unparseable.push({ file, reason })
-        process.stderr.write(`[schedules] skipping ${file}: ${reason}\n`)
-        continue
-      }
-      complete = false
-      const reason = hasMarkerLine(content)
-        ? 'its X-ANAS-Schedule JSON does not parse or validate'
-        : 'no X-ANAS-Schedule marker'
-      unparseable.push({ file, reason })
-      process.stderr.write(`[schedules] skipping ${file}: ${reason}\n`)
-    }
-    catch (err) {
-      complete = false
-      const reason = err instanceof Error ? err.message : String(err)
-      unparseable.push({ file, reason })
-      process.stderr.write(`[schedules] skipping ${file}: ${reason}\n`)
-    }
-  }
-  return { schedules, complete, unparseable }
+function scheduleListRead(list: TaskUnitList<SnapshotSchedule>): ScheduleListRead {
+  if (list.code === 'unlistable')
+    return { schedules: [], complete: false, unparseable: [] }
+  const unparseable: UnparseableScheduleUnit[] = list.unreadable.map(u => ({ file: u.file, reason: u.reason }))
+  for (const u of unparseable)
+    process.stderr.write(`[schedules] skipping ${u.file}: ${u.reason}\n`)
+  return { schedules: list.items, complete: unparseable.length === 0, unparseable }
 }
 
-/** All valid schedules parsed from `anas-snap-*.service` files (invalid → skipped). */
-export async function readAllSchedules(dir: string): Promise<SnapshotSchedule[]> {
-  return (await readScheduleList(dir)).schedules
-}
+// --- The store object (own.13 1b) -------------------------------------------
 
-/** One schedule by id, or null if its service file is absent/invalid. */
-export async function readSchedule(dir: string, id: string): Promise<SnapshotSchedule | null> {
-  try {
-    return parseServiceUnit(await readFile(join(dir, serviceUnitName(id)), 'utf-8'))
-  }
-  catch {
-    return null
-  }
-}
-
-/** Does a schedule's service file exist on disk? (the store is the files). */
-export async function scheduleFileExists(dir: string, id: string): Promise<boolean> {
-  try {
-    await readFile(join(dir, serviceUnitName(id)), 'utf-8')
-    return true
-  }
-  catch {
-    return false
-  }
-}
-
-// --- Store: write + remove --------------------------------------------------
+/** The schedule store as a consumer sees it (the factory's object, one kind, plus this store's members). */
+export type SnapshotScheduleStore = ReturnType<typeof snapshotSchedules>
 
 /**
- * Write (or rewrite) a schedule's service+timer, reload systemd, then bring the
- * timer to match `enabled` (`enable --now` / `disable --now`). Throws on any
- * systemctl failure so the mutation surfaces it.
- */
-export async function writeScheduleUnits(
-  executor: CommandExecutor,
-  dir: string,
-  schedule: SnapshotSchedule,
-): Promise<void> {
-  // Render BOTH before writing anything (cr.51): a refusal must leave the unit
-  // dir exactly as it was — no half-written pair.
-  const serviceText = renderServiceUnit(schedule)
-  const timerText = renderTimerUnit(schedule)
-  await writeFile(join(dir, serviceUnitName(schedule.id)), serviceText, 'utf-8')
-  await writeFile(join(dir, timerUnitName(schedule.id)), timerText, 'utf-8')
-
-  await runSystemctl(executor, ['daemon-reload'])
-  const timer = timerUnitName(schedule.id)
-  if (schedule.enabled)
-    await runSystemctl(executor, ['enable', '--now', timer])
-  else
-    await runSystemctl(executor, ['disable', '--now', timer])
-}
-
-/**
- * Remove a schedule: stop+disable the timer, delete both unit files AND the
- * timer's Persistent stamp, reset the units' failed state, reload systemd.
- * Deliberately touches NOTHING in ZFS/btrfs — the snapshots the schedule
- * created are left exactly as they are (deleting a schedule is not deleting its
- * snapshots).
+ * The schedule store (own.13 1b/2b): the factory's members a SCHEDULE can use,
+ * with SNAPSHOT_UNIT_KIND, parseServiceUnit, the schedule's `id` key, the unit
+ * rendering and the directory bound ONCE, plus this store's own members — the
+ * list shape the schedule doors read, the status/detail derivations and the
+ * dashboard collector, each over the same store, and each asking the store's
+ * own `readRecentJournal` for the journal (so the list, the dashboard and the
+ * detail bound a schedule's history at one instant: its created `createdAt` in
+ * the store's directory). Reads, writes and removes are all the store's (2b:
+ * the module's private writer and remover are gone).
  *
- * The stamp and the failed state are systemd's OWN bookkeeping about the
- * schedule, and leaving either behind poisons the schedule's NEXT life: a
- * leftover stamp makes the re-created timer fire immediately (`Persistent=true`
- * reads the stamp as a missed run — SCHEDULES-GT-17), and a removed oneshot
- * that failed stays in the failed state as a `not-found` ghost. Same shape as
- * the task stores' `removeTaskUnits`: the stamp unlinked beside the unit
- * files, and `systemctl reset-failed` issued as TWO calls (service, then
- * timer), each with its exit IGNORED — a reset of nothing must never fail the
- * removal.
+ * It takes only the members it needs rather than spreading the factory (own.13
+ * 2b): `deriveTaskStatus` and `gateRun` are the NAMED-TASK contract (they look
+ * a unit up by `task.name`, and a schedule's `name` is its display label, not
+ * its key), and no schedule door asks them — the schedule's own status
+ * derivation owns that answer. The other three kinds still expose them.
  */
-export async function removeScheduleUnits(
-  executor: CommandExecutor,
-  dir: string,
-  id: string,
-): Promise<void> {
-  // Best-effort disable first (ignore failure — the unit may already be gone).
-  await executor.exec(SYSTEMCTL, ['disable', '--now', timerUnitName(id)])
-  await Promise.all([
-    unlinkQuiet(join(dir, serviceUnitName(id))),
-    unlinkQuiet(join(dir, timerUnitName(id))),
-    unlinkQuiet(snapshotStampPath(id)),
-  ])
-  // Best-effort: not failed / already gone is exactly the goal state.
-  await executor.exec(SYSTEMCTL, ['reset-failed', serviceUnitName(id)]).catch(() => undefined)
-  await executor.exec(SYSTEMCTL, ['reset-failed', timerUnitName(id)]).catch(() => undefined)
-  await runSystemctl(executor, ['daemon-reload'])
+export function snapshotSchedules(dir: string) {
+  const {
+    list,
+    readAllTasks,
+    readTask,
+    readTaskChecked,
+    readUnitTexts,
+    readUnitTaskObject,
+    readUnitStoreEntry,
+    readRecentJournal,
+    writeTaskUnits,
+    removeTaskUnits,
+    unreadableTaskUnitRefusal,
+    unreadableTaskUnitMessage,
+  } = taskStore<SnapshotSchedule>({
+    kind: SNAPSHOT_UNIT_KIND,
+    parse: parseServiceUnit,
+    keyOf: schedule => schedule.id,
+    render: (schedule, createdAt) => ({ service: renderServiceUnit(schedule, createdAt), timer: renderTimerUnit(schedule) }),
+    runOperation: 'schedule.run',
+  }, dir)
+
+  /** Every schedule and whether the list is whole; a directory that could not be listed (a missing one included) is not complete. */
+  const readScheduleList = async (): Promise<ScheduleListRead> => scheduleListRead(await list())
+  /** What every status derivation below asks for the journal: this store's own bounded read. */
+  const statusReads = { readRecentJournal }
+
+  return {
+    // The store's ONE list answer (own.13 change 5): the list reply names the
+    // schedule units it could not read from `unreadable` here, the same rows
+    // the dashboard cards are built from (`readScheduleList`).
+    list,
+    readAllTasks,
+    readTask,
+    readTaskChecked,
+    readUnitTexts,
+    readUnitTaskObject,
+    readUnitStoreEntry,
+    readRecentJournal,
+    writeTaskUnits,
+    removeTaskUnits,
+    unreadableTaskUnitRefusal,
+    unreadableTaskUnitMessage,
+    readScheduleList,
+    deriveStatus: (executor: CommandExecutor, schedule: SnapshotSchedule, siblings?: KeepsSiblings) =>
+      deriveScheduleStatus(statusReads, executor, schedule, siblings),
+    deriveDetail: (executor: CommandExecutor, schedule: SnapshotSchedule) =>
+      deriveScheduleDetail({ readScheduleList, readUnitTexts, readRecentJournal }, executor, schedule),
+    /**
+     * Every schedule's status over a list answer the caller already read (the
+     * list door reads the store ONCE for its own rows, own.13 fold), with the
+     * store's one skip line written here, not a second time in the route.
+     */
+    collectStatuses: async (executor: CommandExecutor, listed: TaskUnitList<SnapshotSchedule>) => {
+      const read = scheduleListRead(listed)
+      return Promise.all(read.schedules.map(s => deriveScheduleStatus(statusReads, executor, s, read)))
+    },
+    /**
+     * The dashboard's 'schedule' warnings: the failed/overdue cards over the
+     * parsed schedules and one card per unparseable unit file (cr.51r). A
+     * directory that cannot be listed THROWS (the section is unavailable, never
+     * "all clear") — a missing one included (own.13 2a). A row whose status
+     * cannot be read is reported through `incomplete` when the caller takes it.
+     */
+    collectWarnings: async (executor: CommandExecutor, incomplete?: (reason: string) => void) => {
+      const listed = await list()
+      if (listed.code === 'unlistable')
+        throw new Error(`the schedule unit directory ${dir} could not be listed`)
+      const read = scheduleListRead(listed)
+      const statuses = await Promise.all(read.schedules.map(s => deriveScheduleStatus(statusReads, executor, s)))
+      const unread = statuses.filter(s => s.statusUnreadable).map(s => s.schedule.name)
+      const readable = statuses.filter(s => !s.statusUnreadable)
+      if (unread.length) {
+        const reason = `systemd could not be asked about snapshot schedule${unread.length === 1 ? '' : 's'} ${unread.map(n => `'${n}'`).join(', ')}`
+        if (readable.length === 0 || !incomplete)
+          throw new Error(reason)
+        incomplete(reason)
+      }
+      return [...buildScheduleWarnings(readable), ...buildUnparseableScheduleWarnings(read.unparseable)]
+    },
+  }
 }
 
 // --- Status derivation ------------------------------------------------------
@@ -562,7 +570,7 @@ export async function removeScheduleUnits(
 async function computeStatus(
   executor: CommandExecutor,
   schedule: SnapshotSchedule,
-  readJournal?: () => Promise<string>,
+  readJournal: () => Promise<string>,
   siblings?: KeepsSiblings,
 ): Promise<{ status: SnapshotScheduleStatus, lastRunExitCode: number | null }> {
   // `enabled` is passed to the shared map so a DISABLED schedule whose run
@@ -572,7 +580,7 @@ async function computeStatus(
     serviceUnit: serviceUnitName(schedule.id),
     timerUnit: timerUnitName(schedule.id),
     enabled: schedule.enabled,
-    ...(readJournal ? { readJournal } : {}),
+    readJournal,
   })
   const lastRunResult = toSystemdRunResult(run.lastRunResult)
   const { lastRunAt, nextRunAt } = run
@@ -620,14 +628,31 @@ function parseExecMainStatus(props: Record<string, string>): number | null {
 /**
  * Derive one schedule's status from persistent systemd state (see
  * {@link computeStatus}). Fail-open per source — one broken source never
- * blanks the row.
+ * blanks the row. The journal comes from the STORE whose units the schedule
+ * lives in (own.13 fold): its bound is the created instant in the store's own
+ * directory, the same one the detail reads with.
  */
 export async function deriveScheduleStatus(
+  store: Pick<SnapshotScheduleReads, 'readRecentJournal'>,
   executor: CommandExecutor,
   schedule: SnapshotSchedule,
   siblings?: KeepsSiblings,
 ): Promise<SnapshotScheduleStatus> {
-  return (await computeStatus(executor, schedule, undefined, siblings)).status
+  // The store's read, started at most once and only if a rung asks for it.
+  const journalRead = readOnce(() => store.readRecentJournal(executor, schedule.id))
+  return (await computeStatus(executor, schedule, journalRead, siblings)).status
+}
+
+/**
+ * The reads a schedule's detail asks of its store (own.13 1b): the list (a
+ * Hybrid RAID row's siblings), the unit texts and the journal — the journal
+ * bounded by the store's directory and the unit's created instant, exactly the
+ * store's own member.
+ */
+export interface SnapshotScheduleReads {
+  readScheduleList: () => Promise<ScheduleListRead>
+  readUnitTexts: (id: string) => Promise<{ unit: string, timer: string }>
+  readRecentJournal: (executor: CommandExecutor, id: string) => Promise<string>
 }
 
 /**
@@ -639,18 +664,18 @@ export async function deriveScheduleStatus(
  * journal is read once and shared with the status derivation.
  */
 export async function deriveScheduleDetail(
+  store: SnapshotScheduleReads,
   executor: CommandExecutor,
-  dir: string,
   schedule: SnapshotSchedule,
 ): Promise<SnapshotScheduleDetail> {
-  const journalRead = readRecentJournal(executor, schedule.id)
+  const journalRead = store.readRecentJournal(executor, schedule.id)
   // cr5.rt fold 1: a Hybrid RAID row's `keeps` asks about the pool's other
   // schedules, so the detail reads the store whole. That read never throws:
   // what it could not read makes it incomplete, and the row then says so.
-  const siblings = schedule.target.kind === 'ahr' ? await readScheduleList(dir) : undefined
+  const siblings = schedule.target.kind === 'ahr' ? await store.readScheduleList() : undefined
   const [{ status, lastRunExitCode }, units, journal] = await Promise.all([
     computeStatus(executor, schedule, () => journalRead, siblings),
-    readScheduleUnitTexts(dir, schedule.id),
+    store.readUnitTexts(schedule.id),
     journalRead,
   ])
   return {
@@ -664,36 +689,6 @@ export async function deriveScheduleDetail(
     // disabled schedule has left, and it is already labelled recent-only.
     ...(status.lastRunResult === 'disabled' ? { statusNote: DISABLED_HISTORY_NOTE } : {}),
   }
-}
-
-/** The verbatim `.service` + `.timer` unit text for a schedule ('' when absent). */
-export async function readScheduleUnitTexts(
-  dir: string,
-  id: string,
-): Promise<{ unit: string, timer: string }> {
-  const [unit, timer] = await Promise.all([
-    readFile(join(dir, serviceUnitName(id)), 'utf-8').catch(() => ''),
-    readFile(join(dir, timerUnitName(id)), 'utf-8').catch(() => ''),
-  ])
-  return { unit, timer }
-}
-
-/**
- * Recent journald output for a schedule's oneshot service — the run's own log +
- * exit status. Bounded and recent-only (older history is not retained) — the
- * ONE journal read every unit kind shares (unit-run-status.ts readUnitJournal).
- */
-export function readRecentJournal(executor: CommandExecutor, id: string): Promise<string> {
-  return readUnitJournal(executor, serviceUnitName(id))
-}
-
-/** Derive statuses for every schedule in the store (fail-open per schedule). */
-export async function collectScheduleStatuses(
-  executor: CommandExecutor,
-  dir: string,
-): Promise<SnapshotScheduleStatus[]> {
-  const read = await readScheduleList(dir)
-  return Promise.all(read.schedules.map(s => deriveScheduleStatus(executor, s, read)))
 }
 
 // --- Dashboard warnings (17.7) ----------------------------------------------
@@ -745,52 +740,4 @@ export function buildUnparseableScheduleWarnings(units: UnparseableScheduleUnit[
     message: `Schedule unit ${u.file} could not be read (${u.reason}); its timer may still fire. Delete it from the Schedules view or by hand`,
     ref: u.file,
   }))
-}
-
-/**
- * Collect the dashboard 'schedule' warnings from the store. Mirrors how
- * replication/backup warnings are wired into the dashboard aggregate. One
- * store read feeds both halves (cr.51r): the failed/overdue cards over the
- * parsed schedules, and one card per unparseable unit file.
- *
- * cr3 INVENTED-STATE-H1: a read that failed THROWS, so the dashboard marks
- * the section unavailable (`readDashboardSection` marks only a throw or a
- * timeout). It used to catch everything and answer `[]` — "no schedule
- * warning" — as a successful read: a failed schedule's card disappeared. The
- * unit directory that could not be listed throws too (a per-file failure is
- * already its own card).
- */
-export async function collectScheduleWarnings(
-  executor: CommandExecutor,
-  dir: string,
-  /**
-   * cr3.followup: the dashboard's partial-read callback, as the task stores'
-   * `collectTaskWarnings` takes it. With it, a section where SOME schedules'
-   * status could not be read keeps its readable warnings and says what it
-   * could not see. Without it, or when NO schedule could be read, it throws
-   * (never "all clear").
-   */
-  incomplete?: (reason: string) => void,
-): Promise<DashboardWarning[]> {
-  const read = await readScheduleList(dir)
-  if (!read.complete && read.unparseable.length === 0) {
-    // The directory itself could not be listed. One that does not EXIST
-    // holds no unit (an absent store is an empty one); any other failure is
-    // a read that did not see.
-    const absent = await stat(dir).then(() => false, (err: NodeJS.ErrnoException) => err.code === 'ENOENT')
-    if (!absent)
-      throw new Error(`the schedule unit directory ${dir} could not be listed`)
-  }
-  const statuses = await Promise.all(read.schedules.map(s => deriveScheduleStatus(executor, s)))
-  // cr3.followup: a row whose status could not be read derives `unknown`,
-  // which warns about nothing — the section would read all clear.
-  const unread = statuses.filter(s => s.statusUnreadable).map(s => s.schedule.name)
-  const readable = statuses.filter(s => !s.statusUnreadable)
-  if (unread.length) {
-    const reason = `systemd could not be asked about snapshot schedule${unread.length === 1 ? '' : 's'} ${unread.map(n => `'${n}'`).join(', ')}`
-    if (readable.length === 0 || !incomplete)
-      throw new Error(reason)
-    incomplete(reason)
-  }
-  return [...buildScheduleWarnings(readable), ...buildUnparseableScheduleWarnings(read.unparseable)]
 }

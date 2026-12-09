@@ -19,9 +19,9 @@ import { TASK_RUNNER_USER } from '../../runner-poll.js'
 import { scheduleClaim, taskClaim } from '../../safety/guard.js'
 import { createServer } from '../../server.js'
 import { AHR_FINDMNT_ARGS } from '../../services/ahr-topology.js'
-import { writeTaskUnits as writeBackupTask } from '../../services/backup-units.js'
-import { writeTaskUnits as writeCloudTask } from '../../services/cloud-units.js'
-import { writeScheduleUnits } from '../../services/snapshot-schedule-units.js'
+import { backupTasks } from '../../services/backup-units.js'
+import { cloudTasks } from '../../services/cloud-units.js'
+import { snapshotSchedules } from '../../services/snapshot-schedule-units.js'
 import { settleJobs } from './settle-jobs.js'
 
 /**
@@ -402,7 +402,7 @@ describe('cr.33b — a data mover holds its source; a destroy, rename or rollbac
   })
 
   it('backup: the direct run holds its source\'s dataset and mount shared; a recursive destroy accepted meanwhile waits and re-gates — no zfs destroy', async () => {
-    await writeBackupTask(QUIET, systemdDir, BackupTask.parse({
+    await backupTasks(systemdDir).writeTaskUnits(QUIET, BackupTask.parse({
       name: 'media-nightly',
       repository: 'pbs-main',
       backupId: 'anas-pve',
@@ -431,7 +431,7 @@ describe('cr.33b — a data mover holds its source; a destroy, rename or rollbac
   })
 
   it('backup: a source whose filesystem cannot be resolved (unreadable mount table) takes no source key — only the task\'s own key — and the run says so in its progress line', async () => {
-    await writeBackupTask(QUIET, systemdDir, BackupTask.parse({
+    await backupTasks(systemdDir).writeTaskUnits(QUIET, BackupTask.parse({
       name: 'media-nightly',
       repository: 'pbs-main',
       backupId: 'anas-pve',
@@ -450,7 +450,7 @@ describe('cr.33b — a data mover holds its source; a destroy, rename or rollbac
   })
 
   it('backup: the Run-Now supervisor holds NO key at all — not the source, and not the task key (cr.41: only ONE of the supervisor/direct pair may claim the task, or a queued delete deadlocks them under per-key FIFO)', async () => {
-    await writeBackupTask(QUIET, systemdDir, BackupTask.parse({
+    await backupTasks(systemdDir).writeTaskUnits(QUIET, BackupTask.parse({
       name: 'media-nightly',
       repository: 'pbs-main',
       backupId: 'anas-pve',
@@ -466,7 +466,7 @@ describe('cr.33b — a data mover holds its source; a destroy, rename or rollbac
   })
 
   it('cloud: the Run-Now supervisor holds NO key at all — not the source, and not the task key (cr.41, backup parity)', async () => {
-    await writeCloudTask(QUIET, systemdDir, CloudSyncTask.parse({
+    await cloudTasks(systemdDir).writeTaskUnits(QUIET, CloudSyncTask.parse({
       name: 'offsite',
       source: '/testpool/media',
       remote: 'gt',
@@ -481,7 +481,7 @@ describe('cr.33b — a data mover holds its source; a destroy, rename or rollbac
   })
 
   it('cloud: the direct run holds its source\'s dataset shared; a snapshot rename accepted meanwhile waits and re-gates — no zfs rename', async () => {
-    await writeCloudTask(QUIET, systemdDir, CloudSyncTask.parse({
+    await cloudTasks(systemdDir).writeTaskUnits(QUIET, CloudSyncTask.parse({
       name: 'offsite',
       source: '/testpool/media',
       remote: 'gt',
@@ -522,7 +522,7 @@ describe('cr.33b — a data mover holds its source; a destroy, rename or rollbac
       await mkdir(join(base, 'plain'), { recursive: true })
       await symlink(join(base, 'media'), join(base, 'plain', 'link'))
       const table = rewrite(FINDMNT_MEDIA, '"/testpool/media"', JSON.stringify(join(base, 'media')))
-      await writeCloudTask(QUIET, systemdDir, CloudSyncTask.parse({
+      await cloudTasks(systemdDir).writeTaskUnits(QUIET, CloudSyncTask.parse({
         name: 'offsite',
         source: join(base, 'plain', 'link'),
         remote: 'gt',
@@ -553,7 +553,7 @@ describe('cr.33b — a data mover holds its source; a destroy, rename or rollbac
   })
 
   it('snapshot schedule: the fire holds its target shared; a forced rollback accepted meanwhile waits and re-gates — no zfs rollback', async () => {
-    await writeScheduleUnits(QUIET, systemdDir, SnapshotSchedule.parse({
+    await snapshotSchedules(systemdDir).writeTaskUnits(QUIET, SnapshotSchedule.parse({
       id: 'nightly-media',
       name: 'Nightly media',
       target: { kind: 'zfs', dataset: 'testpool/media' },
@@ -601,7 +601,7 @@ describe('cr.33b — a data mover holds its source; a destroy, rename or rollbac
   })
 
   it('cr.33c F4 (a): the direct backup run on an AHR-pool source holds its ahr: keys and mount shared; an AHR destroy accepted meanwhile waits for the run and re-gates (an unreadable mount table reads as a system pool) — the pool survives', async () => {
-    await writeBackupTask(QUIET, systemdDir, BackupTask.parse({
+    await backupTasks(systemdDir).writeTaskUnits(QUIET, BackupTask.parse({
       name: 'media-nightly',
       repository: 'pbs-main',
       backupId: 'anas-pve',
@@ -643,7 +643,7 @@ describe('cr.33b — a data mover holds its source; a destroy, rename or rollbac
 
   it('cr.33c F4 (b): an UNREADABLE AHR topology (cr.33c F1) leaves the direct run claimed by its mount only — the unlocked sentence names the AHR topology, the claim set has no ahr: key, and the run still completes', async () => {
     await registerBackupRepo()
-    await writeBackupTask(QUIET, systemdDir, BackupTask.parse({
+    await backupTasks(systemdDir).writeTaskUnits(QUIET, BackupTask.parse({
       name: 'media-nightly',
       repository: 'pbs-main',
       backupId: 'anas-pve',
@@ -670,7 +670,7 @@ describe('cr.33b — a data mover holds its source; a destroy, rename or rollbac
 
   it('cr.33d (a): a `--detail --export` that EXITS 1 for one array (D12 mode A) reaches the SAME unreadable fact the spawn failure does — the run holds no ahr: key, the unlocked sentence names the AHR topology, and the run still completes', async () => {
     await registerBackupRepo()
-    await writeBackupTask(QUIET, systemdDir, BackupTask.parse({
+    await backupTasks(systemdDir).writeTaskUnits(QUIET, BackupTask.parse({
       name: 'media-nightly',
       repository: 'pbs-main',
       backupId: 'anas-pve',
@@ -727,7 +727,7 @@ describe('cr.33b — a data mover holds its source; a destroy, rename or rollbac
     || (c.command === ZFS && c.args[0] === 'snapshot')))
 
   async function backupTask(path: string): Promise<void> {
-    await writeBackupTask(QUIET, systemdDir, BackupTask.parse({
+    await backupTasks(systemdDir).writeTaskUnits(QUIET, BackupTask.parse({
       name: 'media-nightly',
       repository: 'pbs-main',
       backupId: 'anas-pve',
@@ -815,7 +815,7 @@ describe('cr.33b — a data mover holds its source; a destroy, rename or rollbac
   })
 
   it('cr.64b1 (B) cloud: the same route-only unreadable mount table — the job reads it fine and the run goes past the recompute to the runner, never a false STATE_CHANGED', async () => {
-    await writeCloudTask(QUIET, systemdDir, CloudSyncTask.parse({
+    await cloudTasks(systemdDir).writeTaskUnits(QUIET, CloudSyncTask.parse({
       name: 'offsite',
       source: '/testpool/media',
       remote: 'gt',
@@ -835,7 +835,7 @@ describe('cr.33b — a data mover holds its source; a destroy, rename or rollbac
   })
 
   it('cr.56 M2 cloud: the source edited onto another filesystem while the direct run waits → STATE_CHANGED naming the source and the unheld mount, and no rclone copy/sync', async () => {
-    const task = (source: string) => writeCloudTask(QUIET, systemdDir, CloudSyncTask.parse({
+    const task = (source: string) => cloudTasks(systemdDir).writeTaskUnits(QUIET, CloudSyncTask.parse({
       name: 'offsite',
       source,
       remote: 'gt',
@@ -857,7 +857,7 @@ describe('cr.33b — a data mover holds its source; a destroy, rename or rollbac
   })
 
   it('cr.56 M2 schedule: the schedule deleted and re-created under its id onto another dataset while the fire waits → STATE_CHANGED naming the target and the unheld dataset, and no zfs snapshot — and (cr.64b1 (F)) the refused fire NOTIFIES, once', async () => {
-    const schedule = (dataset: string) => writeScheduleUnits(QUIET, systemdDir, SnapshotSchedule.parse({
+    const schedule = (dataset: string) => snapshotSchedules(systemdDir).writeTaskUnits(QUIET, SnapshotSchedule.parse({
       id: 'nightly-media',
       name: 'Nightly media',
       target: { kind: 'zfs', dataset },

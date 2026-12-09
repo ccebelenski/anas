@@ -7,6 +7,7 @@ import type { GuardPass, GuardSpec, ObjectView, Refusal } from '../safety/guard.
 import type { AccessObject, AccessService, GrantShare } from '../services/access.js'
 import type { SharePathDoor } from '../services/share-path.js'
 import type { Decision, GlobalChange, SelfServiceKeys, ShareChange, SmbSection } from '../services/smb-conf-owner.js'
+import type { SnapshotScheduleStore } from '../services/snapshot-schedule-units.js'
 import { CreateSmbShareRequest, isSmbSharePath, ShareName, SMB_SHARE_PATH_MSG, UpdateSmbGlobalConfigRequest, UpdateSmbShareRequest } from '@anas/shared'
 import { parseSmbStatusJson, parseSmbStatusText } from '../parsers/smbstatus.js'
 import { guardCheck, guardConfirm, guarded, GuardRefusalError, reverify, revisionChangedRefusal, sendRefusal, smbShareClaim } from '../safety/guard.js'
@@ -33,6 +34,8 @@ export interface SmbShareRouteOptions {
   fstabPath: string
   /** systemd unit dir — the snapshot schedule store the bucket is picked from. */
   systemdDir: string
+  /** The server's one snapshot schedule store (own.13 2a fold); absent (a test alone), built from `systemdDir`. */
+  scheduleStore?: SnapshotScheduleStore
   /** The ONE permissions writer (access.1) — the share-path grant and the row's editor. */
   accessService?: AccessService
   /** The server's resolved mdadm.conf path — the self-service AHR read asks the same file. */
@@ -74,7 +77,7 @@ export async function smbShareRoutes(
   server: FastifyInstance,
   opts: SmbShareRouteOptions,
 ) {
-  const { executor, jobQueue, confirmStore, smbConfPath, fstabPath, systemdDir, mdadmConfPath } = opts
+  const { executor, jobQueue, confirmStore, smbConfPath, fstabPath, systemdDir, scheduleStore, mdadmConfPath } = opts
   const access = opts.accessService ?? createAccessService({ executor, fstabPath, mdadmConfPath })
   const shareAccess = shareAccessHandlers({ access, jobQueue, confirmStore })
 
@@ -546,7 +549,7 @@ export async function smbShareRoutes(
       }
     }
     try {
-      await resolveSelfService(executor, path, req, { systemdDir, mdadmConfPath })
+      await resolveSelfService(executor, path, req, { systemdDir, mdadmConfPath, ...(scheduleStore ? { scheduleStore } : {}) })
       return false
     }
     catch (err) {
@@ -575,7 +578,7 @@ export async function smbShareRoutes(
     const warnings: string[] = []
     if (!touchesSelfService(req))
       return { change: await change(current => edit(current, undefined)), warnings }
-    const resolution = await resolveSelfService(executor, path, req, { systemdDir, mdadmConfPath })
+    const resolution = await resolveSelfService(executor, path, req, { systemdDir, mdadmConfPath, ...(scheduleStore ? { scheduleStore } : {}) })
     if (resolution?.ahrPool) {
       const snapshots = await ensureAhrSnapshotsMount(executor, fstabPath, resolution.ahrPool)
       // The mount goes ahead whatever systemd said (operator ruling 2026-11-27):

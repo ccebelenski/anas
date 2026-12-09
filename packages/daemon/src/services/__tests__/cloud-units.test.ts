@@ -1,31 +1,14 @@
 import type { CloudSyncTask, TaskCadence } from '@anas/shared'
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { BACKUP_SKIP_EXIT_CODE, CloudSyncTask as CloudSyncTaskSchema } from '@anas/shared'
 import { MockExecutor } from '../../executor/mock.js'
 import { BACKUP_UNIT_KIND } from '../backup-units.js'
-import {
-  buildCloudWarnings,
-  CLOUD_UNIT_KIND,
-  collectCloudWarnings,
-  effectiveSchedule,
-  parseServiceUnit,
-  readAllTasks,
-  readTask,
-  removeTaskUnits,
-  renderServiceUnit,
-  renderTimerUnit,
-  runnerArgs,
-  serviceUnitName,
-  superviseRun,
-  taskFileExists,
-  tasksReferencingRemote,
-  timerUnitName,
-  writeTaskUnits,
-} from '../cloud-units.js'
+import { CLOUD_UNIT_KIND, cloudTasks, parseServiceUnit, renderServiceUnit, renderTimerUnit, runnerArgs } from '../cloud-units.js'
+import { effectiveSchedule, timerUnitName } from '../task-units.js'
 import { withStampDir } from './stamp-dir.js'
 
 /**
@@ -37,6 +20,9 @@ import { withStampDir } from './stamp-dir.js'
 
 const SYSTEMCTL = '/usr/bin/systemctl'
 const JOURNALCTL = '/usr/bin/journalctl'
+
+/** The store for the stateless cases: no unit exists at this dir, so a journal read is unbounded (as before). */
+const store = cloudTasks('/nonexistent/anas-cloud-units')
 
 const TASK: CloudSyncTask = CloudSyncTaskSchema.parse({
   name: 'offsite',
@@ -91,8 +77,8 @@ describe('cloud sync units (rclone.2)', () => {
     })
 
     it('unit names are anas-cloud-<name>.service / .timer', () => {
-      assert.equal(serviceUnitName('offsite'), 'anas-cloud-offsite.service')
-      assert.equal(timerUnitName('offsite'), 'anas-cloud-offsite.timer')
+      assert.equal(store.serviceUnitName('offsite'), 'anas-cloud-offsite.service')
+      assert.equal(timerUnitName(CLOUD_UNIT_KIND, 'offsite'), 'anas-cloud-offsite.timer')
     })
   })
 
@@ -153,7 +139,7 @@ describe('cloud sync units (rclone.2)', () => {
       const dir = await mkdtemp(join(tmpdir(), 'anas-cloudunits-evil-'))
       try {
         const mock = systemctlMock()
-        await assert.rejects(() => writeTaskUnits(mock, dir, evil), /control characters/)
+        await assert.rejects(() => cloudTasks(dir).writeTaskUnits(mock, evil), /control characters/)
         assert.deepEqual(await readdir(dir), [])
         assert.deepEqual(mock.calls, [])
       }
@@ -207,27 +193,26 @@ describe('cloud sync units (rclone.2)', () => {
         const dir = await mkdtemp(join(tmpdir(), 'anas-cloudunits-'))
         try {
           const mock = systemctlMock()
-          await writeTaskUnits(mock, dir, TASK)
-          await writeFile(join(stampDir, `stamp-${timerUnitName('offsite')}`), '')
+          await cloudTasks(dir).writeTaskUnits(mock, TASK)
+          await writeFile(join(stampDir, `stamp-${timerUnitName(CLOUD_UNIT_KIND, 'offsite')}`), '')
           // Another task's stamp — one removal must not reach past its own name.
           await writeFile(join(stampDir, 'stamp-anas-cloud-other.timer'), '')
 
-          assert.equal(await taskFileExists(dir, 'offsite'), true)
-          assert.deepEqual(await readTask(dir, 'offsite'), TASK)
-          assert.deepEqual(await readAllTasks(dir), [TASK])
+          assert.equal((await cloudTasks(dir).readTaskChecked('offsite')).state, 'task')
+          assert.deepEqual(await cloudTasks(dir).readTask('offsite'), TASK)
+          assert.deepEqual(await cloudTasks(dir).readAllTasks(), [TASK])
 
           const argv = mock.calls.filter(c => c.command === SYSTEMCTL).map(c => c.args.join(' '))
           assert.deepEqual(argv, ['daemon-reload', 'enable --now anas-cloud-offsite.timer'])
 
-          await removeTaskUnits(mock, dir, 'offsite')
+          await cloudTasks(dir).removeTaskUnits(mock, 'offsite')
           assert.deepEqual(await readdir(dir), [])
-          assert.equal(await taskFileExists(dir, 'offsite'), false)
-          assert.equal(await readTask(dir, 'offsite'), null)
+          assert.equal(await cloudTasks(dir).readTask('offsite'), null)
           assert.deepEqual(await readdir(stampDir), ['stamp-anas-cloud-other.timer'])
           // The reset-failed goes out per unit (review R2), exits ignored.
           const after = mock.calls.filter(c => c.command === SYSTEMCTL).map(c => c.args.join(' '))
-          assert.ok(after.includes(`reset-failed ${serviceUnitName('offsite')}`))
-          assert.ok(after.includes(`reset-failed ${timerUnitName('offsite')}`))
+          assert.ok(after.includes(`reset-failed ${store.serviceUnitName('offsite')}`))
+          assert.ok(after.includes(`reset-failed ${timerUnitName(CLOUD_UNIT_KIND, 'offsite')}`))
           assert.ok(after.includes('daemon-reload'))
         }
         finally {
@@ -240,7 +225,7 @@ describe('cloud sync units (rclone.2)', () => {
       const dir = await mkdtemp(join(tmpdir(), 'anas-cloudunits-'))
       try {
         const mock = systemctlMock()
-        await writeTaskUnits(mock, dir, task({ enabled: false }))
+        await cloudTasks(dir).writeTaskUnits(mock, task({ enabled: false }))
         const argv = mock.calls.filter(c => c.command === SYSTEMCTL).map(c => c.args.join(' '))
         assert.deepEqual(argv, ['daemon-reload', 'disable --now anas-cloud-offsite.timer'])
       }
@@ -256,7 +241,7 @@ describe('cloud sync units (rclone.2)', () => {
         await writeFile(join(dir, 'anas-cloud-broken.service'), '[Unit]\nDescription=no marker\n', 'utf-8')
         await writeFile(join(dir, 'anas-backup-nightly.service'), '# X-ANAS-Task={"name":"nightly"}\n', 'utf-8')
         await writeFile(join(dir, 'unrelated.service'), 'x', 'utf-8')
-        assert.deepEqual((await readAllTasks(dir)).map(t => t.name), ['offsite'])
+        assert.deepEqual((await cloudTasks(dir).readAllTasks()).map(t => t.name), ['offsite'])
       }
       finally {
         await rm(dir, { recursive: true, force: true })
@@ -264,7 +249,7 @@ describe('cloud sync units (rclone.2)', () => {
     })
 
     it('an unreadable unit dir is an EMPTY store, not an error', async () => {
-      assert.deepEqual(await readAllTasks('/nonexistent/systemd'), [])
+      assert.deepEqual(await cloudTasks('/nonexistent/systemd').readAllTasks(), [])
     })
   })
 
@@ -273,12 +258,12 @@ describe('cloud sync units (rclone.2)', () => {
       const dir = await mkdtemp(join(tmpdir(), 'anas-cloudunits-'))
       try {
         const mock = systemctlMock()
-        await writeTaskUnits(mock, dir, task({ name: 'zeta', remote: 'backblaze' }))
-        await writeTaskUnits(mock, dir, task({ name: 'alpha', remote: 'backblaze' }))
-        await writeTaskUnits(mock, dir, task({ name: 'other', remote: 'wasabi' }))
-        assert.deepEqual(await tasksReferencingRemote(dir, 'backblaze'), ['alpha', 'zeta'])
-        assert.deepEqual(await tasksReferencingRemote(dir, 'wasabi'), ['other'])
-        assert.deepEqual(await tasksReferencingRemote(dir, 'nobody-uses-this'), [])
+        await cloudTasks(dir).writeTaskUnits(mock, task({ name: 'zeta', remote: 'backblaze' }))
+        await cloudTasks(dir).writeTaskUnits(mock, task({ name: 'alpha', remote: 'backblaze' }))
+        await cloudTasks(dir).writeTaskUnits(mock, task({ name: 'other', remote: 'wasabi' }))
+        assert.deepEqual(await cloudTasks(dir).tasksReferencingRemote('backblaze'), ['alpha', 'zeta'])
+        assert.deepEqual(await cloudTasks(dir).tasksReferencingRemote('wasabi'), ['other'])
+        assert.deepEqual(await cloudTasks(dir).tasksReferencingRemote('nobody-uses-this'), [])
       }
       finally {
         await rm(dir, { recursive: true, force: true })
@@ -288,7 +273,7 @@ describe('cloud sync units (rclone.2)', () => {
 
   describe('dashboard warnings', () => {
     it('an enabled failing task warns in the cloud category and names the Cloud Sync view', () => {
-      const warnings = buildCloudWarnings([{ name: 'offsite', enabled: true, lastRunResult: 'failure', overdue: false }])
+      const warnings = store.buildWarnings([{ name: 'offsite', enabled: true, lastRunResult: 'failure', overdue: false }])
       assert.equal(warnings.length, 1)
       assert.equal(warnings[0].category, 'cloud')
       assert.equal(warnings[0].ref, 'offsite')
@@ -296,17 +281,17 @@ describe('cloud sync units (rclone.2)', () => {
     })
 
     it('an overdue enabled task warns; disabled and healthy ones do not', () => {
-      assert.equal(buildCloudWarnings([{ name: 'a', enabled: true, lastRunResult: 'success', overdue: true }]).length, 1)
-      assert.equal(buildCloudWarnings([{ name: 'a', enabled: false, lastRunResult: 'failure', overdue: true }]).length, 0)
-      assert.equal(buildCloudWarnings([{ name: 'a', enabled: true, lastRunResult: 'success', overdue: false }]).length, 0)
-      assert.equal(buildCloudWarnings([{ name: 'a', enabled: true, lastRunResult: 'skipped', overdue: false }]).length, 0)
+      assert.equal(store.buildWarnings([{ name: 'a', enabled: true, lastRunResult: 'success', overdue: true }]).length, 1)
+      assert.equal(store.buildWarnings([{ name: 'a', enabled: false, lastRunResult: 'failure', overdue: true }]).length, 0)
+      assert.equal(store.buildWarnings([{ name: 'a', enabled: true, lastRunResult: 'success', overdue: false }]).length, 0)
+      assert.equal(store.buildWarnings([{ name: 'a', enabled: true, lastRunResult: 'skipped', overdue: false }]).length, 0)
     })
 
     it('collectCloudWarnings reads the real store and fails open', async () => {
       const dir = await mkdtemp(join(tmpdir(), 'anas-cloudunits-'))
       try {
         const write = systemctlMock()
-        await writeTaskUnits(write, dir, TASK)
+        await cloudTasks(dir).writeTaskUnits(write, TASK)
         const mock = new MockExecutor()
         mock.addFixture({
           command: SYSTEMCTL,
@@ -314,11 +299,15 @@ describe('cloud sync units (rclone.2)', () => {
           result: ok('ActiveState=failed\nResult=exit-code\nExecMainStatus=7\nExecMainExitTimestamp=\nInactiveEnterTimestamp=\n'),
         })
         mock.addFixture({ command: SYSTEMCTL, result: ok('') })
-        const warnings = await collectCloudWarnings(mock, dir)
+        const warnings = await cloudTasks(dir).collectWarnings(mock)
         assert.equal(warnings.length, 1)
         assert.equal(warnings[0].category, 'cloud')
-        // No store at all → no warnings, never an exception.
-        assert.deepEqual(await collectCloudWarnings(mock, '/nonexistent/systemd'), [])
+        // An empty store (the directory exists) → no warnings, never an
+        // exception. A directory that is gone is now a failed read, below.
+        const empty = join(dir, 'empty')
+        await mkdir(empty)
+        assert.deepEqual(await cloudTasks(empty).collectWarnings(mock), [])
+        await assert.rejects(cloudTasks(join(dir, 'gone')).collectWarnings(mock), /could not be listed/)
       }
       finally {
         await rm(dir, { recursive: true, force: true })
@@ -348,7 +337,7 @@ describe('cloud sync units (rclone.2)', () => {
         result: ok('2026-09-24T02:00:07+0000 pve1 anas-cloud-offsite[999]: '
           + '{"task":"offsite","result":{"status":"success","mode":"copy","bytes":4096,"transfers":3,"errors":0}}'),
       })
-      const run = await superviseRun(mock, 'offsite', FAST)
+      const run = await store.superviseRun(mock, 'offsite', FAST)
       assert.equal(run.status, 'success')
       assert.equal(run.alreadyRunning, false)
       assert.deepEqual(
@@ -378,7 +367,7 @@ describe('cloud sync units (rclone.2)', () => {
           '2026-09-24T02:00:02+0000 pve1 systemd[1]: anas-cloud-offsite.service: Failed with result \'exit-code\'.',
         ].join('\n')),
       })
-      await assert.rejects(superviseRun(mock, 'offsite', FAST), /Failed to create file system/)
+      await assert.rejects(store.superviseRun(mock, 'offsite', FAST), /Failed to create file system/)
     })
   })
 })

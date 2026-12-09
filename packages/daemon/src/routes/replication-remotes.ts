@@ -4,6 +4,7 @@ import type { CommandExecutor } from '../executor/types.js'
 import type { JobQueue } from '../jobs/queue.js'
 import type { RemotesPaths } from '../services/replication-remotes.js'
 import type { RemotePoolList, ResolvedRemote, Transport } from '../services/replication-transport.js'
+import type { ReplicationTaskStore } from '../services/replication-units.js'
 import { readFile, rm } from 'node:fs/promises'
 import { ReplicationTaskName, TestRemoteRequest, UpsertRemoteRequest } from '@anas/shared'
 import { GuardRefusalError } from '../safety/guard.js'
@@ -17,7 +18,7 @@ import {
   writeRemotes,
 } from '../services/replication-remotes.js'
 import { resolvedRemoteFields } from '../services/replication-transport.js'
-import { readAllTasksChecked } from '../services/replication-units.js'
+import { listIsComplete } from '../services/task-units.js'
 import { requireIdentity } from './identity.js'
 
 /**
@@ -65,8 +66,8 @@ export interface ReplicationRemotesRouteOptions {
   paths: RemotesPaths
   /** Remote/peer SSH transport (resolution + remote zfs ops). */
   transport: Transport
-  /** systemd unit dir — to check whether a TASK references a remote before delete. */
-  systemdDir: string
+  /** The replication task store, built once by the server — to check whether a TASK references a remote before delete. */
+  store: ReplicationTaskStore
 }
 
 /** ssh stderr that indicates an AUTH failure (vs an unreachable host). */
@@ -97,7 +98,7 @@ export async function replicationRemotesRoutes(
   server: FastifyInstance,
   opts: ReplicationRemotesRouteOptions,
 ) {
-  const { executor, jobQueue, paths, transport, systemdDir } = opts
+  const { executor, jobQueue, paths, transport, store } = opts
 
   // --- GET /replication/remotes — registry + public key ---------------------
   // A pure read (cr.62, review L9). It used to CREATE the cluster keypair
@@ -286,7 +287,12 @@ export async function replicationRemotesRoutes(
    * units and are not read here (the delete result's note says so).
    */
   async function remoteInUseRefusal(name: string): Promise<{ status: 400 | 503, code: 'VALIDATION_ERROR' | 'UNAVAILABLE', message: string } | null> {
-    const { tasks, complete } = await readAllTasksChecked(systemdDir)
+    // own.13 1a: the store's one list answer — the tasks it holds, and whether
+    // it could use every unit it saw (a 503 must never read "unreadable" as
+    // "no task uses this remote").
+    const list = await store.list()
+    const tasks = list.code === 'ok' ? list.items : []
+    const complete = listIsComplete(list)
     const referencing = tasks.filter(
       t => t.target.location?.kind === 'remote' && t.target.location?.name === name,
     )

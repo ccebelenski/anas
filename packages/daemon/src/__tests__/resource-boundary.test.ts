@@ -105,7 +105,6 @@ const EXCEPTIONS: Exception[] = [
   { file: 'routes/fs.ts', family: 'unclassified', fs: ['readdir', 'realpath', 'stat'], writer: [], lock: [] },
   { file: 'routes/mounts.ts', family: 'config-file', fs: ['readFile', 'readdir', 'rm'], writer: [], lock: [] },
   { file: 'routes/replication-remotes.ts', family: 'anas-store', fs: ['readFile', 'rm'], writer: ['writeFileAtomic'], lock: [] },
-  { file: 'routes/replication-tasks.ts', family: 'task-unit', fs: ['readFile'], writer: [], lock: [] },
   { file: 'routes/share-identity.ts', family: 'source', fs: ['access', 'constants'], writer: ['readConfig'], lock: [] },
   { file: 'server.ts', family: 'unclassified', fs: ['copyFileSync', 'mkdirSync', 'readFile', 'readFileSync', 'writeFileSync'], writer: [], lock: [] },
   { file: 'services/access-walk.ts', family: 'unclassified', fs: ['lstat'], writer: [], lock: [] },
@@ -128,17 +127,11 @@ const EXCEPTIONS: Exception[] = [
   { file: 'services/pve-firewall.ts', family: 'source', fs: ['readFile'], writer: [], lock: [] },
   { file: 'services/rclone-config.ts', family: 'anas-store', fs: ['chmod', 'mkdir', 'readFile', 'rm'], writer: ['writeFileAtomic'], lock: ['withFileLock'] },
   { file: 'services/rclone-probe.ts', family: 'anas-store', fs: ['chmod', 'mkdtemp', 'readFile', 'readdir', 'rm', 'stat', 'writeFile'], writer: [], lock: [] },
-  { file: 'services/replication-check-units.ts', family: 'task-unit', fs: ['writeFile'], writer: [], lock: [] },
   { file: 'services/replication-remotes.ts', family: 'anas-store', fs: ['mkdir', 'readFile'], writer: ['writeFileAtomic'], lock: ['withFileLock'] },
   { file: 'services/replication-transport.ts', family: 'source', fs: ['readFile'], writer: [], lock: [] },
-  { file: 'services/replication-units.ts', family: 'task-unit', fs: ['readFile', 'writeFile'], writer: [], lock: [] },
-  { file: 'services/scrub-schedule-units.ts', family: 'task-unit', fs: ['writeFile'], writer: [], lock: [] },
-  { file: 'services/scrub-schedules.ts', family: 'task-unit', fs: ['readFile'], writer: [], lock: [] },
   { file: 'services/selfheal-io.ts', family: 'unclassified', fs: ['mkdir', 'mkdtemp', 'readFile', 'rm', 'writeFile'], writer: [], lock: [] },
   { file: 'services/selfheal-repair.ts', family: 'unclassified', fs: ['readdir', 'stat'], writer: [], lock: [] },
-  { file: 'services/snapshot-schedule-units.ts', family: 'task-unit', fs: ['readFile', 'stat', 'writeFile'], writer: [], lock: [] },
-  { file: 'services/systemd-unit-store.ts', family: 'task-unit', fs: ['readFile', 'readdir', 'unlink'], writer: [], lock: [] },
-  { file: 'services/task-units.ts', family: 'task-unit', fs: ['readFile', 'readdir', 'stat', 'unlink'], writer: ['writeFileAtomic'], lock: [] },
+  { file: 'services/systemd-unit-store.ts', family: 'task-unit', fs: ['readdir', 'readFile', 'stat', 'unlink', 'writeFile'], writer: ['writeFileAtomic'], lock: [] },
   { file: 'services/unit-run-status.ts', family: 'task-unit', fs: ['stat'], writer: [], lock: [] },
 ]
 
@@ -336,7 +329,7 @@ describe('the resource boundary: only an owner reaches a file', () => {
     const left: Record<string, number> = {}
     for (const e of EXCEPTIONS)
       left[e.family] = (left[e.family] ?? 0) + 1
-    assert.deepEqual(left, { 'unclassified': 26, 'source': 9, 'config-file': 2, 'anas-store': 6, 'task-unit': 9 })
+    assert.deepEqual(left, { 'unclassified': 26, 'source': 9, 'config-file': 2, 'anas-store': 6, 'task-unit': 2 })
   })
 
   it('every name the config writer exports is an operation unless it is listed as free', () => {
@@ -476,5 +469,297 @@ describe('the boundary check proves itself on planted sources', () => {
     assert.deepEqual(boundaryFindings(tree({ 'routes/door.ts': 'import { stat } from \'node:fs/promises\'\n' }), ['routes/door.ts'], allow), [
       'routes/door.ts is an owner and an exception at once',
     ])
+  })
+})
+
+// --- The unit plumbing's own boundary (own.13 step 3) ------------------------
+//
+// After own.13 step 3 the only place that reads, lists, stats, writes or
+// unlinks a file in the unit directory (or the timers stamp directory), and the
+// only place that names `/usr/bin/systemctl` or `/usr/bin/journalctl` for one of
+// ANAS's units, is the two plumbing modules. Two rules hold that:
+//
+//  1. the plumbing is imported only where a unit act belongs — the task store
+//     and the node pairs (the owners), the four task kinds, and the named
+//     readers, each of which needs a pure or read-only helper (a status
+//     derivation, a `show`, a directory list) rather than to act on a unit;
+//  2. no production file outside the plumbing runs a literal systemctl or
+//     journalctl on one of ANAS's unit names (the same line carries the binary
+//     path and the unit name).
+//
+// A re-export hands the plumbing to every file that imports the re-exporting
+// one — an act the import rule above (it reads import declarations only)
+// cannot see. Both rules read the syntax tree: the re-export reader below walks
+// every `ExportDeclaration` with a module specifier, so a one-line
+// `export { x } from '...'` and a re-export whose braces span several lines and
+// close with `} from '...'` are read the same way, and `export *` counts.
+//
+// A type-only import or export touches nothing (as everywhere in this file)
+// and is not counted; a dynamic import or a require is already refused by the
+// scan above.
+//
+// The two readers share `isPlumbingSpecifier`, so the import and the re-export
+// rules cannot drift.
+
+/** The kind of access an importer is allowed: it owns the act, is a task kind, only reads, or acts on an OS unit. */
+type PlumbingImporterKind = 'owner' | 'kind' | 'reader' | 'os-units'
+
+/** The two modules that own ANAS's unit files, stamps and the systemctl/journalctl binary for them. */
+const PLUMBING: readonly string[] = ['services/systemd-unit-store.ts', 'services/unit-run-status.ts']
+
+/**
+ * Every file allowed to import the plumbing, and why. `owner` and `kind` files
+ * act on their units through it; `reader` files need a pure or read-only helper
+ * and must import none of the act functions; `os-units` acts on an OS unit
+ * (mdadm's own check timers), not one of ANAS's. An entry that no longer
+ * imports the plumbing fails the suite, so the list cannot rot.
+ */
+const PLUMBING_IMPORTERS: readonly { file: string, kind: PlumbingImporterKind, why: string }[] = [
+  { file: 'services/task-units.ts', kind: 'owner', why: 'the task-store OWNER: every unit act a backup, cloud, replication or snapshot task does' },
+  { file: 'services/scrub-schedule-units.ts', kind: 'owner', why: 'the scrub node-pair OWNER: the anas-scrub unit files, stamp and timer' },
+  { file: 'services/replication-check-units.ts', kind: 'owner', why: 'the daily replication-check node-pair OWNER: the anas-replcheck unit files, stamp and timer' },
+  { file: 'services/backup-units.ts', kind: 'kind', why: 'the backup task KIND: the ExecStart quote, the control-char refusal and the result-line parse' },
+  { file: 'services/cloud-units.ts', kind: 'kind', why: 'the cloud task KIND: the ExecStart quote, the control-char refusal and the result-line parse' },
+  { file: 'services/replication-units.ts', kind: 'kind', why: 'the replication task KIND: the marker regex, the ExecStart quote and the shared run status' },
+  { file: 'services/snapshot-schedule-units.ts', kind: 'kind', why: 'the snapshot-schedule KIND: the marker parse, the ExecStart quote and the shared run status' },
+  { file: 'routes/replication-tasks.ts', kind: 'reader', why: 'READER: the delete gate reads the unit\'s strict run state (Run-Now starts it through the store)' },
+  { file: 'routes/schedules.ts', kind: 'reader', why: 'READER: the snapshot delete gate reads the unit\'s strict run state' },
+  { file: 'services/mounts.ts', kind: 'reader', why: 'READER: reads one mount unit\'s `systemctl show` props (not an ANAS unit)' },
+  { file: 'services/pool-references.ts', kind: 'reader', why: 'READER: lists the anas-scrub units to guard a pool destroy' },
+  { file: 'services/scrub-schedules.ts', kind: 'os-units', why: 'ACTS ON OS UNITS: toggles mdadm\'s own check timers, which are not ANAS\'s units (the node pair owns the anas-scrub writes)' },
+  { file: 'repl-drift-check.ts', kind: 'reader', why: 'READER: the daily check runner derives each task\'s run status from systemd/journald' },
+]
+
+/** The functions that ACT on a unit — a reader that imports one of these is not a reader. */
+const ACT_FUNCTIONS: ReadonlySet<string> = new Set([
+  'writeUnitFile',
+  'writeUnitFileAtomic',
+  'removeUnitFile',
+  'unlinkQuiet',
+  'runSystemctl',
+  'execSystemctl',
+  'runSystemctlBestEffort',
+  'startUnitNoBlock',
+])
+
+/** Every file allowed to re-export the plumbing, and why. Empty today; an entry needs a reason. */
+const PLUMBING_REEXPORTERS: readonly { file: string, why: string }[] = []
+
+/** Every runtime (non-type-only) import specifier in a source, read from its syntax tree. */
+function runtimeImportSpecifiers(text: string, file = 'module.ts'): string[] {
+  const specs: string[] = []
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true)
+  for (const statement of source.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier))
+      continue
+    if (statement.importClause?.isTypeOnly)
+      continue
+    specs.push(statement.moduleSpecifier.text)
+  }
+  return specs
+}
+
+/** Is this specifier the unit-store or the run-status plumbing module? */
+function isPlumbingSpecifier(spec: string): boolean {
+  return /(?:^|\/)(?:systemd-unit-store|unit-run-status)\.js$/.test(spec)
+}
+
+/**
+ * Every runtime (non-type-only) module a source re-exports from, read from its
+ * syntax tree: `export { a } from '...'` whether it sits on one line or spans
+ * several, and `export * from '...'`. A type-only export (`export type { ... }`,
+ * `export type *`) touches nothing, exactly as a type-only import does.
+ */
+function runtimeReexportSpecifiers(text: string, file = 'module.ts'): string[] {
+  const specs: string[] = []
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true)
+  for (const statement of source.statements) {
+    if (!ts.isExportDeclaration(statement) || !statement.moduleSpecifier || !ts.isStringLiteral(statement.moduleSpecifier))
+      continue
+    if (statement.isTypeOnly)
+      continue
+    if (statement.exportClause && ts.isNamedExports(statement.exportClause)
+      && statement.exportClause.elements.every(element => element.isTypeOnly)) {
+      continue
+    }
+    specs.push(statement.moduleSpecifier.text)
+  }
+  return specs
+}
+
+/** Every file that imports the plumbing but is not allowed to, sorted. */
+function plumbingImportViolations(files: ReadonlyMap<string, string>, allowed: ReadonlySet<string>): string[] {
+  const out: string[] = []
+  for (const [file, text] of files) {
+    if (!allowed.has(file) && runtimeImportSpecifiers(text, file).some(isPlumbingSpecifier))
+      out.push(file)
+  }
+  return out.sort()
+}
+
+/** Every file that re-exports the plumbing but is not allowed to, sorted. */
+function plumbingReexportViolations(files: ReadonlyMap<string, string>, allowed: ReadonlySet<string>): string[] {
+  const out: string[] = []
+  for (const [file, text] of files) {
+    if (!allowed.has(file) && runtimeReexportSpecifiers(text, file).some(isPlumbingSpecifier))
+      out.push(file)
+  }
+  return out.sort()
+}
+
+/** The act functions a source imports from the plumbing (read from its syntax tree). */
+function plumbingActImports(text: string, file = 'module.ts'): string[] {
+  const out: string[] = []
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true)
+  for (const statement of source.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier))
+      continue
+    if (statement.importClause?.isTypeOnly || !isPlumbingSpecifier(statement.moduleSpecifier.text))
+      continue
+    const bindings = statement.importClause?.namedBindings
+    if (!bindings || !ts.isNamedImports(bindings))
+      continue
+    for (const el of bindings.elements) {
+      const name = (el.propertyName ?? el.name).text
+      if (ACT_FUNCTIONS.has(name))
+        out.push(name)
+    }
+  }
+  return out
+}
+
+/** Every planted reader of an act function, said as `<file> imports <names>`, sorted. */
+function plantedActOffenders(files: ReadonlyMap<string, string>): string[] {
+  const out: string[] = []
+  for (const [file, text] of files) {
+    const acts = plumbingActImports(text, file)
+    if (acts.length)
+      out.push(`${file} imports ${acts.join(', ')}`)
+  }
+  return out.sort()
+}
+
+/** The literal `systemctl` / `journalctl` path. */
+const SYSTEMCTL_LITERAL = /\/usr\/bin\/(?:systemctl|journalctl)/
+/** One of ANAS's unit names (the task kinds and the two node pairs). */
+const ANAS_UNIT_NAME = /\banas-(?:backup|cloud|repl|snap|scrub|selfheal)[\w.-]*/
+
+/** A whole-line comment (a fence, not a call), the way the neighbouring scan reads one. */
+function isCommentLine(text: string): boolean {
+  const t = text.trimStart()
+  return t.startsWith('//') || t.startsWith('*') || t.startsWith('/*')
+}
+
+/** Every line that runs a literal systemctl/journalctl on an ANAS unit name, outside the exempt files. */
+function literalSystemctlViolations(files: ReadonlyMap<string, string>, exempt: ReadonlySet<string>): string[] {
+  const out: string[] = []
+  for (const [file, text] of files) {
+    if (exempt.has(file))
+      continue
+    text.split('\n').forEach((line, i) => {
+      if (!isCommentLine(line) && SYSTEMCTL_LITERAL.test(line) && ANAS_UNIT_NAME.test(line))
+        out.push(`${file}:${i + 1}`)
+    })
+  }
+  return out.sort()
+}
+
+/** Every production source, as a map from its tree-relative path to its text. */
+function productionSources(): Map<string, string> {
+  return new Map(sources(SRC).files.map(path => [relative(SRC, path), readFileSync(path, 'utf8')] as const))
+}
+
+describe('the unit plumbing is imported only where a unit act belongs (own.13)', () => {
+  const allowed = new Set([...PLUMBING, ...PLUMBING_IMPORTERS.map(importer => importer.file)])
+
+  it('no production file outside the owners, the kinds and the named readers imports it', () => {
+    assert.deepEqual(plumbingImportViolations(productionSources(), allowed), [])
+  })
+
+  it('every named importer still imports the plumbing (the list cannot rot)', () => {
+    const files = productionSources()
+    const gone = PLUMBING_IMPORTERS.filter(importer => !runtimeImportSpecifiers(files.get(importer.file) ?? '', importer.file).some(isPlumbingSpecifier))
+    assert.deepEqual(gone.map(goneEntry => goneEntry.file), [])
+  })
+
+  it('a planted runtime import from anywhere else trips; a type-only import does not', () => {
+    const planted = new Map([
+      ['services/task-units.ts', 'import { runSystemctl } from \'./systemd-unit-store.js\'\n'],
+      ['services/sly.ts', 'import { runSystemctl } from \'./systemd-unit-store.js\'\n'],
+      ['services/type-only.ts', 'import type { UnitRunResult } from \'./unit-run-status.js\'\n'],
+    ])
+    assert.deepEqual(plumbingImportViolations(planted, allowed), ['services/sly.ts'])
+  })
+
+  it('a named reader imports none of the act functions, only a pure helper or a read', () => {
+    const files = productionSources()
+    const offenders: string[] = []
+    for (const importer of PLUMBING_IMPORTERS) {
+      if (importer.kind !== 'reader')
+        continue
+      const acts = plumbingActImports(files.get(importer.file) ?? '', importer.file)
+      if (acts.length)
+        offenders.push(`${importer.file} imports ${acts.join(', ')} from the plumbing but is a reader`)
+    }
+    assert.deepEqual(offenders, [])
+  })
+
+  it('a planted reader that imports an act function trips; a pure read and a type-only import do not', () => {
+    const planted = new Map([
+      ['routes/acts.ts', 'import { startUnitNoBlock } from \'../services/systemd-unit-store.js\'\n'],
+      ['routes/reads.ts', 'import { isRunActive } from \'../services/unit-run-status.js\'\n'],
+      ['routes/types.ts', 'import type { TaskHelperResult } from \'../services/unit-run-status.js\'\n'],
+    ])
+    assert.deepEqual(plantedActOffenders(planted), ['routes/acts.ts imports startUnitNoBlock'])
+  })
+
+  it('no production file re-exports the plumbing (the import rule reads imports only)', () => {
+    const allowed = new Set(PLUMBING_REEXPORTERS.map(entry => entry.file))
+    assert.deepEqual(plumbingReexportViolations(productionSources(), allowed), [])
+  })
+
+  it('every named re-exporter still re-exports the plumbing (the list cannot rot)', () => {
+    const files = productionSources()
+    const gone = PLUMBING_REEXPORTERS.filter(entry => !runtimeReexportSpecifiers(files.get(entry.file) ?? '', entry.file).some(isPlumbingSpecifier))
+    assert.deepEqual(gone.map(entry => entry.file), [])
+  })
+
+  it('a planted re-export trips, one-line or split across lines; a named import, a type-only export and a commented fence do not', () => {
+    const planted = new Map([
+      ['services/named.ts', 'export { writeUnitFile } from \'./systemd-unit-store.js\'\n'],
+      ['services/star.ts', 'export * from \'./unit-run-status.js\'\n'],
+      ['services/multiline.ts', 'export {\n  startUnitNoBlock,\n} from \'./systemd-unit-store.js\'\n'],
+      ['services/type-only.ts', 'export type { TaskHelperResult } from \'./unit-run-status.js\'\n'],
+      ['services/type-only-star.ts', 'export type * from \'./unit-run-status.js\'\n'],
+      ['services/importing.ts', 'import { runSystemctl } from \'./systemd-unit-store.js\'\n'],
+      ['services/fenced.ts', '// export { writeUnitFile } from \'./systemd-unit-store.js\'\n'],
+    ])
+    assert.deepEqual(plumbingReexportViolations(planted, new Set()), ['services/multiline.ts', 'services/named.ts', 'services/star.ts'])
+  })
+})
+
+/**
+ * What this cannot see (found by review, not by the scan):
+ *  - a binary path imported from another module, with the unit name in a
+ *    variable: the literal and the name never share a line here, so a file can
+ *    build the call from pieces the scan never joins;
+ *  - a call whose path literal and unit name are on different lines: the scan
+ *    is line by line.
+ */
+describe('nothing outside the plumbing runs systemctl/journalctl on an ANAS unit (own.13)', () => {
+  const exempt = new Set(PLUMBING)
+
+  it('no production file outside the plumbing holds the literal path and an ANAS unit name on one line', () => {
+    assert.deepEqual(literalSystemctlViolations(productionSources(), exempt), [])
+  })
+
+  it('a planted call trips; its commented fence, a non-ANAS unit and the plumbing itself do not', () => {
+    const planted = new Map([
+      ['routes/sly.ts', 'await executor.exec(\'/usr/bin/systemctl\', [\'start\', \'anas-scrub.service\'])\n'],
+      ['routes/fenced.ts', '// await executor.exec(\'/usr/bin/systemctl\', [\'start\', \'anas-scrub.service\'])\n'],
+      ['routes/foreign.ts', 'await executor.exec(\'/usr/bin/systemctl\', [\'is-active\', \'smbd\'])\n'],
+      ['services/systemd-unit-store.ts', 'const SYSTEMCTL = \'/usr/bin/systemctl\' // the anas-backup- units\n'],
+    ])
+    assert.deepEqual(literalSystemctlViolations(planted, exempt), ['routes/sly.ts:1'])
   })
 })

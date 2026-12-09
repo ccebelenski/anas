@@ -14,9 +14,9 @@ import { mdadmFile } from './services/mdadm-conf-file.js'
 import { sweepStaleMountProbes } from './services/mounts.js'
 import { PROBE_TMP_BASE, sweepStaleProbeDirs } from './services/rclone-probe.js'
 import { syncDriftCheckUnits } from './services/replication-check-units.js'
-import { REPLICATION_UNIT_PREFIX } from './services/replication-units.js'
+import { REPLICATION_UNIT_PREFIX, replicationTasks } from './services/replication-units.js'
 import { reconcileSelfhealState, reconcileWasQuiet } from './services/selfheal-reconcile.js'
-import { DEFAULT_SYSTEMD_DIR, readScheduleList, SNAPSHOT_UNIT_PREFIX } from './services/snapshot-schedule-units.js'
+import { DEFAULT_SYSTEMD_DIR, SNAPSHOT_UNIT_PREFIX, snapshotSchedules } from './services/snapshot-schedule-units.js'
 import { sweepOrphanTaskStamps } from './services/task-units.js'
 
 // Default to the same socket the gateway expects (/run/anas/anasd.sock). A
@@ -192,7 +192,7 @@ async function main() {
         // by a vulnerable build or a hand edit. The dashboard cards each one;
         // this names them in the journal at start too, where an operator sees
         // them without opening the UI. One store read, non-blocking, fail-open.
-        void readScheduleList(DEFAULT_SYSTEMD_DIR).then(({ unparseable }) => {
+        void snapshotSchedules(DEFAULT_SYSTEMD_DIR).readScheduleList().then(({ unparseable }) => {
           for (const u of unparseable)
             server.log.warn(`schedule unit ${u.file} could not be read (${u.reason}); its timer may still fire — delete it from the Schedules view or by hand`)
         }).catch((err) => {
@@ -202,8 +202,10 @@ async function main() {
         // repl.drift, ruling 3: a node that had replication tasks before the
         // daily target check existed gets its timer here (and a node whose
         // last task went while the daemon was down loses it). Non-blocking,
-        // fail-open.
-        void syncDriftCheckUnits(bootExecutor, DEFAULT_SYSTEMD_DIR).then((r) => {
+        // fail-open. Daemon start has no server route above it, so the sync
+        // builds its own store on the unit directory — the store carries the
+        // directory the pair is written in (own.13 4).
+        void syncDriftCheckUnits(bootExecutor, replicationTasks(DEFAULT_SYSTEMD_DIR)).then((r) => {
           if (r !== 'unchanged')
             server.log.info(`replication daily check units: ${r}`)
         }).catch((err) => {

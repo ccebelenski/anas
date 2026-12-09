@@ -3,9 +3,9 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { BACKUP_UNIT_KIND } from '../backup-units.js'
 import { readUnitState } from '../mounts.js'
-import { deriveTaskStatus as deriveReplicationStatus } from '../replication-units.js'
+import { replicationTasks } from '../replication-units.js'
 import { readScrubTimerNext, SCRUB_TIMER_NAME } from '../scrub-schedule-units.js'
-import { deriveScheduleStatus } from '../snapshot-schedule-units.js'
+import { deriveScheduleStatus, snapshotSchedules } from '../snapshot-schedule-units.js'
 import { parseSystemdTimestamp } from '../systemd-status.js'
 import {
   deriveTaskStatus,
@@ -14,7 +14,7 @@ import {
   serviceUnitName as taskServiceUnit,
   timerUnitName as taskTimerUnit,
 } from '../task-units.js'
-import { deriveUnitRunStatus, SYSTEMCTL_SHOW_ENV } from '../unit-run-status.js'
+import { deriveUnitRunStatus, readUnitJournal, SYSTEMCTL_SHOW_ENV } from '../unit-run-status.js'
 
 /**
  * Zone independence of every systemd timestamp the daemon reads (0.4.2
@@ -133,7 +133,9 @@ const SERVICE = 'anas-x-demo.service'
 const TIMER = 'anas-x-demo.timer'
 
 function derive(host: ZonedHost): ReturnType<typeof deriveUnitRunStatus> {
-  return deriveUnitRunStatus(host, { serviceUnit: SERVICE, timerUnit: TIMER, enabled: true })
+  // The journal read is the store's; this host has no unit file, so unbounded.
+  const readJournal = () => readUnitJournal(host, SERVICE, { from: 'none' }, '/nonexistent-anas-dir')
+  return deriveUnitRunStatus(host, { serviceUnit: SERVICE, timerUnit: TIMER, enabled: true, readJournal })
 }
 
 function assertAllShowsUtc(host: ZonedHost): void {
@@ -247,7 +249,7 @@ for (const zone of [BERLIN, TOKYO]) {
       const host = new ZonedHost(zone)
         .unit(svc, { ...REBOOTED, ExecMainExitTimestamp: { at: RAN } })
         .unit(tmr, { NextElapseUSecRealtime: { at: NEXT }, LastTriggerUSec: { at: RAN - 7000 } })
-      const st = await deriveTaskStatus(BACKUP_UNIT_KIND, host, { name, enabled: true, schedule: 'daily' }, NEXT + 3_600_000)
+      const st = await deriveTaskStatus(BACKUP_UNIT_KIND, '/nonexistent/anas-zone', host, { name, enabled: true, schedule: 'daily' }, NEXT + 3_600_000)
       assert.equal(st.lastRunAt, '2026-10-05T02:00:07.000Z')
       assert.equal(st.nextRunAt, '2026-10-06T02:00:00.000Z')
       assert.equal(st.overdue, true, 'a next elapse an hour in the past is overdue')
@@ -271,7 +273,7 @@ for (const zone of [BERLIN, TOKYO]) {
       const host = new ZonedHost(zone)
         .unit('anas-snap-nightly.service', { ...REBOOTED, ExecMainExitTimestamp: { at: RAN } })
         .unit('anas-snap-nightly.timer', { NextElapseUSecRealtime: { at: longAgo }, LastTriggerUSec: { at: RAN } })
-      const st = await deriveScheduleStatus(host, {
+      const st = await deriveScheduleStatus(snapshotSchedules('/nonexistent/anas-snap-zone'), host, {
         id: 'nightly',
         name: 'Nightly',
         target: { kind: 'zfs', dataset: 'tank/media' },
@@ -291,7 +293,7 @@ for (const zone of [BERLIN, TOKYO]) {
       const host = new ZonedHost(zone)
         .unit('anas-repl-nightly-media.service', REBOOTED)
         .unit('anas-repl-nightly-media.timer', { NextElapseUSecRealtime: { at: NEXT }, LastTriggerUSec: { at: RAN } })
-      const st = await deriveReplicationStatus(host, {
+      const st = await replicationTasks('/nonexistent/anas-repl-zone').deriveStatus(host, {
         name: 'nightly-media',
         source: { pool: 'testpool', dataset: 'media' },
         target: { pool: 'backup', dataset: 'media' },

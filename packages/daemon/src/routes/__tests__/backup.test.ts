@@ -13,6 +13,8 @@ import { TASK_RUNNER_USER } from '../../runner-poll.js'
 import { createServer } from '../../server.js'
 import { isoWeekParity } from '../../services/backup-cadence.js'
 import { buildBackupNotifyBody } from '../../services/backup-notify.js'
+import { BACKUP_UNIT_KIND } from '../../services/backup-units.js'
+import { taskUnitCreatedAtMs } from '../../services/task-units.js'
 import { settleJobs } from './settle-jobs.js'
 
 /** A real `pbs` stanza (ground truth 16.8) — a password-auth PVE-defined repo. */
@@ -128,6 +130,19 @@ describe('backup routes (Epic 16)', () => {
       else process.env[k] = v
     }
   })
+
+  /**
+   * The journal tail's argv for a task unit in this run's systemd dir. The
+   * bound is when the UNIT was created (own.13 0b: the marked JSON's
+   * `createdAt`, else the file's birth) — the store writes by atomic rename,
+   * so the file's birth alone moves on every edit.
+   */
+  async function journalArgs(unit: string): Promise<string[]> {
+    const name = unit.slice(BACKUP_UNIT_KIND.prefix.length, -'.service'.length)
+    const created = await taskUnitCreatedAtMs(BACKUP_UNIT_KIND, dir, name)
+    const bound = created.state === 'created' ? created.ms : null
+    return ['-u', unit, ...(bound === null ? [] : ['--since', `@${Math.floor(bound / 1000)}`]), '-n', '200', '-o', 'short-iso', '--no-pager']
+  }
 
   const REPO = {
     name: 'pbs-main',
@@ -267,6 +282,76 @@ describe('backup routes (Epic 16)', () => {
     assert.equal(back.statusNote, undefined)
   })
 
+  it('own.13 2a fold C4: run-now of a present unit ANAS cannot use answers 503 naming the file', async () => {
+    await createRepo()
+    const path = join(dir, 'anas-backup-nightly-etc.service')
+    for (const [state, reason] of [
+      ['unparseable', /no valid X-ANAS-Task JSON/],
+      ['unreadable', /\(EISDIR\)/],
+      ['name-mismatch', /names the task 'original', not 'nightly-etc'/],
+    ] as const) {
+      await createTask()
+      if (state === 'unreadable') {
+        await rm(path, { force: true })
+        await mkdir(path)
+      }
+      else if (state === 'name-mismatch') {
+        const text = await readFile(path, 'utf-8')
+        await writeFile(path, text.replace(/"name":"nightly-etc"/, '"name":"original"'))
+      }
+      else {
+        await writeFile(path, '[Unit]\nDescription=broken\n')
+      }
+      const mock = mockOf(server)
+      mock.calls.length = 0
+      const res = await server.inject({ method: 'POST', url: '/v1/backup/tasks/nightly-etc/run', headers: JSON_HEADERS, payload: {} })
+      assert.equal(res.statusCode, 503, `${state}: ${res.body}`)
+      assert.equal((res.json() as { error: { code: string } }).error.code, 'UNAVAILABLE', state)
+      const message = (res.json() as { error: { message: string } }).error.message
+      assert.match(message, new RegExp(`A unit file for backup task 'nightly-etc' already exists at ${path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`), state)
+      assert.match(message, reason, state)
+      assert.match(message, /Fix or remove that file, then try again\./, state)
+      assert.ok(!mock.calls.some(c => c.command === '/usr/bin/systemctl' && c.args[0] === 'start'), `${state}: systemctl start never ran`)
+      await rm(path, { recursive: true, force: true })
+    }
+  })
+
+  it('own.13 4: a unit directory that cannot be listed answers 503 on the list, the repo delete and the group check', async () => {
+    await createRepo()
+    // A FILE where the unit directory should be: every read of the store is
+    // unlistable, while the repository registry (its own file) stays readable.
+    const unitPath = join(dir, 'unit-dir-is-a-file')
+    await writeFile(unitPath, 'not a directory')
+    const prior = process.env.ANAS_SYSTEMD_DIR
+    process.env.ANAS_SYSTEMD_DIR = unitPath
+    const alt = createServer({ mock: true, logger: false })
+    try {
+      mockOf(alt).addFixture({ command: '/usr/bin/systemd-analyze', result: { stdout: 'Normalized form: *-*-* 02:00:00\n', stderr: '', exitCode: 0 } })
+
+      const list = await alt.inject({ method: 'GET', url: '/v1/backup/tasks', headers: IDENTITY })
+      assert.equal(list.statusCode, 503, list.body)
+      assert.equal((list.json() as { error: { code: string } }).error.code, 'UNAVAILABLE')
+      assert.match((list.json() as { error: { message: string } }).error.message, /could not be listed/)
+
+      const del = await alt.inject({ method: 'DELETE', url: '/v1/backup/repos/pbs-main?expectedVersion=1', headers: IDENTITY })
+      assert.equal(del.statusCode, 503, del.body)
+      assert.equal((del.json() as { error: { code: string } }).error.code, 'UNAVAILABLE')
+      assert.match((del.json() as { error: { message: string } }).error.message, /could not be listed/)
+
+      const post = await alt.inject({ method: 'POST', url: '/v1/backup/tasks', headers: JSON_HEADERS, payload: { ...TASK, name: 'stranded' } })
+      assert.equal(post.statusCode, 503, post.body)
+      assert.equal((post.json() as { error: { code: string } }).error.code, 'UNAVAILABLE')
+      assert.match((post.json() as { error: { message: string } }).error.message, /could not be listed/)
+    }
+    finally {
+      await alt.close()
+      if (prior === undefined)
+        delete process.env.ANAS_SYSTEMD_DIR
+      else
+        process.env.ANAS_SYSTEMD_DIR = prior
+    }
+  })
+
   it('POST /run { direct:true } runs pbc IN the daemon (the unit\'s own exec) — never systemctl', async () => {
     await createRepo()
     await createTask()
@@ -357,7 +442,7 @@ describe('backup routes (Epic 16)', () => {
         { stdout: 'ActiveState=inactive\nResult=success\nExecMainStatus=0\nInvocationID=NEW\n', stderr: '', exitCode: 0 },
       ],
     })
-    mock.addFixture({ command: '/usr/bin/journalctl', args: ['-u', 'anas-backup-nightly-etc.service', '-n', '200', '-o', 'short-iso', '--no-pager'], result: { stdout: HELPER_JOURNAL, stderr: '', exitCode: 0 } })
+    mock.addFixture({ command: '/usr/bin/journalctl', args: await journalArgs('anas-backup-nightly-etc.service'), result: { stdout: HELPER_JOURNAL, stderr: '', exitCode: 0 } })
     mock.calls.length = 0
     const res = await server.inject({ method: 'POST', url: '/v1/backup/tasks/nightly-etc/run', headers: JSON_HEADERS, payload: {} })
     assert.equal(res.statusCode, 202)
@@ -1845,7 +1930,7 @@ describe('backup routes (Epic 16)', () => {
     const lastSuccess = new Date(now.getTime() - 7 * 24 * 3600_000).toISOString().replace('.000Z', '+0000')
     mock.addFixture({
       command: '/usr/bin/journalctl',
-      args: ['-u', 'anas-backup-pictures.service', '-n', '200', '-o', 'short-iso', '--no-pager'],
+      args: await journalArgs('anas-backup-pictures.service'),
       result: { stdout: `${lastSuccess} pve anas-backup-pictures[900]: {"task":"pictures","result":{"status":"success","archives":[]}}`, stderr: '', exitCode: 0 },
     })
     mock.calls.length = 0
@@ -1917,7 +2002,7 @@ describe('backup routes (Epic 16)', () => {
     const lastSuccess = new Date(now.getTime() - 15 * 24 * 3600_000).toISOString().replace('.000Z', '+0000')
     mock.addFixture({
       command: '/usr/bin/journalctl',
-      args: ['-u', 'anas-backup-pictures.service', '-n', '200', '-o', 'short-iso', '--no-pager'],
+      args: await journalArgs('anas-backup-pictures.service'),
       result: { stdout: `${lastSuccess} pve anas-backup-pictures[900]: {"task":"pictures","result":{"status":"success","archives":[]}}`, stderr: '', exitCode: 0 },
     })
 
@@ -2141,7 +2226,7 @@ describe('backup routes (Epic 16)', () => {
       const lastSuccess = new Date(now.getTime() - 7 * 24 * 3600_000).toISOString().replace('.000Z', '+0000')
       mock.addFixture({
         command: '/usr/bin/journalctl',
-        args: ['-u', `anas-backup-${name}.service`, '-n', '200', '-o', 'short-iso', '--no-pager'],
+        args: await journalArgs(`anas-backup-${name}.service`),
         result: { stdout: `${lastSuccess} pve anas-backup-${name}[900]: {"task":"${name}","result":{"status":"success","archives":[]}}`, stderr: '', exitCode: 0 },
       })
       mock.calls.length = 0

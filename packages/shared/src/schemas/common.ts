@@ -49,6 +49,21 @@ export const SingleLine = z
   .string()
   .refine(s => !hasControlChars(s), 'Control characters are not allowed')
 
+/**
+ * One task unit ANAS could not read, as a list reply reports it (own.13
+ * behaviour change 5): the name the unit file carries and the kind's own
+ * operator sentence for why it is not usable. ONE row shape for the four list
+ * replies that name what they could not read — the backup, cloud sync and
+ * replication task grids (additive `unreadableTasks`) and the snapshot
+ * schedule grid (additive `unreadableSchedules`).
+ */
+export interface UnreadableUnitRow {
+  /** The task/schedule name the unit file carries (an `id` for a schedule). */
+  name: string
+  /** Why the unit is not usable — the kind's own sentence, never a code. */
+  reason: string
+}
+
 /** ZFS pool name: alphanumeric, underscore, hyphen. No path separators. */
 export const PoolName = z
   .string()

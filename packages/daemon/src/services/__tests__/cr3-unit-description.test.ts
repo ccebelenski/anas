@@ -45,17 +45,18 @@ describe('cr3 INVENTED-STATE-H1: the dashboard schedule collector never answers 
     const { tmpdir } = await import('node:os')
     const { join } = await import('node:path')
     const { MockExecutor } = await import('../../executor/mock.js')
-    const { collectScheduleWarnings } = await import('../snapshot-schedule-units.js')
+    const { snapshotSchedules } = await import('../snapshot-schedule-units.js')
     const dir = await mkdtemp(join(tmpdir(), 'anas-cr3-units-'))
     try {
       // A FILE where the directory should be: readdir fails ENOTDIR.
       const notDir = join(dir, 'not-a-dir')
       await writeFile(notDir, '')
-      await assert.rejects(collectScheduleWarnings(new MockExecutor(), notDir), /could not be listed/)
-      // An ABSENT directory holds no unit: no warning, no throw.
-      assert.deepEqual(await collectScheduleWarnings(new MockExecutor(), join(dir, 'absent')), [])
+      await assert.rejects(snapshotSchedules(notDir).collectWarnings(new MockExecutor()), /could not be listed/)
+      // An ABSENT directory is not an empty store either (own.13 2a): the
+      // section is marked unavailable, never "all clear".
+      await assert.rejects(snapshotSchedules(join(dir, 'absent')).collectWarnings(new MockExecutor()), /could not be listed/)
       // A readable empty one: no warning.
-      assert.deepEqual(await collectScheduleWarnings(new MockExecutor(), dir), [])
+      assert.deepEqual(await snapshotSchedules(dir).collectWarnings(new MockExecutor()), [])
     }
     finally {
       await rm(dir, { recursive: true, force: true })

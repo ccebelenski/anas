@@ -970,6 +970,14 @@ function makeAnas(routes) {
       const list = Array.isArray(lines) ? lines : [lines]
       return '<ul>' + list.map(l => `<li>${String(l == null ? '' : l)}</li>`).join('') + '</ul>'
     },
+    // own.13 change 5: the REAL 00-core.js notice helpers — the backup grid's
+    // load (driven by these dialog contracts) fills the unreadable-unit note
+    // through them, and a swallowed stub would prove nothing about it.
+    unreadableUnitsHtml: CORE_REAL.unreadableUnitsHtml,
+    showUnreadableNote: CORE_REAL.showUnreadableNote,
+    // The shared load-failure bar (own.13 last fold) is 00-core.js's too.
+    showLoadState: CORE_REAL.showLoadState,
+    loadFailCfg: CORE_REAL.loadFailCfg,
     // The real 00-core.js relative-time helpers (disks.1) — mirrored with the
     // same ladder so the disks checks assert real wording ("12m ago"), not a
     // stub's answer.

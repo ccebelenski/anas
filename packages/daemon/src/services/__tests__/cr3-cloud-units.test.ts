@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { CloudSyncTask as CloudSyncTaskSchema } from '@anas/shared'
 import { MockExecutor } from '../../executor/mock.js'
-import { collectCloudWarnings, readAllTasksChecked } from '../cloud-units.js'
+import { cloudTasks } from '../cloud-units.js'
 
 /**
  * cr3 (the backup area's hand-off): the dashboard's cloud collector reads the
@@ -20,10 +20,10 @@ describe('cr3: the cloud task store read checked', () => {
     try {
       await writeFile(join(dir, 'anas-cloud-good.service'), `[Unit]\n# X-ANAS-Task=${JSON.stringify(TASK)}\n`, 'utf-8')
       await writeFile(join(dir, 'anas-cloud-legacy.service'), '[Unit]\n# X-ANAS-Task={not json\n', 'utf-8')
-      const store = await readAllTasksChecked(dir)
-      assert.equal(store.listed, true)
-      assert.deepEqual(store.tasks.map(t => t.name), ['good'])
-      assert.deepEqual(store.unreadable, [{ file: 'anas-cloud-legacy.service', why: 'parsed' }])
+      const list = await cloudTasks(dir).list()
+      assert.ok(list.code === 'ok')
+      assert.deepEqual(list.items.map(t => t.name), ['good'])
+      assert.deepEqual(list.unreadable.map(u => ({ file: u.file, why: u.why })), [{ file: 'anas-cloud-legacy.service', why: 'parsed' }])
 
       const reasons: string[] = []
       const mock = new MockExecutor()
@@ -32,7 +32,7 @@ describe('cr3: the cloud task store read checked', () => {
       // bare world answers no `systemctl show`, NO row is readable — the
       // shared rule then fails the section (unavailable) rather than answer
       // "no warnings".
-      await assert.rejects(collectCloudWarnings(mock, dir, r => reasons.push(r)), /systemd could not be asked about cloud sync task 'good'/)
+      await assert.rejects(cloudTasks(dir).collectWarnings(mock, r => reasons.push(r)), /systemd could not be asked about cloud sync task 'good'/)
       assert.deepEqual(reasons, ['cloud sync task unit anas-cloud-legacy.service could not be parsed'])
       assert.ok(mock.calls.some(c => c.args.some(a => a.includes('anas-cloud-good'))), 'the readable task was still derived')
     }
@@ -52,7 +52,7 @@ describe('cr3: the cloud task store read checked', () => {
       const reasons: string[] = []
       // Composed at the cr3 merge: the shared collector fails the whole
       // section on a directory that cannot be listed (never an empty store).
-      await assert.rejects(collectCloudWarnings(new MockExecutor(), notDir, r => reasons.push(r)), /could not be listed/)
+      await assert.rejects(cloudTasks(notDir).collectWarnings(new MockExecutor(), r => reasons.push(r)), /could not be listed/)
       assert.deepEqual(reasons, [`the cloud sync task units in ${notDir} could not be listed`])
     }
     finally {

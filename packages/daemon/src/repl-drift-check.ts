@@ -7,8 +7,9 @@ import { ProdExecutor } from './executor/prod.js'
 import { notifyReplicationRun } from './services/replication-notify.js'
 import { defaultRemotesPaths } from './services/replication-remotes.js'
 import { createTransport, defaultMembersFile } from './services/replication-transport.js'
-import { DEFAULT_SYSTEMD_DIR, readAllTasksChecked, readTaskTarget, remoteTargetReaders, resolveTaskDatasets, serviceUnitName, timerUnitName } from './services/replication-units.js'
-import { deriveUnitRunStatus } from './services/unit-run-status.js'
+import { DEFAULT_SYSTEMD_DIR, readTaskTarget, remoteTargetReaders, replicationTasks, resolveTaskDatasets, serviceUnitName, timerUnitName } from './services/replication-units.js'
+import { listIsComplete } from './services/task-units.js'
+import { deriveUnitRunStatus, readOnce } from './services/unit-run-status.js'
 
 /**
  * repl.drift, ruling 3 — the DAILY replication target check, fired by the
@@ -57,8 +58,14 @@ function isRemote(task: ReplicationTask): boolean {
 
 export async function runDriftCheck(deps: DriftCheckDeps): Promise<DriftCheckReport> {
   const log = deps.log ?? (() => {})
-  const { tasks, complete } = await readAllTasksChecked(deps.systemdDir)
-  const report: DriftCheckReport = { complete, skipped: [], checked: [], alerted: [] }
+  // own.13 1a: the store's one list answer. `complete` is what the exit code
+  // below turns on: a unit the store could not use must not read as "no task
+  // to check". This is a SEPARATE process (the timer runs it), with no server
+  // store above it, so it builds its own on the unit directory.
+  const store = replicationTasks(deps.systemdDir)
+  const list = await store.list()
+  const tasks = list.code === 'ok' ? list.items : []
+  const report: DriftCheckReport = { complete: listIsComplete(list), skipped: [], checked: [], alerted: [] }
   for (const task of tasks) {
     if (!task.enabled || task.invalid)
       continue
@@ -67,6 +74,8 @@ export async function runDriftCheck(deps: DriftCheckDeps): Promise<DriftCheckRep
         serviceUnit: serviceUnitName(task.name),
         timerUnit: timerUnitName(task.name),
         enabled: task.enabled,
+        // The store's read: its bound is asked of the unit file in this node's dir.
+        readJournal: readOnce(() => store.readRecentJournal(deps.executor, task.name)),
       })
       const last = run.lastRunAt === null ? Number.NaN : Date.parse(run.lastRunAt)
       // Review N10: a last run AFTER now (a clock that moved back, a stamp

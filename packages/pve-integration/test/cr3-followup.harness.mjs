@@ -518,6 +518,146 @@ const settle = () => new Promise(r => setImmediate(r))
   ok('backup: the store keeps the problems field', /\{ name: 'problems', type: 'auto' \}/.test(src))
 }
 
+// ===========================================================================
+// Item 6 — own.13 change 5: the four lists name the units ANAS could not read
+// ===========================================================================
+{
+  // ---- the ONE builder (00-core.js): shared sentence, encoding, skips ----
+  const CORE = loadUi(['00-core.js'])
+  const NOUN = 'Snapshot schedules'
+  for (const n of ['Backup tasks', 'Cloud sync tasks', 'Replication tasks', 'Snapshot schedules']) {
+    const html = CORE.unreadableUnitsHtml([{ name: 'x', reason: 'y' }], n)
+    ok(`own.13: the shared note names '${n}'`, html.includes(`${n} that could not be read (1).`), html)
+  }
+  const HOSTILE = `<b>&"'`
+  const hostile = CORE.unreadableUnitsHtml([{ name: HOSTILE, reason: `bad: ${HOSTILE}` }], NOUN)
+  ok('own.13: the shared note encodes the name and the reason', hostile.split(htmlEncode(HOSTILE)).length === 3 && !hostile.includes('<b>'), hostile)
+  ok('own.13: a row with no name is skipped (nothing to name is no note)', CORE.unreadableUnitsHtml([{ reason: 'x' }], NOUN) === '')
+  ok('own.13: an empty or absent list is no note', CORE.unreadableUnitsHtml([], NOUN) === '' && CORE.unreadableUnitsHtml(undefined, NOUN) === '')
+  ok('own.13: a row with no reason says so', CORE.unreadableUnitsHtml([{ name: 'x' }], NOUN).includes('the reason was not given'))
+
+  // Backup's rendered HTML is byte-identical to the text it had before the
+  // builder moved (its own harness case above still passes untouched).
+  const BACKUP = loadUi(['00-core.js', '10-api.js', '69-schedules-common.js', '68-backup.js'])
+  const exact = '<div style="font-size:12px;color:var(--anas-danger,#c23b2c);">'
+    + '<i class="fa fa-exclamation-triangle" style="margin-right:6px;"></i>'
+    + 'Backup tasks that could not be read (1). They are not listed below and cannot be run, edited or deleted from here until their units can be read'
+    + ':<ul style="margin:4px 0 0 18px;padding:0;"><li><span style="font-family:monospace;">x</span>: y</li></ul></div>'
+  const backupHtml = BACKUP.backup.unreadableTasksHtml([{ name: 'x', reason: 'y' }])
+  ok('own.13: the backup note is byte-identical to its old text', backupHtml === exact, backupHtml)
+
+  // ---- each panel's note: shown with the rows, hidden without ----
+  function noteStub(id) {
+    const note = { html: '', hidden: null }
+    note.update = (h) => { note.html = h }
+    note.setHidden = (v) => { note.hidden = !!v }
+    return { note, scope: { down: q => (q === '#' + id ? note : null) } }
+  }
+  function panelNote(label, hook, id, nounText) {
+    ok(`own.13 ${label}: the note's entry point is exported`, typeof hook === 'function')
+    if (typeof hook !== 'function')
+      return
+    const stub = noteStub(id)
+    hook(stub.scope, [{ name: 'broken', reason: 'no marker' }])
+    ok(`own.13 ${label}: a reply with an unreadable unit shows the note with the row`,
+      stub.note.hidden === false && stub.note.html.includes(`${nounText} that could not be read (1).`) && stub.note.html.includes('broken'), stub.note.html)
+    hook(stub.scope, undefined)
+    ok(`own.13 ${label}: a reply without the field hides the note`, stub.note.hidden === true && stub.note.html === '')
+  }
+  const CLOUD = loadUi(['00-core.js', '10-api.js', '69-schedules-common.js', '72-cloud.js'])
+  panelNote('cloud', CLOUD.cloud && CLOUD.cloud.showUnreadableTasks, 'cloudUnreadableNote', 'Cloud sync tasks')
+  const REPL = loadUi(['00-core.js', '10-api.js', '69-schedules-common.js', '65-replication.js'])
+  panelNote('replication', REPL.replication && REPL.replication.showUnreadableTasks, 'replUnreadableNote', 'Replication tasks')
+  const SNAP = loadUi(['00-core.js', '10-api.js', '69-schedules-common.js', '69-snapshots.js'])
+  panelNote('snapshots', SNAP.schedules && SNAP.schedules.showUnreadableTasks, 'schedUnreadableNote', 'Snapshot schedules')
+
+  // ---- each list load carries the field from the reply to the note ----
+  const cloudSrc = readFileSync(join(SRC, '72-cloud.js'), 'utf8')
+  ok('own.13 cloud: the list load fills the note from the reply', /showUnreadableTasks\(view, res && res\.unreadableTasks\);/.test(cloudSrc))
+  ok('own.13 cloud: the view carries the note', /itemId: 'cloudUnreadableNote'/.test(cloudSrc))
+  const replSrc = readFileSync(join(SRC, '65-replication.js'), 'utf8')
+  ok('own.13 replication: the list load fills the note from the reply', /showUnreadableTasks\(grid, res && res\.unreadableTasks\);/.test(replSrc))
+  ok('own.13 replication: the grid carries the note', /itemId: 'replUnreadableNote'/.test(replSrc))
+  const snapSrc = readFileSync(join(SRC, '69-snapshots.js'), 'utf8')
+  ok('own.13 snapshots: the list load fills the note from the reply', /showUnreadableSchedules\(grid, res && res\.unreadableSchedules\);/.test(snapSrc))
+  ok('own.13 snapshots: the grid carries the note', /itemId: 'schedUnreadableNote'/.test(snapSrc))
+}
+
+// ===========================================================================
+// own.13 last fold — a snapshot schedule list that could not be read says so
+// ===========================================================================
+{
+  // The shared load-failure helper lives in 00-core.js; both panels call it.
+  function fakeGrid(rowCount) {
+    const bar = { html: null, shown: false, update(h) { this.html = h }, show() { this.shown = true }, hide() { this.shown = false } }
+    const view = { emptyText: 'No snapshot schedules defined', opacity: null, refresh() {}, setStyle(_k, v) { this.opacity = v } }
+    const store = { count: rowCount, loadData(rows) { store.count = rows.length }, getCount() { return store.count }, findExact() { return -1 }, each() {} }
+    const grid = {
+      destroyed: false,
+      destroying: false,
+      setLoading() {},
+      getStore: () => store,
+      getView: () => view,
+      down: q => (q === '#loadFail' ? bar : null),
+      getSelection: () => [],
+      getSelectionModel: () => ({ getSelection: () => [], select() {} }),
+      addCls() {},
+      removeCls() {},
+    }
+    return { grid, bar, view, store }
+  }
+  async function withApi(target, answer, fn) {
+    const saved = target.api.get
+    target.api.get = () => answer()
+    try { await fn() } finally { target.api.get = saved }
+  }
+  const HOSTILE = '<b>&"'
+
+  const SNAP = loadUi(['00-core.js', '10-api.js', '69-schedules-common.js', '69-snapshots.js'])
+  const reload = SNAP.schedules && SNAP.schedules.reload
+  ok('schedule load: ANAS.schedules.reload is exposed', typeof reload === 'function')
+
+  if (typeof reload === 'function') {
+    // No rows: the bar carries the reason, and the empty text is withheld.
+    await withApi(SNAP, () => Promise.reject(new Error(`HTTP 503: ${HOSTILE}`)), async () => {
+      const g = fakeGrid(0)
+      reload(g.grid, 'node1', true)
+      await settle(); await settle()
+      ok('schedule load: a failed first read shows the load-failure bar', g.bar.shown === true)
+      ok('schedule load: ...naming the schedules, the reason and the grid', /The snapshot schedules could not be read: .*HTTP 503/.test(g.bar.html || ''), g.bar.html)
+      ok('schedule load: ...and saying the list is unknown, not empty', /the list is unknown, not empty\./.test(g.bar.html || ''), g.bar.html)
+      ok('schedule load: ...with the reason HTML-encoded', g.bar.html.includes(htmlEncode(HOSTILE)) && !g.bar.html.includes('<b>'), g.bar.html)
+      ok('schedule load: ...so the grid never reads "No snapshot schedules defined"', g.view.emptyText !== 'No snapshot schedules defined' && g.view.emptyText === '', g.view.emptyText)
+
+      await withApi(SNAP, () => Promise.resolve({ data: [] }), async () => {
+        reload(g.grid, 'node1', true)
+        await settle(); await settle()
+      })
+      ok('schedule load: a later good load hides the bar', g.bar.shown === false)
+      ok('schedule load: ...and restores "No snapshot schedules defined"', g.view.emptyText === 'No snapshot schedules defined', g.view.emptyText)
+    })
+
+    // Rows kept from an earlier good read are said to be the last good read.
+    await withApi(SNAP, () => Promise.reject(new Error('HTTP 503: the unit directory could not be listed')), async () => {
+      const g = fakeGrid(2)
+      reload(g.grid, 'node1', true)
+      await settle(); await settle()
+      ok('schedule load: a failed read with rows keeps them', g.store.count === 2, g.store.count)
+      ok('schedule load: ...shows the bar', g.bar.shown === true)
+      ok('schedule load: ...marking the rows as the last successful read', /last successful read and may be out of date\./.test(g.bar.html || ''), g.bar.html)
+    })
+  }
+
+  // Replication's bar is the same shared helper, with the same text as before.
+  const REPL = loadUi(['00-core.js', '10-api.js', '69-schedules-common.js', '65-replication.js'])
+  await withApi(REPL, () => Promise.reject(new Error('HTTP 500: could not read /etc/systemd/system')), async () => {
+    const g = fakeGrid(2)
+    REPL.replication.reload(g.grid, 'node1', true)
+    await settle(); await settle()
+    ok('schedule load: replication\'s bar text is unchanged', /The replication tasks could not be read: HTTP 500: could not read \/etc\/systemd\/system — the rows below are from the last successful read and may be out of date\./.test(g.bar.html || ''), g.bar.html)
+  })
+}
+
 if (failures.length) {
   console.error(`FAIL — ${failures.length} of ${checks} checks failed:`)
   for (const f of failures) { console.error(`  ✗ ${f}`) }

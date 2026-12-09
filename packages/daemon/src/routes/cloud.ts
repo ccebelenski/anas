@@ -13,6 +13,7 @@ import type { FastifyInstance, FastifyReply } from 'fastify'
 import type { CommandExecutor } from '../executor/types.js'
 import type { JobQueue } from '../jobs/queue.js'
 import type { GuardPass, GuardReads, GuardSpec, ObjectView, Refusal } from '../safety/guard.js'
+import type { CloudTaskStore } from '../services/cloud-units.js'
 import type { RcloneConfigPaths, RcloneConfigRead } from '../services/rclone-config.js'
 import type { TaskUnitRead, UnitTaskObject } from '../services/task-units.js'
 import { access, constants } from 'node:fs/promises'
@@ -47,39 +48,14 @@ import { notifyCloudRun } from '../services/cloud-notify.js'
 import { checkPreviewSource, cloudPreviewDeps, PreviewRefusal, runPreview } from '../services/cloud-preview.js'
 import { describeChange, describeTasks, destinationChanges, tasksReachingRemote } from '../services/cloud-retarget.js'
 import { readCloudSourceView, runCloudSync } from '../services/cloud-runner.js'
-import {
-  clearCancelledRunFailedState,
-  CLOUD_UNIT_KIND,
-  DEFAULT_SYSTEMD_DIR,
-  deriveTaskStatus,
-  DISABLED_HISTORY_NOTE,
-  effectiveSchedule,
-  gateRun,
-  readAllTasks,
-  readRecentJournal,
-  readRunActive,
-  readTask,
-  readTaskChecked,
-  readUnitTexts,
-  removeTaskUnits,
-  runningDirectJobFields,
-  runningDirectJobProgress,
-  runningRunConflictMessage,
-  serviceUnitName,
-  superviseRun,
-  taskFileExists,
-  tasksReferencingRemote,
-  TaskStoreUnreadableError,
-  validateSchedule,
-  writeTaskUnits,
-} from '../services/cloud-units.js'
+import { cloudTasks, DEFAULT_SYSTEMD_DIR, DISABLED_HISTORY_NOTE, TaskStoreUnreadableError, validateSchedule } from '../services/cloud-units.js'
 import { ConfigConflictError } from '../services/config-writer.js'
 import { fstabFile } from '../services/fstab-file.js'
 import { carriesViewMarker, normalizeOAuthToken, OAUTH_TOKEN_ERROR, RCLONE, rcloneBaseArgs, rcloneVersion, readConfig, remoteSectionIdentity, remotesReferencing, remotesWithHiddenReferences, removeRemote, trimProviders, viewMarkerRefusal, whitespaceSecretRefusal, writeRemote } from '../services/rclone-config.js'
 import { testRemote } from '../services/rclone-probe.js'
 import { pathSourceClaims, unlockedSourcesLine } from '../services/source-claims.js'
 import { readSourceGuardFacts } from '../services/source-guard.js'
-import { activeRunDeleteRefusal, readUnitStoreEntry, readUnitTaskObject, runStateUnreadableRefusal, serviceUnitRevision, taskRunInFlight, unreadableTaskUnitRefusal } from '../services/task-units.js'
+import { activeRunDeleteRefusal, effectiveSchedule, runStateUnreadableRefusal, serviceUnitRevision, TaskUnitUnreadableError, unreadableUnitRows } from '../services/task-units.js'
 import { zodIssue } from '../validation.js'
 import { requireIdentity } from './identity.js'
 
@@ -256,8 +232,12 @@ export interface CloudRouteOptions {
   jobQueue: JobQueue
   /** The rclone config store paths (`defaultRcloneConfigPaths()` in prod). */
   paths: RcloneConfigPaths
-  /** Where the `anas-cloud-*` units live (the one systemd dir every store uses). */
-  systemdDir?: string
+  /**
+   * The cloud task store (the `anas-cloud-*` units ARE it). The server builds it
+   * once on its resolved unit dir; a plugin registered alone keeps the default
+   * store on the same directory the old `systemdDir` default named.
+   */
+  store?: CloudTaskStore
   /** The fstab the run's source guard reads (Mounts' path; overridable for tests). */
   fstabPath?: string
   /** PVE storage.cfg for the consistency derivation (env/default when absent). */
@@ -287,11 +267,11 @@ export interface CloudRouteOptions {
 export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptions) {
   const { executor, jobQueue, paths, mdadmConfPath } = opts
   const available = opts.rcloneAvailable ?? rcloneIsInstalled
-  const systemdDir = opts.systemdDir ?? DEFAULT_SYSTEMD_DIR
+  const store = opts.store ?? cloudTasks(DEFAULT_SYSTEMD_DIR)
   const fstabPath = opts.fstabPath ?? fstabFile.configuredPath()
   // The real store answers the remotes DELETE refusal now that it exists
   // (rclone.1 shipped the hook against an empty store).
-  const referencingTasks = opts.referencingTasks ?? (name => tasksReferencingRemote(systemdDir, name))
+  const referencingTasks = opts.referencingTasks ?? (name => store.tasksReferencingRemote(name))
   const confirmStore = opts.confirmStore ?? new ConfirmStore()
 
   /**
@@ -1036,12 +1016,21 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
   // and the grid that fronts the whole feature must say the install sentence
   // rather than render an empty list as though nothing were configured.
   server.get('/cloud/tasks', async (request, reply) => {
-    const data = await guard503(reply, async () => {
+    const read = await guard503(reply, async () => {
       await requireRclone()
-      const tasks = await readAllTasks(systemdDir)
-      return Promise.all(
-        tasks.map(async (task): Promise<CloudSyncTaskView> => {
-          const st = await deriveTaskStatus(executor, task)
+      // own.13 change 5: the grid keeps listing the tasks it CAN read and the
+      // reply names those units too, as the backup grid's does. own.13 fold:
+      // the store is read ONCE; the rows come from its `items`, the unreadable
+      // note from its `unreadable`, and its skip line is written once here. A
+      // directory that could not be listed is a 503 with the list's sentence —
+      // a read that could not see never says "there are none".
+      const list = await store.list()
+      if (list.code === 'unlistable')
+        throw new TaskUnitUnreadableError(list.reason)
+      store.warnSkippedUnits(list.unreadable)
+      const data = await Promise.all(
+        list.items.map(async (task): Promise<CloudSyncTaskView> => {
+          const st = await store.deriveTaskStatus(executor, task)
           // rclone.3 human-pass finding 2: while the run actually executes,
           // the running DIRECT job's rclone stats text rides on the row — the
           // run outliving the Run-Now supervisor's ceiling keeps reading as
@@ -1054,15 +1043,16 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
             lastRunAt: st.lastRunAt,
             nextRunAt: st.nextRunAt,
             overdue: st.overdue,
-            ...(st.runActive ? runningDirectJobFields(jobQueue, task.name) : {}),
+            ...(st.runActive ? store.runningDirectJobFields(jobQueue, task.name) : {}),
             ...(st.lastRunNote ? { lastRunNote: st.lastRunNote } : {}),
           }
         }),
       )
+      return { data, unreadable: list.unreadable }
     })
-    if (data === undefined)
+    if (read === undefined)
       return undefined
-    return { data }
+    return { data: read.data, ...(read.unreadable.length ? { unreadableTasks: unreadableUnitRows(read.unreadable) } : {}) }
   })
 
   // --- The cloud-task guard specs (story cr.41, WAVE3-DESIGN §3.3 Unit-store
@@ -1077,7 +1067,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
 
   const cloudTaskView = (name: string): ObjectView<UnitTaskObject<CloudSyncTask>> => ({
     what: `Cloud sync task '${name}'`,
-    read: () => readUnitTaskObject(readTask, readUnitTexts, systemdDir, name),
+    read: () => store.readUnitTaskObject(name),
     id: async o => ({ task: o.task.name }),
     notFound: () => ({ status: 404, code: 'NOT_FOUND', message: `Cloud sync task '${name}' not found` }),
     unbound: () => `Could not read cloud sync task '${name}' — refusing`,
@@ -1092,7 +1082,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
    */
   async function cloudTaskActiveRunGate(name: string): Promise<Refusal | null> {
     try {
-      const inFlight = await taskRunInFlight(jobQueue, 'cloud.task.run', executor, CLOUD_UNIT_KIND, name)
+      const inFlight = await store.taskRunInFlight(jobQueue, executor, name)
       return inFlight.job || inFlight.unit ? activeRunDeleteRefusal(`Cloud sync task '${name}'`, inFlight) : null
     }
     catch {
@@ -1111,13 +1101,13 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
       operation: 'cloud.task.create',
       object: {
         what: `Cloud sync task '${name}'`,
-        read: async () => ({ existing: await readTaskChecked(systemdDir, name) }),
+        read: async () => ({ existing: await store.readTaskChecked(name) }),
         id: async () => ({ task: name }),
         unbound: () => `Could not read cloud sync tasks — refusing`,
       },
       gates: [async (o) => {
         if (o.existing.state === 'unreadable')
-          return unreadableTaskUnitRefusal(CLOUD_UNIT_KIND, name, o.existing)
+          return store.unreadableTaskUnitRefusal(name, o.existing)
         return o.existing.state === 'task'
           ? { status: 409, code: 'CONFLICT', message: `Cloud sync task '${name}' already exists` }
           : null
@@ -1148,7 +1138,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
       // read answers 503 naming the file, never a 404 saying it is not there.
       object: {
         what: `Cloud sync task '${name}'`,
-        read: () => readUnitStoreEntry(readUnitTexts, systemdDir, name),
+        read: () => store.readUnitStoreEntry(name),
         id: async () => ({ task: name }),
         notFound: () => ({ status: 404, code: 'NOT_FOUND', message: `Cloud sync task '${name}' not found` }),
         unbound: () => `Could not read cloud sync task '${name}' — refusing`,
@@ -1185,7 +1175,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
       'cloud.task.create',
       { ...identity, params: { task: task.name, remote: task.remote } },
       guarded(spec, pre, async () => {
-        await writeTaskUnits(executor, systemdDir, task)
+        await store.writeTaskUnits(executor, task)
         return { created: task.name }
       }),
       { locks: pre.locks },
@@ -1230,7 +1220,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
         reply.code(400)
         return { error: { code: 'VALIDATION_ERROR', message: `Invalid preview request: name — ${zodIssue(nameParsed.error)}` } }
       }
-      const stored = await readTask(systemdDir, nameParsed.data)
+      const stored = await store.readTask(nameParsed.data)
       if (!stored) {
         reply.code(404)
         return { error: { code: 'NOT_FOUND', message: `Cloud sync task '${nameParsed.data}' not found` } }
@@ -1308,16 +1298,16 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
     if (name === null)
       return reply
 
-    const task = await readTask(systemdDir, name)
+    const task = await store.readTask(name)
     if (!task) {
       reply.code(404)
       return { error: { code: 'NOT_FOUND', message: `Cloud sync task '${name}' not found` } }
     }
 
     const [st, units, journal, view] = await Promise.all([
-      deriveTaskStatus(executor, task),
-      readUnitTexts(systemdDir, name),
-      readRecentJournal(executor, name),
+      store.deriveTaskStatus(executor, task),
+      store.readUnitTexts(name),
+      store.readRecentJournal(executor, name),
       // The DERIVED consistency and what a snapshot will NOT contain, from the
       // same reads the run makes — on the source's REAL path (cr3 CLOUD-M4:
       // the source guard's bounded `realpath -e`), printed with the configured
@@ -1336,7 +1326,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
         lastRunAt: st.lastRunAt,
         nextRunAt: st.nextRunAt,
         overdue: st.overdue,
-        ...(st.runActive ? runningDirectJobFields(jobQueue, name) : {}),
+        ...(st.runActive ? store.runningDirectJobFields(jobQueue, name) : {}),
         ...(st.lastRunNote ? { lastRunNote: st.lastRunNote } : {}),
       },
       ...(consistency ? { consistency } : {}),
@@ -1402,7 +1392,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
       'cloud.task.update',
       { ...identity, params: { task: name, remote: task.remote } },
       guarded(spec, pre, async () => {
-        await writeTaskUnits(executor, systemdDir, task)
+        await store.writeTaskUnits(executor, task)
         return { updated: name }
       }),
       { locks: pre.locks },
@@ -1434,7 +1424,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
       'cloud.task.remove',
       { ...identity, params: { task: name } },
       guarded(spec, pre, async () => {
-        await removeTaskUnits(executor, systemdDir, name)
+        await store.removeTaskUnits(executor, name)
         return { removed: name }
       }),
       { locks: pre.locks },
@@ -1474,10 +1464,17 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
     if (direct && identity.user !== TASK_RUNNER_USER)
       return sendRefusal(reply, directFromClientRefusal(`Cloud sync task '${name}'`))
 
-    if (!(await taskFileExists(systemdDir, name))) {
+    // own.13 2a (C4): Run-Now reads the task as the edit door does. Absent
+    // still answers 404; a unit that is present and cannot be read, does not
+    // parse or names another task answers the edit door's 503 naming the file
+    // (TaskUnitUnreadableError), so a task ANAS cannot read never starts.
+    const read = await store.readTaskChecked(name)
+    if (read.state === 'absent') {
       reply.code(404)
       return { error: { code: 'NOT_FOUND', message: `Cloud sync task '${name}' not found` } }
     }
+    if (read.state === 'unreadable')
+      throw new TaskUnitUnreadableError(store.unreadableTaskUnitMessage(name, read))
 
     // rclone.3 human-pass finding 1: a run already in flight refuses the door
     // with the run named — the supervising job a second click would submit
@@ -1486,13 +1483,13 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
     // gate is for the USER who can see the row. When the task's direct run is
     // executing, its live progress quotes in the sentence.
     if (!direct) {
-      const run = await readRunActive(executor, name)
+      const run = await store.readRunActive(executor, name)
       if (run.active) {
         reply.code(409)
         return {
           error: {
             code: 'CONFLICT',
-            message: runningRunConflictMessage(name, run, runningDirectJobProgress(jobQueue, name)),
+            message: store.runningRunConflictMessage(name, run, store.runningDirectJobProgress(jobQueue, name)),
           },
         }
       }
@@ -1510,7 +1507,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
     // body reads it again and — cr.56 (review M2) — recomputes the claims from
     // ITS read and refuses STATE_CHANGED when it needs one the job does not
     // hold (the source edited onto another filesystem while the run waited).
-    const sourceTask = direct ? await readTask(systemdDir, name) : null
+    const sourceTask = direct ? await store.readTask(name) : null
     const source = sourceTask
       ? await pathSourceClaims(executor, [sourceTask.source], readAhrTopology, mdadmConfPath)
       : { claims: [], unlocked: [], unread: [], resolved: new Map() }
@@ -1525,7 +1522,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
       async (updateProgress, ctx) => {
         if (!direct) {
           // The manual/UI path: run through the task's own unit and supervise it.
-          return superviseRun(executor, name, { onProgress: updateProgress })
+          return store.superviseRun(executor, name, { onProgress: updateProgress })
         }
         const unlocked = unlockedSourcesLine(source.unlocked)
         if (unlocked)
@@ -1541,7 +1538,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
         // pre-flight boundary, not after it — the guard, the transient
         // snapshot and the exec each get one (the service takes them through
         // `checkCancel`; `assertRunNotCancelled` is the one shared check).
-        const task = await readTask(systemdDir, name)
+        const task = await store.readTask(name)
         if (!task)
           throw new Error(`Cloud sync task '${name}' not found`)
 
@@ -1555,7 +1552,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
           // OnCalendar cannot say "every other week", so an off-week SCHEDULED
           // fire stops here as a first-class, visible skip. A Run Now is never
           // gated (explicit intent), and a skip NEVER notifies.
-          const gate = await gateRun(executor, task)
+          const gate = await store.gateRun(executor, task)
           if (!gate.run) {
             updateProgress(`cloud sync task '${name}': ${gate.detail}`)
             return { status: BACKUP_SKIPPED_OFF_WEEK, reason: gate.detail }
@@ -1655,10 +1652,10 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
    */
   function logCancelledRun(name: string): null {
     server.log.info(`cloud sync task '${name}' cancelled — no notification sent`)
-    void clearCancelledRunFailedState(executor, name)
+    void store.clearCancelledRunFailedState(executor, name)
       .then((reset) => {
         if (reset)
-          server.log.info(`cloud sync task '${name}': ${serviceUnitName(name)} left systemd's failed list after its cancelled run`)
+          server.log.info(`cloud sync task '${name}': ${store.serviceUnitName(name)} left systemd's failed list after its cancelled run`)
       })
       .catch(() => undefined)
     return null

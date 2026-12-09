@@ -13,8 +13,11 @@ import { zfsSnapshotDetailArgs } from '../../parsers/zfs-list.js'
 import { createServer } from '../../server.js'
 import { DiskIdentityCache } from '../../services/disk-identity-cache.js'
 import { replicationHoldTag } from '../../services/replication-holds.js'
-import { buildReplicationWarnings, deriveTaskStatus, renderServiceUnit, serviceUnitName, timerUnitName } from '../../services/replication-units.js'
+import { buildReplicationWarnings, renderServiceUnit, replicationTasks, serviceUnitName, timerUnitName } from '../../services/replication-units.js'
 import { dashboardRoutes } from '../dashboard.js'
+
+/** A unit directory that does not exist: the status reads stay unbounded */
+const NO_DIR = '/nonexistent/anas-repl-drift'
 
 /**
  * repl.drift, the READ side: the task row carries the target's state
@@ -79,7 +82,7 @@ function world(drift: ExecResult | null, opts: { targetSnaps?: { name: string, t
 describe('repl.drift — the task status row', () => {
   it('clean: the state is carried, no sentence, and the read sent no notification', async () => {
     const m = world(ok('written@s1\t0\t-\nreadonly\ton\tlocal\n'))
-    const st = await deriveTaskStatus(m, makeTask())
+    const st = await replicationTasks(NO_DIR).deriveStatus(m, makeTask())
     assert.deepEqual(st.targetDrift, { state: 'clean', dataset: TGT, base: 's1', writtenBytes: 0, readonly: 'on' })
     assert.equal(st.snapshotsBehind, 1, 'the lag is unchanged')
     assert.deepEqual(m.calls.filter(c => c.command === PERL), [])
@@ -87,7 +90,7 @@ describe('repl.drift — the task status row', () => {
 
   it('modified (the captured atime read, 12288): the sentence, the holds read, no notification', async () => {
     const m = world(ok('written@s1\t12288\t-\nreadonly\toff\tlocal\n'))
-    const st = await deriveTaskStatus(m, makeTask())
+    const st = await replicationTasks(NO_DIR).deriveStatus(m, makeTask())
     assert.equal(st.targetDrift?.state, 'modified')
     assert.equal(st.targetDrift?.writtenBytes, 12288)
     assert.match(st.targetDrift?.message ?? '', /^Target 'backup\/media' has been changed since '@s1': 12\.00 KiB written with no new snapshot/)
@@ -96,28 +99,28 @@ describe('repl.drift — the task status row', () => {
   })
 
   it('exposed: nothing changed, not read-only', async () => {
-    const st = await deriveTaskStatus(world(ok('written@s1\t0\t-\nreadonly\toff\tlocal\n')), makeTask())
+    const st = await replicationTasks(NO_DIR).deriveStatus(world(ok('written@s1\t0\t-\nreadonly\toff\tlocal\n')), makeTask())
     assert.equal(st.targetDrift?.state, 'exposed')
     assert.match(st.targetDrift?.message ?? '', /^Target 'backup\/media' is not read-only \(readonly=off, local\)/)
   })
 
   it('a read that failed is unknown, never clean', async () => {
-    const st = await deriveTaskStatus(world({ stdout: '', stderr: 'cannot open \'backup/media\': I/O error', exitCode: 1 }), makeTask())
+    const st = await replicationTasks(NO_DIR).deriveStatus(world({ stdout: '', stderr: 'cannot open \'backup/media\': I/O error', exitCode: 1 }), makeTask())
     assert.equal(st.targetDrift?.state, 'unknown')
     assert.equal(st.targetDrift?.message, 'Could not check whether target \'backup/media\' was changed since \'@s1\': cannot open \'backup/media\': I/O error')
   })
 
   it('no target yet, or nothing in common: no drift field (those have their own states)', async () => {
-    const none = await deriveTaskStatus(world(null, { targetSnaps: [] }), makeTask())
+    const none = await replicationTasks(NO_DIR).deriveStatus(world(null, { targetSnaps: [] }), makeTask())
     assert.equal(none.targetDrift, undefined)
-    const stray = await deriveTaskStatus(world(null, { targetSnaps: [{ name: 'stray', txg: 1 }] }), makeTask())
+    const stray = await replicationTasks(NO_DIR).deriveStatus(world(null, { targetSnaps: [{ name: 'stray', txg: 1 }] }), makeTask())
     assert.equal(stray.targetDrift, undefined)
   })
 
   it('a remote target: the names newest first from the resolver, the read through the runner (the task list\'s ssh)', async () => {
     const m = world(null)
     const seen: string[][] = []
-    const st = await deriveTaskStatus(m, makeTask({ target: { pool: 'backup', dataset: 'media', location: { kind: 'remote', name: 'nas1' } } }), async () => ['s1'], async (_t, args) => {
+    const st = await replicationTasks(NO_DIR).deriveStatus(m, makeTask({ target: { pool: 'backup', dataset: 'media', location: { kind: 'remote', name: 'nas1' } } }), async () => ['s1'], async (_t, args) => {
       seen.push(args)
       return ok(args[0] === 'get' ? 'written@s1\t0\t-\nreadonly\toff\tlocal\n' : '')
     })
@@ -127,7 +130,7 @@ describe('repl.drift — the task status row', () => {
   })
 
   it('a resolver that gives no order (a Set) leaves the field absent rather than guessing', async () => {
-    const st = await deriveTaskStatus(world(null), makeTask({ target: { pool: 'backup', dataset: 'media', location: { kind: 'remote', name: 'nas1' } } }), async () => new Set(['s1']))
+    const st = await replicationTasks(NO_DIR).deriveStatus(world(null), makeTask({ target: { pool: 'backup', dataset: 'media', location: { kind: 'remote', name: 'nas1' } } }), async () => new Set(['s1']))
     assert.equal(st.targetDrift, undefined)
     assert.equal(st.snapshotsBehind, 1)
   })

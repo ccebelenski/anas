@@ -2690,6 +2690,14 @@
         }
     }
 
+    // own.13 change 5: the task units the daemon could not read or parse
+    // (`unreadableTasks`) above the grid, or hidden when there are none. Filled
+    // on every list load and cleared when the read fails, so a stale note never
+    // outlives the rows it described. The builder is shared (00-core.js).
+    function showUnreadableTasks(view, list) {
+        ANAS.showUnreadableNote(view, 'cloudUnreadableNote', list, t('Cloud sync tasks'));
+    }
+
     // `quiet` skips the loading mask — the timed poll refreshes in place.
     // `selName` (optional) selects that row after the load — the create's
     // "the new row selected" contract.
@@ -2729,6 +2737,7 @@
             var unavail = view ? view.down('#cloudTasksUnavailable') : null;
             if (unavail) { unavail.setHidden(true); }
             setLoadError(view ? view.down('#cloudTasksLoadError') : null, null);
+            showUnreadableTasks(view, res && res.unreadableTasks);
             try { grid.setHidden(false); } catch (eG) { /* non-fatal */ }
             // The run-error tooltips live on the STORE, which survives a
             // loadData — a reload must not forget what this user watched fail.
@@ -2784,6 +2793,7 @@
             // first load used to read as "No cloud sync tasks defined".
             if (err && err.status === 503) {
                 setLoadError(view ? view.down('#cloudTasksLoadError') : null, null);
+                showUnreadableTasks(view, []);
                 var unavail = view ? view.down('#cloudTasksUnavailable') : null;
                 if (unavail) {
                     unavail.setHidden(false);
@@ -2798,6 +2808,7 @@
             }
             setLoadError(view ? view.down('#cloudTasksLoadError') : null,
                 loadFailedHtml(t('cloud sync tasks'), ANAS.errText(err), gridHasRows(grid)));
+            showUnreadableTasks(view, []);
             ANAS.warn('cloud tasks load failed: ' + ANAS.errText(err));
         });
     }
@@ -5092,6 +5103,18 @@
                     hidden: true,
                 },
                 {
+                    // own.13 change 5: the task units the daemon could not
+                    // read or parse (`unreadableTasks`), listed by name with
+                    // the reason: not rows, so no action can reach them, and
+                    // never gone from the view. Shown only while there are some.
+                    xtype: 'component',
+                    itemId: 'cloudUnreadableNote',
+                    cls: 'anas-cloud-unreadable-note',
+                    hidden: true,
+                    padding: '4 8',
+                    html: '',
+                },
+                {
                     xtype: 'gridpanel',
                     itemId: 'cloudTasksGrid',
                     cls: 'anas-grid-cloud-tasks',
@@ -5209,6 +5232,10 @@
         runViewerBody: runViewerBody,
         // The grid's Last run cell, exposed for the pill harness (lastrun-pill.harness.mjs).
         renderLastRun: renderLastRun,
+        // own.13 change 5: the unreadable-unit note's entry point, exposed for
+        // cr3-followup.harness.mjs (a reply with rows shows the note; without,
+        // it hides).
+        showUnreadableTasks: showUnreadableTasks,
         // rclone.6 review batch B: `normalizeOAuthToken` is exported so the
         // dialog-contracts harness can run the shared test-vector file
         // (`packages/shared/test-vectors/oauth-token-normalisation.json`)

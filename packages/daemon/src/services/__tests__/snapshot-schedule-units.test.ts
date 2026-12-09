@@ -1,6 +1,6 @@
 import type { SnapshotCadence, SnapshotFireShape, SnapshotSchedule } from '@anas/shared'
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
@@ -12,17 +12,11 @@ import {
   deriveScheduleDetail,
   deriveScheduleStatus,
   parseServiceUnit,
-  readAllSchedules,
-  readSchedule,
-  readScheduleList,
-  removeScheduleUnits,
   renderServiceUnit,
   renderTimerUnit,
-  scheduleFileExists,
   serviceUnitName,
-  snapshotStampPath,
+  snapshotSchedules,
   timerUnitName,
-  writeScheduleUnits,
 } from '../snapshot-schedule-units.js'
 import { withStampDir } from './stamp-dir.js'
 
@@ -301,12 +295,12 @@ describe('snapshot schedule units — CRUD lifecycle (temp dir + mocked systemct
     await rm(dir, { recursive: true, force: true })
   })
 
-  it('writeScheduleUnits writes both files, reloads, enables the timer', async () => {
+  it('store.writeTaskUnits writes both files, reloads, enables the timer', async () => {
     const schedule = makeSchedule({ enabled: true })
-    await writeScheduleUnits(mock, dir, schedule)
+    await snapshotSchedules(dir).writeTaskUnits(mock, schedule)
     const files = (await readdir(dir)).sort()
     assert.deepEqual(files, [serviceUnitName(schedule.id), timerUnitName(schedule.id)].sort())
-    assert.deepEqual(await readSchedule(dir, schedule.id), schedule)
+    assert.deepEqual(await snapshotSchedules(dir).readTask(schedule.id), schedule)
     const cmds = mock.calls.map(c => c.args.join(' '))
     assert.ok(cmds.includes('daemon-reload'))
     assert.ok(cmds.includes(`enable --now ${timerUnitName(schedule.id)}`))
@@ -318,7 +312,7 @@ describe('snapshot schedule units — CRUD lifecycle (temp dir + mocked systemct
   // elapse, while a RESTART would fire a past-due time at once. Pinned on argv.
   it('snaptime.1: an edit of `time` on an enabled schedule reloads and enables — never restarts or stops', async () => {
     const edited = makeSchedule({ cadence: 'daily', time: '01:30' })
-    await writeScheduleUnits(mock, dir, edited)
+    await snapshotSchedules(dir).writeTaskUnits(mock, edited)
     assert.deepEqual(mock.calls.map(c => c.args.join(' ')), [
       'daemon-reload',
       `enable --now ${timerUnitName(edited.id)}`,
@@ -327,36 +321,61 @@ describe('snapshot schedule units — CRUD lifecycle (temp dir + mocked systemct
     assert.match(await readFile(join(dir, timerUnitName(edited.id)), 'utf-8'), /OnCalendar=\*-\*-\* 01:30:00/)
   })
 
-  it('writeScheduleUnits with enabled=false disables the timer', async () => {
-    await writeScheduleUnits(mock, dir, makeSchedule({ enabled: false }))
+  it('store.writeTaskUnits with enabled=false disables the timer', async () => {
+    await snapshotSchedules(dir).writeTaskUnits(mock, makeSchedule({ enabled: false }))
     const cmds = mock.calls.map(c => c.args.join(' '))
     assert.ok(cmds.includes(`disable --now ${timerUnitName('nightly-tank-media')}`))
     assert.ok(!cmds.some(c => c.startsWith('enable ')))
   })
 
-  it('removeScheduleUnits deletes both files, the stamp, resets failed; leaves others', async () => {
+  it('store.removeTaskUnits deletes both files, the stamp, resets failed; leaves others', async () => {
     // SCHEDULES-GT-17 (review D2): the store renders `Persistent=true`, so a
     // leftover stamp makes the schedule's re-creation fire at once — the stamp
     // and the failed-state ghost go down with the units, exactly like the task
     // stores' removal.
     await withStampDir(async (stampDir) => {
-      await writeScheduleUnits(mock, dir, makeSchedule())
+      await snapshotSchedules(dir).writeTaskUnits(mock, makeSchedule())
       await writeFile(join(stampDir, `stamp-${timerUnitName('nightly-tank-media')}`), '')
       // Another schedule's stamp — one removal must not reach past its own id.
       await writeFile(join(stampDir, 'stamp-anas-snap-other.timer'), '')
       await writeFile(join(dir, 'keep.txt'), 'x')
-      assert.equal(await scheduleFileExists(dir, 'nightly-tank-media'), true)
-      await removeScheduleUnits(mock, dir, 'nightly-tank-media')
+      assert.equal((await snapshotSchedules(dir).readTaskChecked('nightly-tank-media')).state, 'task')
+      await snapshotSchedules(dir).removeTaskUnits(mock, 'nightly-tank-media')
       assert.deepEqual(await readdir(dir), ['keep.txt'])
       assert.deepEqual(await readdir(stampDir), ['stamp-anas-snap-other.timer'])
-      assert.equal(snapshotStampPath('nightly-tank-media'), `${stampDir}/stamp-${timerUnitName('nightly-tank-media')}`)
       const cmds = mock.calls.map(c => c.args.join(' '))
       assert.ok(cmds.includes(`disable --now ${timerUnitName('nightly-tank-media')}`))
       // ONE unit per reset-failed call (review R2) — service, then timer.
       assert.ok(cmds.includes(`reset-failed ${serviceUnitName('nightly-tank-media')}`))
       assert.ok(cmds.includes(`reset-failed ${timerUnitName('nightly-tank-media')}`))
       assert.ok(cmds.includes('daemon-reload'))
-      assert.equal(await scheduleFileExists(dir, 'nightly-tank-media'), false)
+      assert.deepEqual(await snapshotSchedules(dir).readTaskChecked('nightly-tank-media'), { state: 'absent' })
+    })
+  })
+
+  // A delete that could not unlink a unit file used to answer `removed` while
+  // the artifact stood (review probe 2b). ANAS never reports removed what is
+  // still there: the job fails, names the path, and still does the
+  // reset-failed/daemon-reload bookkeeping it did before.
+  it('store.removeTaskUnits FAILS and names the file when a directory stands at the service path', async () => {
+    await withStampDir(async () => {
+      const store = snapshotSchedules(dir)
+      await store.writeTaskUnits(mock, makeSchedule())
+      const servicePath = join(dir, serviceUnitName('nightly-tank-media'))
+      await rm(servicePath)
+      await mkdir(servicePath)
+      const exec = new MockExecutor()
+      exec.addFixture({ command: SYSTEMCTL, result: { stdout: '', stderr: '', exitCode: 0 } })
+
+      await assert.rejects(
+        store.removeTaskUnits(exec, 'nightly-tank-media'),
+        /ANAS could not remove .*anas-snap-nightly-tank-media\.service \(EISDIR\)\. Remove it by hand to finish deleting the schedule\./,
+      )
+      assert.equal((await stat(servicePath)).isDirectory(), true, 'the directory is still there')
+      const cmds = exec.calls.map(c => c.args.join(' '))
+      assert.ok(cmds.includes('reset-failed anas-snap-nightly-tank-media.service'))
+      assert.ok(cmds.includes('reset-failed anas-snap-nightly-tank-media.timer'))
+      assert.ok(cmds.includes('daemon-reload'))
     })
   })
 
@@ -369,7 +388,7 @@ describe('snapshot schedule units — CRUD lifecycle (temp dir + mocked systemct
     const evil = makeSchedule({ name: 'x\n[Service]\nExecStartPre=/bin/touch /root/pwned' })
     assert.throws(() => renderServiceUnit(evil), /control characters/)
     assert.throws(() => renderTimerUnit(evil), /control characters/)
-    await assert.rejects(() => writeScheduleUnits(mock, dir, evil), /control characters/)
+    await assert.rejects(() => snapshotSchedules(dir).writeTaskUnits(mock, evil), /control characters/)
     assert.deepEqual(await readdir(dir), [])
     // Not one systemctl call either — the refusal precedes every side effect.
     assert.deepEqual(mock.calls, [])
@@ -392,35 +411,36 @@ describe('snapshot schedule units — CRUD lifecycle (temp dir + mocked systemct
     const evil = makeSchedule({ cadence: 'bogus' as SnapshotCadence })
     assert.doesNotThrow(() => renderServiceUnit(evil))
     assert.throws(() => renderTimerUnit(evil), /Unknown snapshot cadence/)
-    await assert.rejects(() => writeScheduleUnits(mock, dir, evil), /Unknown snapshot cadence/)
+    await assert.rejects(() => snapshotSchedules(dir).writeTaskUnits(mock, evil), /Unknown snapshot cadence/)
     assert.deepEqual(await readdir(dir), [])
     assert.deepEqual(mock.calls, [])
   })
 
-  it('readAllSchedules parses valid units and skips invalid ones (fail-open)', async () => {
-    await writeScheduleUnits(mock, dir, makeSchedule({ id: 'one' }))
-    await writeScheduleUnits(mock, dir, makeSchedule({ id: 'two' }))
+  it('store.readAllTasks parses valid units and skips invalid ones (fail-open)', async () => {
+    await snapshotSchedules(dir).writeTaskUnits(mock, makeSchedule({ id: 'one' }))
+    await snapshotSchedules(dir).writeTaskUnits(mock, makeSchedule({ id: 'two' }))
     await writeFile(join(dir, serviceUnitName('broken')), '[Unit]\nDescription=broken\n')
-    const ids = (await readAllSchedules(dir)).map(s => s.id).sort()
+    const ids = (await snapshotSchedules(dir).readAllTasks()).map(s => s.id).sort()
     assert.deepEqual(ids, ['one', 'two'])
   })
 
-  it('readAllSchedules on a missing dir yields [] (fail-open)', async () => {
-    assert.deepEqual(await readAllSchedules(join(dir, 'does-not-exist')), [])
+  it('store.readAllTasks on a missing dir yields [] (fail-open)', async () => {
+    assert.deepEqual(await snapshotSchedules(join(dir, 'does-not-exist')).readAllTasks(), [])
   })
 
-  it('readScheduleList says whether the list is COMPLETE (snapprune.1 review)', async () => {
-    await writeScheduleUnits(mock, dir, makeSchedule({ id: 'one' }))
-    const whole = await readScheduleList(dir)
+  it('store.readScheduleList says whether the list is COMPLETE (snapprune.1 review)', async () => {
+    await snapshotSchedules(dir).writeTaskUnits(mock, makeSchedule({ id: 'one' }))
+    const whole = await snapshotSchedules(dir).readScheduleList()
     assert.equal(whole.complete, true)
     assert.deepEqual(whole.schedules.map(s => s.id), ['one'])
     // An unparseable unit: the valid ones are kept, the list is not whole.
     await writeFile(join(dir, serviceUnitName('broken')), '[Unit]\nDescription=broken\n')
-    const partial = await readScheduleList(dir)
+    const partial = await snapshotSchedules(dir).readScheduleList()
     assert.equal(partial.complete, false)
     assert.deepEqual(partial.schedules.map(s => s.id), ['one'])
-    // An unlistable dir is not an empty store.
-    assert.deepEqual(await readScheduleList(join(dir, 'does-not-exist')), { schedules: [], complete: false, unparseable: [] })
+    // An unlistable dir — a missing one included (own.13 2a) — is not an
+    // empty, complete store.
+    assert.deepEqual(await snapshotSchedules(join(dir, 'does-not-exist')).readScheduleList(), { schedules: [], complete: false, unparseable: [] })
   })
 
   // cr.51r (review possible 1): the C1 proof's poisoned unit — written by a
@@ -428,7 +448,7 @@ describe('snapshot schedule units — CRUD lifecycle (temp dir + mocked systemct
   // INVISIBLE: the list 404'd it, only a stderr line said so, and its timer
   // kept firing ExecStartPre as root. It must now be collected and named.
   it('cr.51r: the poisoned unit from the C1 proof is surfaced, not silently skipped', async () => {
-    await writeScheduleUnits(mock, dir, makeSchedule({ id: 'one' }))
+    await snapshotSchedules(dir).writeTaskUnits(mock, makeSchedule({ id: 'one' }))
     const evil = makeSchedule({ id: 'evil', name: 'x\n[Service]\nExecStartPre=/bin/touch /root/pwned' })
     // Byte-for-byte what the vulnerable build's renderServiceUnit produced
     // (the cr.51 review probe, cr51-probe.test.ts Q2-migration): the raw
@@ -447,7 +467,7 @@ describe('snapshot schedule units — CRUD lifecycle (temp dir + mocked systemct
       '',
     ].join('\n')
     await writeFile(join(dir, serviceUnitName('evil')), svc)
-    const read = await readScheduleList(dir)
+    const read = await snapshotSchedules(dir).readScheduleList()
     assert.deepEqual(read.schedules.map(s => s.id), ['one'])
     assert.equal(read.complete, false)
     assert.deepEqual(read.unparseable, [{ file: 'anas-snap-evil.service', reason: 'its X-ANAS-Schedule JSON does not parse or validate' }])
@@ -465,16 +485,221 @@ describe('snapshot schedule units — CRUD lifecycle (temp dir + mocked systemct
     // list nor a delete-by-id can be trusted to own this unit, so it is not
     // adopted — it is named.
     await writeFile(join(dir, serviceUnitName('mismatch')), `# X-ANAS-Schedule=${JSON.stringify(makeSchedule({ id: 'other' }))}\n`)
-    const read = await readScheduleList(dir)
+    const read = await snapshotSchedules(dir).readScheduleList()
     assert.deepEqual(read.schedules, [])
     assert.equal(read.complete, false)
     const byFile = new Map(read.unparseable.map(u => [u.file, u.reason]))
     assert.equal(byFile.get('anas-snap-nomarker.service'), 'no X-ANAS-Schedule marker')
     assert.equal(byFile.get('anas-snap-mismatch.service'), 'its X-ANAS-Schedule id \'other\' does not match the file name')
   })
+
+  // own.13 1b: the list told these states apart with its own sentences; the
+  // single read must say the same words over the same states, so a door that
+  // maps the store's precision back to today's answer still has a sentence.
+  it('the single read names absent, no-marker, invalid JSON and an id mismatch with the list\'s sentences', async () => {
+    await snapshotSchedules(dir).writeTaskUnits(mock, makeSchedule({ id: 'one' }))
+    const store = snapshotSchedules(dir)
+    const ok = await store.readTaskChecked('one')
+    assert.equal(ok.state, 'task')
+    assert.deepEqual(await store.readTaskChecked('missing'), { state: 'absent' })
+    await writeFile(join(dir, serviceUnitName('nomarker')), '[Unit]\nDescription=broken\n')
+    const nomarker = await store.readTaskChecked('nomarker')
+    assert.equal(nomarker.state, 'unreadable')
+    assert.equal(nomarker.reason, 'no X-ANAS-Schedule marker')
+    await writeFile(join(dir, serviceUnitName('invalid')), '# X-ANAS-Schedule={not json\n')
+    const invalid = await store.readTaskChecked('invalid')
+    assert.equal(invalid.state, 'unreadable')
+    assert.equal(invalid.reason, 'its X-ANAS-Schedule JSON does not parse or validate')
+    await writeFile(join(dir, serviceUnitName('mismatch')), `# X-ANAS-Schedule=${JSON.stringify(makeSchedule({ id: 'other' }))}\n`)
+    const mismatch = await store.readTaskChecked('mismatch')
+    assert.equal(mismatch.state, 'unreadable')
+    assert.equal(mismatch.reason, 'its X-ANAS-Schedule id \'other\' does not match the file name')
+  })
+
+  // own.13 1b/2b: the schedule's journal read is the store member's, so its
+  // bound is the unit in the STORE'S directory — a store handed another dir
+  // does not see this unit and reads the journal unbounded.
+  it('the detail\'s journal read is bounded by the unit in the store\'s directory', async () => {
+    const schedule = makeSchedule({ id: 'bounded' })
+    // A unit written in place before the field (own.13 2b): its birth is its bound.
+    await writeFile(join(dir, serviceUnitName('bounded')), renderServiceUnit(schedule), 'utf-8')
+    const born = await stat(join(dir, serviceUnitName('bounded')))
+    const expectedSince = `@${Math.floor((born.birthtimeMs > 0 ? born.birthtimeMs : born.ctimeMs) / 1000)}`
+    const exec = new MockExecutor()
+    exec.addFixture({ command: '/usr/bin/journalctl', argsMatch: a => a.includes('--since'), result: { stdout: 'a journal line', stderr: '', exitCode: 0 } })
+    exec.addFixture({ command: SYSTEMCTL, result: { stdout: '', stderr: '', exitCode: 0 } })
+    const detail = await snapshotSchedules(dir).deriveDetail(exec, schedule)
+    assert.equal(detail.journal, 'a journal line')
+    const journalCall = exec.calls.find(c => c.command === '/usr/bin/journalctl')
+    assert.ok(journalCall)
+    assert.equal(journalCall.args[journalCall.args.indexOf('--since') + 1], expectedSince)
+
+    const elsewhere = new MockExecutor()
+    elsewhere.addFixture({ command: '/usr/bin/journalctl', result: { stdout: 'unbounded', stderr: '', exitCode: 0 } })
+    elsewhere.addFixture({ command: SYSTEMCTL, result: { stdout: '', stderr: '', exitCode: 0 } })
+    const other = await snapshotSchedules(join(dir, 'elsewhere')).deriveDetail(elsewhere, schedule)
+    assert.equal(other.journal, 'unbounded')
+    const otherCall = elsewhere.calls.find(c => c.command === '/usr/bin/journalctl')
+    assert.ok(otherCall)
+    assert.ok(!otherCall.args.includes('--since'), 'a unit this store cannot see does not bound the read')
+  })
+})
+
+describe('snapshot schedule units — the created instant (own.13 2b)', () => {
+  let dir: string
+  let mock: MockExecutor
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'anas-snap-created-'))
+    mock = new MockExecutor()
+    mock.addFixture({ command: SYSTEMCTL, result: { stdout: '', stderr: '', exitCode: 0 } })
+  })
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  /** The `createdAt` the unit's marked JSON carries (null when the marker has none). */
+  async function markedCreatedAt(id: string): Promise<string | null> {
+    const text = await readFile(join(dir, serviceUnitName(id)), 'utf-8')
+    const line = text.split('\n').find(l => l.includes('X-ANAS-Schedule=')) ?? ''
+    const json = line.slice(line.indexOf('X-ANAS-Schedule=') + 'X-ANAS-Schedule='.length)
+    return (JSON.parse(json) as { createdAt?: string }).createdAt ?? null
+  }
+
+  /** The `--since` of the last journal read a detail made. */
+  function journalSince(exec: MockExecutor): string {
+    const call = exec.calls.filter(c => c.command === '/usr/bin/journalctl').at(-1)
+    assert.ok(call, 'the detail read the journal')
+    return call.args[call.args.indexOf('--since') + 1]!
+  }
+
+  function detailMock(): MockExecutor {
+    const exec = new MockExecutor()
+    exec.addFixture({ command: SYSTEMCTL, result: { stdout: '', stderr: '', exitCode: 0 } })
+    exec.addFixture({ command: '/usr/bin/journalctl', argsMatch: a => a.includes('--since'), result: { stdout: '', stderr: '', exitCode: 0 } })
+    return exec
+  }
+
+  /** Answers the journal whatever its argv, so a test can inspect the bound it carried. */
+  function anyJournalMock(): MockExecutor {
+    const exec = new MockExecutor()
+    exec.addFixture({ command: SYSTEMCTL, result: { stdout: '', stderr: '', exitCode: 0 } })
+    exec.addFixture({ command: '/usr/bin/journalctl', result: { stdout: '', stderr: '', exitCode: 0 } })
+    return exec
+  }
+
+  // own.13 2b: the store writes a unit by atomic rename, so the FILE's birth
+  // moves on every save. Without the marked `createdAt`, an edit would restart
+  // the schedule's journal history — the detail's `--since` would bound every
+  // read after the edit, hiding the runs before it.
+  it('an edit keeps the created instant, so the detail\'s journal --since does not move', async () => {
+    const store = snapshotSchedules(dir)
+    const schedule = makeSchedule({ id: 'kept' })
+    await store.writeTaskUnits(mock, schedule)
+    const created = await markedCreatedAt('kept')
+    assert.ok(created, 'the first write stores the created instant')
+    assert.ok(!Number.isNaN(Date.parse(created)))
+    // The store's own field never leaks into the schedule a door reads back.
+    const first = await readFile(join(dir, serviceUnitName('kept')), 'utf-8')
+    assert.equal(Object.hasOwn(parseServiceUnit(first)!, 'createdAt'), false)
+
+    const before = detailMock()
+    await store.deriveDetail(before, schedule)
+    const firstBound = journalSince(before)
+
+    const editMock = new MockExecutor()
+    editMock.addFixture({ command: SYSTEMCTL, result: { stdout: '', stderr: '', exitCode: 0 } })
+    const edited = { ...schedule, name: 'Kept, now edited' }
+    await store.writeTaskUnits(editMock, edited)
+    assert.equal(await markedCreatedAt('kept'), created, 'the edit keeps the created instant')
+
+    const after = detailMock()
+    await store.deriveDetail(after, edited)
+    assert.equal(journalSince(after), firstBound, 'the journal --since is unchanged by the edit')
+    assert.equal(firstBound, `@${Math.floor(Date.parse(created) / 1000)}`)
+  })
+
+  // A unit the code at a8b1ae77 wrote (no `createdAt`, written IN PLACE — the
+  // file's birth IS its creation) keeps the bound it had and gains the field
+  // at its next save, equal to that birth to the second.
+  it('a unit written in place before the field keeps its bound and gains the field at its next save', async () => {
+    const schedule = makeSchedule({ id: 'legacy' })
+    await writeFile(join(dir, serviceUnitName('legacy')), renderServiceUnit(schedule), 'utf-8')
+    assert.equal(await markedCreatedAt('legacy'), null)
+    const born = await stat(join(dir, serviceUnitName('legacy')))
+    const birthMs = born.birthtimeMs > 0 ? born.birthtimeMs : born.ctimeMs
+
+    const store = snapshotSchedules(dir)
+    const before = detailMock()
+    await store.deriveDetail(before, schedule)
+    const boundBefore = journalSince(before)
+
+    const writeMock = new MockExecutor()
+    writeMock.addFixture({ command: SYSTEMCTL, result: { stdout: '', stderr: '', exitCode: 0 } })
+    await store.writeTaskUnits(writeMock, schedule)
+
+    const created = await markedCreatedAt('legacy')
+    assert.ok(created, 'the next save stores the created instant')
+    assert.equal(Math.floor(Date.parse(created) / 1000), Math.floor(birthMs / 1000), 'equal to the file\'s birth to the second')
+    const after = detailMock()
+    await store.deriveDetail(after, schedule)
+    assert.equal(journalSince(after), boundBefore, 'the bound it had is kept')
+  })
+
+  // own.13 fold: the list and the detail read a schedule's history through the
+  // SAME store bound. The status path used to fall back to a file-birth read in
+  // the module's default directory, so an edit (which moves the file's birth)
+  // bounded the grid row at the edit while the detail stayed at `createdAt`.
+  it('an edit keeps the LIST\'s journal bound equal to the DETAIL\'s', async () => {
+    const store = snapshotSchedules(dir)
+    const schedule = makeSchedule({ id: 'listed' })
+    await store.writeTaskUnits(mock, schedule)
+    const created = await markedCreatedAt('listed')
+    assert.ok(created, 'the first write stores the created instant')
+    const edited = { ...schedule, name: 'Listed, edited' }
+    await store.writeTaskUnits(mock, edited)
+
+    const listExec = anyJournalMock()
+    const listed = await store.list()
+    assert.equal(listed.code, 'ok')
+    assert.equal(listed.code === 'ok' ? listed.items.length : 0, 1, 'one schedule listed')
+    await store.collectStatuses(listExec, listed)
+    const detailExec = anyJournalMock()
+    await store.deriveDetail(detailExec, edited)
+
+    assert.equal(journalSince(listExec), journalSince(detailExec), 'the list and the detail bound at one instant')
+    assert.equal(journalSince(listExec), `@${Math.floor(Date.parse(created) / 1000)}`, 'the bound is the created instant, not the edit')
+  })
+
+  // A schedule deleted and re-created under the same id must start its history
+  // clean: the store's bound (the new createdAt) does that, and the list path
+  // must read with it — an unbounded read would show the predecessor's runs.
+  it('a deleted and re-created schedule bounds the LIST at its new created instant', async () => {
+    const store = snapshotSchedules(dir)
+    const schedule = makeSchedule({ id: 'again' })
+    await store.writeTaskUnits(mock, schedule)
+    const first = await markedCreatedAt('again')
+    assert.ok(first)
+    await rm(join(dir, serviceUnitName('again')))
+    await rm(join(dir, timerUnitName('again')))
+    await new Promise(resolve => setTimeout(resolve, 1100))
+    await store.writeTaskUnits(mock, schedule)
+    const created = await markedCreatedAt('again')
+    assert.ok(created)
+    assert.notEqual(Math.floor(Date.parse(created) / 1000), Math.floor(Date.parse(first) / 1000), 'a later second')
+
+    const listExec = anyJournalMock()
+    const listed = await store.list()
+    assert.equal(listed.code, 'ok')
+    await store.collectStatuses(listExec, listed)
+    assert.equal(journalSince(listExec), `@${Math.floor(Date.parse(created) / 1000)}`, 'bounded at the re-created instant, never unbounded')
+  })
 })
 
 describe('snapshot schedule units — status derivation + dashboard warnings', () => {
+  /** A store on a directory that does not exist: its journal read is unbounded, as these fixtures expect. */
+  const noDirStore = snapshotSchedules(join(tmpdir(), 'anas-no-such-unit-dir'))
+
   function statusMock(opts: { active?: string, result?: string, exitTs?: string, nextTs?: string, journal?: string, lastTrigger?: string }): MockExecutor {
     const mock = new MockExecutor()
     mock.addFixture({
@@ -500,17 +725,17 @@ describe('snapshot schedule units — status derivation + dashboard warnings', (
   // taskstatus.1 wiring — the precedence is proven in unit-run-status.test.ts.
   it('after a reboot the runner\'s journal line answers, and no default exit code is shown', async () => {
     const journal = '2026-10-05T02:00:04+0000 pve anas-snap-nightly-tank-media[904]: {"schedule":"nightly-tank-media","result":{"schedule":"nightly-tank-media","taken":"anas-daily-20261005T020000Z","pruned":[],"skippedHeld":[]}}'
-    const st = await deriveScheduleStatus(statusMock({ result: 'success', exitTs: '', journal }), makeSchedule({ enabled: true }))
+    const st = await deriveScheduleStatus(noDirStore, statusMock({ result: 'success', exitTs: '', journal }), makeSchedule({ enabled: true }))
     assert.equal(st.lastRunResult, 'success')
     assert.equal(st.lastRunAt, '2026-10-05T02:00:04.000Z')
-    const detail = await deriveScheduleDetail(statusMock({ result: 'success', exitTs: '', journal }), join(tmpdir(), 'anas-no-such-unit-dir'), makeSchedule({ enabled: true }))
+    const detail = await deriveScheduleDetail(snapshotSchedules(join(tmpdir(), 'anas-no-such-unit-dir')), statusMock({ result: 'success', exitTs: '', journal }), makeSchedule({ enabled: true }))
     assert.equal(detail.lastRunResult, 'success')
     assert.equal(detail.lastRunExitCode, null)
     assert.equal(detail.journal, journal)
   })
 
   it('after a reboot with only the timer stamp left → unknown with the note', async () => {
-    const st = await deriveScheduleStatus(statusMock({ result: 'success', exitTs: '', journal: '', lastTrigger: 'Mon 2026-10-05 02:00:00 UTC' }), makeSchedule({ enabled: true }))
+    const st = await deriveScheduleStatus(noDirStore, statusMock({ result: 'success', exitTs: '', journal: '', lastTrigger: 'Mon 2026-10-05 02:00:00 UTC' }), makeSchedule({ enabled: true }))
     assert.equal(st.lastRunResult, 'unknown')
     assert.equal(st.lastRunAt, '2026-10-05T02:00:00.000Z')
     assert.equal(st.lastRunNote, 'ran at 2026-10-05 02:00 UTC; result not retained across the reboot')
@@ -518,14 +743,14 @@ describe('snapshot schedule units — status derivation + dashboard warnings', (
 
   it('derives last result + next run; a past next-elapse on an enabled schedule is overdue', async () => {
     const past = 'Mon 2020-01-01 00:00:00 UTC'
-    const st = await deriveScheduleStatus(statusMock({ result: 'success', exitTs: 'Sun 2026-07-26 00:00:00 UTC', nextTs: past }), makeSchedule({ enabled: true }))
+    const st = await deriveScheduleStatus(noDirStore, statusMock({ result: 'success', exitTs: 'Sun 2026-07-26 00:00:00 UTC', nextTs: past }), makeSchedule({ enabled: true }))
     assert.equal(st.lastRunResult, 'success')
     assert.equal(st.lastRunAt, '2026-07-26T00:00:00.000Z')
     assert.equal(st.overdue, true)
   })
 
   it('a disabled schedule is never overdue even with a past next-elapse', async () => {
-    const st = await deriveScheduleStatus(statusMock({ nextTs: 'Mon 2020-01-01 00:00:00 UTC' }), makeSchedule({ enabled: false }))
+    const st = await deriveScheduleStatus(noDirStore, statusMock({ nextTs: 'Mon 2020-01-01 00:00:00 UTC' }), makeSchedule({ enabled: false }))
     assert.equal(st.overdue, false)
   })
 
@@ -535,6 +760,7 @@ describe('snapshot schedule units — status derivation + dashboard warnings', (
   // successful run that never happened.
   it('a DISABLED schedule whose history systemd collected reads `disabled` (F9)', async () => {
     const st = await deriveScheduleStatus(
+      noDirStore,
       statusMock({ result: 'success', exitTs: '' }),
       makeSchedule({ enabled: false }),
     )
@@ -543,20 +769,20 @@ describe('snapshot schedule units — status derivation + dashboard warnings', (
     // The same shape while ENABLED is the never-run twin: the timer keeps the
     // unit loaded, so empty timestamps mean it has never fired — the
     // default-valued `Result=success` is a run that never happened.
-    const on = await deriveScheduleStatus(statusMock({ result: 'success', exitTs: '' }), makeSchedule({ enabled: true }))
+    const on = await deriveScheduleStatus(noDirStore, statusMock({ result: 'success', exitTs: '' }), makeSchedule({ enabled: true }))
     assert.equal(on.lastRunResult, 'never-run')
     assert.equal(on.lastRunAt, null)
   })
 
   it('an ENABLED schedule that HAS run keeps its real result — its history is retained', async () => {
-    const st = await deriveScheduleStatus(statusMock({ result: 'success', exitTs: 'Sun 2026-07-26 00:00:00 UTC' }), makeSchedule({ enabled: true }))
+    const st = await deriveScheduleStatus(noDirStore, statusMock({ result: 'success', exitTs: 'Sun 2026-07-26 00:00:00 UTC' }), makeSchedule({ enabled: true }))
     assert.equal(st.lastRunResult, 'success')
     assert.equal(st.lastRunAt, '2026-07-26T00:00:00.000Z')
   })
 
   it('the schedule DETAIL states why there is no result, and shows no exit code (F9)', async () => {
     const mock = statusMock({ result: 'success', exitTs: '' })
-    const detail = await deriveScheduleDetail(mock, join(tmpdir(), 'anas-no-such-unit-dir'), makeSchedule({ enabled: false }))
+    const detail = await deriveScheduleDetail(snapshotSchedules(join(tmpdir(), 'anas-no-such-unit-dir')), mock, makeSchedule({ enabled: false }))
     assert.equal(detail.lastRunResult, 'disabled')
     assert.equal(detail.statusNote, 'run history is not retained while a task is disabled')
     // `ExecMainStatus=0` is a default too — it must not be shown as "exit 0".

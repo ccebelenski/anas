@@ -144,6 +144,15 @@ function loadUi() {
     toast: m => state.toasts.push(m),
     alertMsg: (title, msg) => state.alerts.push({ title, msg }),
     errorPanel: m => ({ html: m }),
+    // own.13 change 5: the unreadable-unit note lives in 00-core.js, which this
+    // harness replaces with the stubs above. These checks are about the load
+    // race and the selection, not the note, so the panel's call is inert here.
+    unreadableUnitsHtml: () => '',
+    showUnreadableNote() {},
+    // The load-failure bar is likewise 00-core.js's; these checks only need the
+    // call to be harmless.
+    showLoadState() {},
+    loadFailCfg: () => ({ xtype: 'component' }),
     tbar: items => ({ xtype: 'toolbar', items }),
     pollJob: () => Promise.resolve({}),
     gfx: { ready: () => false },

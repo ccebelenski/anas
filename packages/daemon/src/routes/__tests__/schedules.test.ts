@@ -2,7 +2,7 @@ import type { Job, SnapshotScheduleStatus } from '@anas/shared'
 import type { MockExecutor } from '../../executor/mock.js'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
@@ -194,13 +194,117 @@ describe('snapshot schedule routes (Epic 17.3/17.4)', () => {
     assert.equal(missing.statusCode, 404)
   })
 
+  it('own.13 fold: a unit directory that cannot be listed answers 503, not an empty grid', async () => {
+    // A FILE where the unit directory should be: the store cannot list it.
+    await rm(dir, { recursive: true, force: true })
+    await writeFile(dir, 'not a directory', 'utf-8')
+    const res = await server.inject({ method: 'GET', url: '/v1/schedules' })
+    assert.equal(res.statusCode, 503, res.body)
+    assert.equal((res.json() as { error: { code: string } }).error.code, 'UNAVAILABLE')
+    assert.match((res.json() as { error: { message: string } }).error.message, /could not be listed/)
+  })
+
+  it('own.13 change 5: GET names the schedule units it could not read, and omits the field when it could read them all', async () => {
+    await waitForJob(server, (await create()).json().job.id)
+    const clean = await server.inject({ method: 'GET', url: '/v1/schedules' })
+    assert.equal((clean.json() as { unreadableSchedules?: unknown }).unreadableSchedules, undefined)
+
+    await writeFile(join(dir, 'anas-snap-broken.service'), '[Unit]\nDescription=broken\n')
+    const res = await server.inject({ method: 'GET', url: '/v1/schedules' })
+    const body = res.json() as { data: SnapshotScheduleStatus[], unreadableSchedules?: { name: string, reason: string }[] }
+    assert.equal(body.data.length, 1, 'the readable schedule still lists')
+    // The name is the id the file name carries; the reason is the sentence the
+    // schedule's kind gives its dashboard cards (one derivation).
+    assert.deepEqual(body.unreadableSchedules, [{ name: 'broken', reason: 'no X-ANAS-Schedule marker' }])
+  })
+
+  /**
+   * own.13 2b (C1/C4): the three states of a PRESENT `anas-snap-nightly-media`
+   * unit that is not this schedule — unparseable, unreadable (a directory where
+   * the file should be), and a stored id the file name contradicts.
+   */
+  async function plantUnusableUnit(state: 'no-marker' | 'unparseable' | 'unreadable' | 'name-mismatch'): Promise<string> {
+    const path = join(dir, 'anas-snap-nightly-media.service')
+    if (state === 'unreadable')
+      await mkdir(path)
+    else if (state === 'name-mismatch')
+      await writeFile(path, renderServiceUnit(SnapshotSchedule.parse({ ...SCHEDULE, id: 'original', name: 'Original' })))
+    else if (state === 'no-marker')
+      await writeFile(path, '[Unit]\nDescription=broken\n')
+    else
+      await writeFile(path, '# X-ANAS-Schedule={not json\n')
+    return path
+  }
+
+  it('own.13 2b C1: a create over a present unit ANAS cannot use refuses 409 naming the file, never overwrites', async () => {
+    for (const [state, reason] of [
+      ['no-marker', /no X-ANAS-Schedule marker/],
+      ['unparseable', /its X-ANAS-Schedule JSON does not parse or validate/],
+      ['unreadable', /\(EISDIR/],
+      ['name-mismatch', /its X-ANAS-Schedule id 'original' does not match the file name/],
+    ] as const) {
+      const path = await plantUnusableUnit(state)
+      const res = await create()
+      assert.equal(res.statusCode, 409, `${state}: ${res.body}`)
+      assert.equal(res.json().error.code, 'CONFLICT', state)
+      const message = res.json().error.message as string
+      assert.match(message, new RegExp(`A unit file for snapshot schedule 'nightly-media' already exists at ${path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`), state)
+      assert.match(message, reason, state)
+      assert.match(message, /ANAS will not overwrite it\. Fix or remove that file, then try again\./, state)
+      // Nothing was written over it: the planted unit is still what is there,
+      // and no timer was written beside it.
+      assert.ok(!(await readdir(dir)).includes('anas-snap-nightly-media.timer'), `${state}: no timer was written`)
+      await rm(path, { recursive: true, force: true })
+    }
+  })
+
+  it('own.13 2b C4: a detail, edit and run of a present unit ANAS cannot use answer 503 naming the file', async () => {
+    for (const [state, reason] of [
+      ['no-marker', /no X-ANAS-Schedule marker/],
+      ['unparseable', /its X-ANAS-Schedule JSON does not parse or validate/],
+      ['unreadable', /\(EISDIR/],
+      ['name-mismatch', /its X-ANAS-Schedule id 'original' does not match the file name/],
+    ] as const) {
+      const path = await plantUnusableUnit(state)
+      const expected = new RegExp(`A unit file for snapshot schedule 'nightly-media' already exists at ${path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`)
+      for (const [what, res] of [
+        ['detail', await server.inject({ method: 'GET', url: '/v1/schedules/nightly-media' })],
+        ['edit', await server.inject({ method: 'PUT', url: '/v1/schedules/nightly-media', headers: JSON_HEADERS, payload: JSON.stringify(SCHEDULE) })],
+        ['run', await server.inject({ method: 'POST', url: '/v1/schedules/nightly-media/run', headers: IDENTITY })],
+      ] as const) {
+        assert.equal(res.statusCode, 503, `${state}/${what}: ${res.body}`)
+        assert.equal(res.json().error.code, 'UNAVAILABLE', `${state}/${what}`)
+        const message = res.json().error.message as string
+        assert.match(message, expected, `${state}/${what}`)
+        assert.match(message, reason, `${state}/${what}`)
+        assert.match(message, /Fix or remove that file, then try again\./, `${state}/${what}`)
+      }
+      await rm(path, { recursive: true, force: true })
+    }
+  })
+
+  it('own.13 2b: DELETE still removes a present unit ANAS cannot parse (the raw-text entry)', async () => {
+    await plantUnusableUnit('unparseable')
+    const res = await server.inject({ method: 'DELETE', url: '/v1/schedules/nightly-media', headers: IDENTITY })
+    assert.equal(res.statusCode, 202, res.body)
+    const done = await waitForJob(server, res.json().job.id)
+    assert.equal(done.status, 'completed', JSON.stringify(done.error))
+    assert.deepEqual(await readdir(dir), [])
+  })
+
   it('GET :id detail surfaces the unit/timer text + recent journald + exit code', async () => {
     await waitForJob(server, (await create()).json().job.id)
-    // Assert the EXACT journalctl args (mirrors backup.test.ts) so the last-run
-    // log query stays parallel: -u anas-snap-<id>.service -n 200 -o short-iso.
+    // Assert the EXACT journalctl args (mirrors backup.test.ts). The bound is
+    // the store's created instant, written into the unit's marked JSON
+    // (own.13 2b): the file birth would move on every atomic save, so the
+    // store keeps the instant the schedule was created instead.
+    const text = await readFile(join(dir, 'anas-snap-nightly-media.service'), 'utf-8')
+    const line = text.split('\n').find(l => l.includes('X-ANAS-Schedule=')) ?? ''
+    const createdAt = (JSON.parse(line.slice(line.indexOf('X-ANAS-Schedule=') + 'X-ANAS-Schedule='.length)) as { createdAt: string }).createdAt
+    const since = `@${Math.floor(Date.parse(createdAt) / 1000)}`
     mockOf(server).addFixture({
       command: JOURNALCTL,
-      args: ['-u', 'anas-snap-nightly-media.service', '-n', '200', '-o', 'short-iso', '--no-pager'],
+      args: ['-u', 'anas-snap-nightly-media.service', '--since', since, '-n', '200', '-o', 'short-iso', '--no-pager'],
       result: { stdout: 'snap run log line 1\nsnap run log line 2', stderr: '', exitCode: 0 },
     })
 
@@ -592,6 +696,20 @@ describe('snapshot schedule routes (Epic 17.3/17.4)', () => {
 
     const again = await server.inject({ method: 'DELETE', url: '/v1/schedules/nightly-media', headers: IDENTITY })
     assert.equal(again.statusCode, 404)
+  })
+
+  it('a delete that could not remove a unit file fails the job and names the file', async () => {
+    await waitForJob(server, (await create()).json().job.id)
+    // An artifact ANAS did not create: a directory where the service belongs.
+    const servicePath = join(dir, 'anas-snap-nightly-media.service')
+    await rm(servicePath)
+    await mkdir(servicePath)
+    const del = await server.inject({ method: 'DELETE', url: '/v1/schedules/nightly-media', headers: IDENTITY })
+    assert.equal(del.statusCode, 202)
+    const done = await waitForJob(server, del.json().job.id)
+    assert.equal(done.status, 'failed')
+    assert.match(String(done.error?.message), /ANAS could not remove .*anas-snap-nightly-media\.service \(EISDIR\)\. Remove it by hand to finish deleting the schedule\./)
+    assert.equal((await stat(servicePath)).isDirectory(), true, 'the directory is still there')
   })
 
   it('POST :id/run fires take+prune → 202 job whose result is the take outcome', async () => {

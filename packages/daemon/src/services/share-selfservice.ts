@@ -2,6 +2,7 @@ import type { AhrPool, CreateSmbShareRequest, MountEntry, SnapshotSchedule } fro
 import type { CommandExecutor } from '../executor/types.js'
 import type { ReloadReport } from './fstab-owner.js'
 import type { SelfServiceKeys } from './smb-conf-owner.js'
+import type { SnapshotScheduleStore } from './snapshot-schedule-units.js'
 import { RetentionBucket } from '@anas/shared'
 import { matchMountpoint, readZfsMountpointsFull } from '../parsers/pve-storage.js'
 import { ahrLvPath } from './ahr-paths.js'
@@ -10,7 +11,7 @@ import { ahrPoolHolding, readAhrPools } from './ahr-topology.js'
 import { fstabMounts } from './fstab-owner.js'
 import { mountChangeError } from './mount-change-error.js'
 import { mountThroughOpenedDir } from './mounts.js'
-import { readAllSchedules } from './snapshot-schedule-units.js'
+import { snapshotSchedules } from './snapshot-schedule-units.js'
 
 /**
  * Self-service on SMB shares (smbsvc.1–3) — the ONE service holding the
@@ -194,7 +195,7 @@ export async function resolveSelfService(
   executor: CommandExecutor,
   path: string,
   req: SelfServiceRequest,
-  opts: { systemdDir: string, mdadmConfPath?: string },
+  opts: { systemdDir: string, mdadmConfPath?: string, scheduleStore?: SnapshotScheduleStore },
 ): Promise<SelfServiceResolution | undefined> {
   if (!touchesSelfService(req))
     return undefined
@@ -221,7 +222,9 @@ export async function resolveSelfService(
     throw new Error(`pool '${target.pool}' predates the snapshot layout — Previous Versions needs @snapshots`)
   }
 
-  const schedules = await readAllSchedules(opts.systemdDir)
+  // The server passes its schedule store; a caller with no route above it (a
+  // test) builds one on the same directory.
+  const schedules = await (opts.scheduleStore ?? snapshotSchedules(opts.systemdDir)).readAllTasks()
   const bucket = pickBucket(schedules, target)
   const keys: SelfServiceKeys = target.kind === 'zfs'
     ? { previousVersions: { bucket, snapdir: '.zfs/snapshot', snapdirseverywhere: true }, ...resolved }

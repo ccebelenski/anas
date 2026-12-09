@@ -325,6 +325,11 @@ function makeAnas() {
     tbar: items => ({ xtype: 'toolbar', items }),
     noAutofill: { user: { inputAttrTpl: '' }, secret: { inputAttrTpl: '' } },
     warningsHtml: lines => `<ul>${(lines || []).map(l => `<li>${htmlEncode(l)}</li>`).join('')}</ul>`,
+    // own.13 change 5: the unreadable-unit note lives in 00-core.js, which this
+    // harness does not load. These checks are about the dialogs, not the note,
+    // so the panel's call is inert here.
+    unreadableUnitsHtml: () => '',
+    showUnreadableNote() {},
     errorPanel: msg => ({ xtype: 'component', html: msg }),
     notifyMode: {
       of(value, dflt) {

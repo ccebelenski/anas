@@ -8,6 +8,7 @@ import { HELD_NAMES_TOTAL, PRUNED_NAMES_TOTAL } from '@anas/shared'
 import { MockExecutor } from '../../executor/mock.js'
 import { formatScheduledName } from '../snapshot-naming.js'
 import { snapshotNotifyOutcome } from '../snapshot-notify.js'
+import { snapshotSchedules } from '../snapshot-schedule-units.js'
 import {
   listScheduledSnapshots,
   parseZfsScheduledSnapshots,
@@ -889,6 +890,37 @@ describe('planZfsSchedulePrune / pruneZfsSchedule (snapprune.1 + ident.1 stamps)
     // The fail-safe note makes the run a warning.
     const res = await pruneZfsSchedule(armRefusing(stdout, []), sched(), { others: { schedules: [], complete: false, unparseable: [] }, now: PRUNE_NOW })
     assert.equal(snapshotNotifyOutcome({ schedule: sched(), result: zfsRunResult(sched(), H3, res) }), 'warning')
+  })
+  it('a MISSING unit directory is a schedule list that could not be read: legacy unstamped snapshots are kept (own.13 2a fold)', async () => {
+    // The run door supplies `others` from the store (snapshotSchedules(dir).
+    // readScheduleList()). A directory that has gone must not read as "no
+    // other schedule", or the legacy convergence tears down the pre-stamp
+    // snapshots the code on main kept. The inventory is the probe's: five
+    // alpha-stamped (July 15-19), TWO unstamped (July 13-14), one beta-stamped.
+    const alpha = sched({ id: 'alpha', target: { kind: 'zfs', dataset: 'tank/media' }, recursive: false, cadence: 'daily', retention: { daily: 3 } })
+    const stamped = ['15', '16', '17', '18', '19'].map(d => row('tank/media', `anas-daily-2026-07-${d}T000000Z`, 100, 0, 1769385600, 'alpha'))
+    const legacy = [
+      row('tank/media', 'anas-daily-2026-07-14T000000Z', 90, 0, 1769385600, '-'),
+      row('tank/media', 'anas-daily-2026-07-13T000000Z', 80, 0, 1769385600, '-'),
+    ]
+    const stdout = [...stamped, ...legacy, row('tank/media', 'anas-daily-2026-07-12T000000Z', 70, 0, 1769385600, 'beta')].join('\n')
+    const parent = await mkdtemp(join(tmpdir(), 'anas-run-missing-'))
+    try {
+      const others = await snapshotSchedules(join(parent, 'absent')).readScheduleList()
+      assert.equal(others.complete, false, 'a directory that does not exist is not a complete list')
+      const executor = armRefusing(stdout, [])
+      executor.addFixture({ command: ZFS, args: ['list', '-t', 'snapshot', '-Hp', '-o', COLS, '--', 'tank/media'], result: { stdout, stderr: '', exitCode: 0 } })
+      const res = await pruneZfsSchedule(executor, alpha, { others, now: PRUNE_NOW })
+      const destroyed = executor.calls.filter(c => c.command === ZFS && c.args[0] === 'destroy').map(c => c.args.at(-1)!)
+      assert.ok(!destroyed.includes('tank/media@anas-daily-2026-07-14T000000Z'), 'a legacy snapshot is never destroyed on an unreadable list')
+      assert.ok(!destroyed.includes('tank/media@anas-daily-2026-07-13T000000Z'), 'a legacy snapshot is never destroyed on an unreadable list')
+      const target = res.datasets.find(d => d.dataset === 'tank/media')!
+      assert.deepEqual(target.pruned.map(s => s.name).sort(), ['anas-daily-2026-07-15T000000Z', 'anas-daily-2026-07-16T000000Z'])
+      assert.equal(target.note, '2 left: schedule list unreadable')
+    }
+    finally {
+      await rm(parent, { recursive: true, force: true })
+    }
   })
   it('ident.1: a snapshot stamped with ANOTHER id is never a candidate, on any scope — even a deleted schedule\'s', () => {
     const plans = plan(tree(['tank'], [

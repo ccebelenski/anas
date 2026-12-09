@@ -294,8 +294,13 @@ describe('legacyReleasableOnSource', () => {
   })
 
   it('an unreadable task store is never "no other tasks": keep the legacy hold, say why', async () => {
+    // A FILE where the unit dir should be: the store cannot LIST it (own.13
+    // 0b: a directory that is merely absent is an empty store, so it is not
+    // the unreadable case this test is about).
+    const unlistable = join(dir, 'unlistable')
+    await writeFile(unlistable, 'not a directory', 'utf-8')
     const mock = new MockExecutor()
-    const verdict = await legacyReleasableOnSource(mock, { sourceFull: SRC, ownTag: TAG_A, sourceSnapshotNames: ['s1'], systemdDir: join(dir, 'missing') })
+    const verdict = await legacyReleasableOnSource(mock, { sourceFull: SRC, ownTag: TAG_A, sourceSnapshotNames: ['s1'], systemdDir: unlistable })
     assert.equal(verdict.releasable, false)
     assert.match(verdict.warning ?? '', /Kept the legacy anas-repl hold on tank\/media: the replication task list could not be read in full/)
     assert.equal(mock.calls.length, 0, 'no holds read — the verdict is already "keep"')

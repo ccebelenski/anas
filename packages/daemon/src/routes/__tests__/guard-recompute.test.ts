@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test'
 import { SnapshotSchedule } from '@anas/shared'
 import { currentLane } from '../../executor/deadline.js'
 import { createServer } from '../../server.js'
-import { writeScheduleUnits } from '../../services/snapshot-schedule-units.js'
+import { snapshotSchedules } from '../../services/snapshot-schedule-units.js'
 import { settleJobs } from './settle-jobs.js'
 
 /**
@@ -180,7 +180,7 @@ describe('cr.64b1 (A) / cr.64b1r — the job door\'s lock recompute: dominance, 
   const snapshotArgv = (op: string) => calls.filter(c => c.op === op && c.command === ZFS && c.args[0] === 'snapshot')
 
   async function schedule(id: string, target: SnapshotSchedule['target']): Promise<void> {
-    await writeScheduleUnits(QUIET, systemdDir, SnapshotSchedule.parse({
+    await snapshotSchedules(systemdDir).writeTaskUnits(QUIET, SnapshotSchedule.parse({
       id,
       name: id,
       target,

@@ -2,7 +2,7 @@ import type { Disk, PoolSummary, StatusSummary, Telemetry } from '@anas/shared'
 import type { ExecResult } from '../../executor/types.js'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, it } from 'node:test'
@@ -150,6 +150,9 @@ describe('cr3 — GET /v1/status: a collector whose read failed makes its sectio
       // A directory where the config should be: readFile fails EISDIR (not
       // ENOENT, which is the honest "no shares yet").
       mkdirSync(join(dir, 'smb.conf'))
+      // A FILE where the replication unit dir should be: the store cannot LIST
+      // it (own.13: a merely absent dir is an empty store, not an unreadable one).
+      writeFileSync(join(dir, 'systemd'), 'not a directory')
       const ex = new MockExecutor()
       const srv = Fastify({ logger: false })
       await srv.register(dashboardRoutes, {
@@ -174,7 +177,7 @@ describe('cr3 — GET /v1/status: a collector whose read failed makes its sectio
       const said = JSON.stringify(data)
       assert.ok(said.includes(`${join(dir, 'smb.conf')} or its share paths could not be read (EISDIR)`), said)
       assert.ok(!said.includes('Check the file, then try again'), said)
-      // The replication task store (the unit dir is absent here) could not be
+      // The replication task store (the unit dir here is a file) could not be
       // listed: its section is unavailable, never "no failed tasks".
       assert.ok(data.unavailable?.includes('replication'))
     }

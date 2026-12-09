@@ -89,6 +89,151 @@
         }
     };
 
+    // One notice for the units a list reply said ANAS could not read — the
+    // backup, cloud sync and replication grids (`unreadableTasks`) and the
+    // snapshot schedule grid (`unreadableSchedules`), each row `{ name, reason }`.
+    // `noun` is the caller's already-translated plural ("Backup tasks"); the
+    // count and the rows follow it. A row with no name is skipped, not drawn
+    // blank. Buttons cannot act on those units, so the note says they are not
+    // listed below and cannot be run, edited or deleted. Empty string when
+    // there is nothing to name — the panels hide the note on that.
+    ANAS.unreadableUnitsHtml = function (list, noun) {
+        var items = [];
+        var src;
+        try {
+            src = Object.prototype.toString.call(list) === '[object Array]' ? list : [];
+        } catch (eList) {
+            src = [];
+        }
+        for (var i = 0; i < src.length; i++) {
+            var u = src[i] || {};
+            if (typeof u.name !== 'string' || !u.name) {
+                continue;
+            }
+            items.push('<li><span style="font-family:monospace;">' + ANAS.enc(u.name) + '</span>: '
+                + ANAS.enc(typeof u.reason === 'string' && u.reason ? u.reason : ANAS.t('the reason was not given')) + '</li>');
+        }
+        if (!items.length) {
+            return '';
+        }
+        return '<div style="font-size:12px;color:var(--anas-danger,#c23b2c);">'
+            + '<i class="fa fa-exclamation-triangle" style="margin-right:6px;"></i>'
+            + ANAS.enc(noun + ' ' + ANAS.t('that could not be read') + ' (' + items.length + '). '
+                + ANAS.t('They are not listed below and cannot be run, edited or deleted from here until their units can be read'))
+            + ':<ul style="margin:4px 0 0 18px;padding:0;">' + items.join('') + '</ul></div>';
+    };
+
+    // Put that notice into a panel's component (or hide it when there is
+    // nothing to say) — the four grids share the lookup, so each panel names
+    // only its component and its noun. `scope.down` finds the component
+    // anywhere under it; a panel without it is a no-op, never a broken view.
+    ANAS.showUnreadableNote = function (scope, itemId, list, noun) {
+        var note = null;
+        try {
+            note = scope && scope.down ? scope.down('#' + itemId) : null;
+        } catch (eDown) {
+            note = null;
+        }
+        if (!note) {
+            return;
+        }
+        try {
+            var html = ANAS.unreadableUnitsHtml(list, noun);
+            note.update(html);
+            note.setHidden(!html);
+        } catch (eShow) {
+            ANAS.warn(itemId + ' note failed: ' + ANAS.errText(eShow));
+        }
+    };
+
+    // A grid whose load failed says so above its rows: what could not be read,
+    // the reason, and what the rows below are — the last successful read, or
+    // nothing at all ("the list is unknown, not empty"). Rows already shown
+    // stay (dimmed, said to be possibly out of date); with none the grid's
+    // empty text is withheld, because a failed read is not an empty list. A
+    // later good load (err null) hides the line and restores the empty text.
+    // The line is the hidden top-docked `loadFail` component from
+    // `ANAS.loadFailCfg`. Fail-open: any ExtJS failure leaves the page standing.
+    ANAS.showLoadState = function (grid, what, err) {
+        if (!grid || grid.destroyed || grid.destroying) {
+            return;
+        }
+        var bar = null;
+        var view = null;
+        try {
+            bar = grid.down('#loadFail');
+            view = grid.getView();
+        } catch (eFind) {
+            bar = null;
+        }
+        if (view && grid._anasEmptyText === undefined) {
+            grid._anasEmptyText = view.emptyText;
+        }
+        var failed = err !== undefined && err !== null;
+        var rows = 0;
+        try {
+            rows = grid.getStore().getCount();
+        } catch (eCount) {
+            rows = 0;
+        }
+        try {
+            if (failed) {
+                var reason = ANAS.errText(err);
+                var tail = rows
+                    ? ANAS.t('the rows below are from the last successful read and may be out of date.')
+                    : ANAS.t('the list is unknown, not empty.');
+                if (bar) {
+                    bar.update('<span style="color:var(--anas-danger,#c23b2c);">'
+                        + '<i class="fa fa-exclamation-triangle" aria-hidden="true" style="margin-right:6px;"></i>'
+                        + ANAS.enc(what + ' ' + ANAS.t('could not be read') + ': ' + reason + ' — ' + tail)
+                        + '</span>');
+                    bar.show();
+                }
+                if (typeof grid.addCls === 'function') {
+                    grid.addCls('anas-load-failed');
+                }
+                if (view) {
+                    view.emptyText = '';
+                    if (typeof view.setStyle === 'function') {
+                        view.setStyle('opacity', rows ? '0.6' : '1');
+                    }
+                    if (typeof view.refresh === 'function') {
+                        view.refresh();
+                    }
+                }
+            } else {
+                if (bar) {
+                    bar.hide();
+                }
+                if (typeof grid.removeCls === 'function') {
+                    grid.removeCls('anas-load-failed');
+                }
+                if (view) {
+                    view.emptyText = grid._anasEmptyText;
+                    if (typeof view.setStyle === 'function') {
+                        view.setStyle('opacity', '1');
+                    }
+                }
+            }
+        } catch (eShow) {
+            ANAS.warn('load state failed for ' + what + ': ' + ANAS.errText(eShow));
+        }
+    };
+
+    // The hidden top-docked line a grid shows its load failure in
+    // (ANAS.showLoadState): itemId 'loadFail', found by `grid.down`.
+    ANAS.loadFailCfg = function () {
+        return {
+            xtype: 'component',
+            dock: 'top',
+            itemId: 'loadFail',
+            cls: 'anas-load-fail',
+            hidden: true,
+            padding: '6 10',
+            html: ''
+        };
+    };
+
     // ---- Formatters --------------------------------------------------------
 
     // Human-readable byte size. Prefers Proxmox's own formatter (identical

@@ -1,6 +1,6 @@
 import type { ReplicationTask } from '@anas/shared'
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
@@ -9,25 +9,22 @@ import { zfsSnapshotDetailArgs } from '../../parsers/zfs-list.js'
 import { parseRunnerArgs } from '../../replicate-task.js'
 import {
   buildReplicationWarnings,
-  collectTaskStatuses,
-  deriveTaskStatus,
   parseServiceUnit,
-  readAllTasks,
-  removeTaskUnits,
   renderServiceUnit,
   renderTimerUnit,
-  replicationStampPath,
+  REPLICATION_UNIT_KIND,
+  replicationTasks,
   runnerArgs,
   serviceUnitName,
   timerUnitName,
-  validateSchedule,
-  writeTaskUnits,
 } from '../replication-units.js'
+import { taskStampPath } from '../task-units.js'
 import { withStampDir } from './stamp-dir.js'
 
 const SYSTEMCTL = '/usr/bin/systemctl'
-const SYSTEMD_ANALYZE = '/usr/bin/systemd-analyze'
 const ZFS = '/usr/sbin/zfs'
+/** A unit directory that does not exist: status reads stay unbounded, as the fixtures expect. */
+const NO_DIR = join(tmpdir(), 'anas-repl-test-no-units')
 
 /** Minimal `zfs list -t snapshot -j`; higher txg = newer (parser sorts by it). */
 function snapshotListJson(dataset: string, snaps: { name: string, txg: number, creation?: string }[]): string {
@@ -223,7 +220,7 @@ describe('replication units (Epic 5.5.3 — units are the store)', () => {
     assert.throws(() => renderTimerUnit(evil), /control characters/)
     const evilDir = await mkdtemp(join(tmpdir(), 'anas-repl-units-evil-'))
     try {
-      await assert.rejects(() => writeTaskUnits(new MockExecutor(), evilDir, evil), /control characters/)
+      await assert.rejects(() => replicationTasks(evilDir).writeTaskUnits(new MockExecutor(), evil), /control characters/)
       assert.deepEqual(await readdir(evilDir), [], 'nothing was written')
     }
     finally {
@@ -261,7 +258,7 @@ describe('replication units (Epic 5.5.3 — units are the store)', () => {
       await writeFile(join(dir, serviceUnitName('good')), renderServiceUnit(makeTask({ name: 'good' })))
       const bad = makeTask({ name: 'flagged', source: { pool: 'testpool', dataset: 'media/movies/' } })
       await writeFile(join(dir, serviceUnitName('flagged')), `# X-ANAS-Task=${JSON.stringify(bad)}\n`)
-      const tasks = await readAllTasks(dir)
+      const tasks = await replicationTasks(dir).readAllTasks()
       const byName = new Map(tasks.map(t => [t.name, t]))
       assert.equal(byName.get('good')!.invalid, undefined)
       assert.equal(byName.get('flagged')!.invalid, true)
@@ -271,20 +268,7 @@ describe('replication units (Epic 5.5.3 — units are the store)', () => {
     }
   })
 
-  // --- schedule validation via systemd-analyze -----------------------------
-  it('validateSchedule → ok on exit 0', async () => {
-    const mock = new MockExecutor()
-    mock.addFixture({ command: SYSTEMD_ANALYZE, args: ['calendar', 'daily'], result: { stdout: '  Normalized form: *-*-* 00:00:00\n', stderr: '', exitCode: 0 } })
-    assert.deepEqual(await validateSchedule(mock, 'daily'), { ok: true })
-  })
-
-  it('validateSchedule → surfaces systemd stderr on failure', async () => {
-    const mock = new MockExecutor()
-    mock.addFixture({ command: SYSTEMD_ANALYZE, args: ['calendar', 'notacal'], result: { stdout: '', stderr: 'Failed to parse calendar specification: Invalid argument', exitCode: 1 } })
-    const r = await validateSchedule(mock, 'notacal')
-    assert.equal(r.ok, false)
-    assert.match((r as { error: string }).error, /Failed to parse calendar/)
-  })
+  // --- schedule validation lives once, at the store (task-units.test.ts) ---
 
   // --- CRUD file lifecycle against a temp SYSTEMD dir ----------------------
   describe('CRUD lifecycle (temp dir + mocked systemctl)', () => {
@@ -303,7 +287,7 @@ describe('replication units (Epic 5.5.3 — units are the store)', () => {
 
     it('writeTaskUnits writes both files, reloads, and enables the timer', async () => {
       const task = makeTask({ enabled: true })
-      await writeTaskUnits(mock, dir, task)
+      await replicationTasks(dir).writeTaskUnits(mock, task)
 
       const files = (await readdir(dir)).sort()
       assert.deepEqual(files, [serviceUnitName(task.name), timerUnitName(task.name)].sort())
@@ -318,7 +302,7 @@ describe('replication units (Epic 5.5.3 — units are the store)', () => {
 
     it('writeTaskUnits with enabled=false disables the timer', async () => {
       const task = makeTask({ enabled: false })
-      await writeTaskUnits(mock, dir, task)
+      await replicationTasks(dir).writeTaskUnits(mock, task)
       const cmds = mock.calls.map(c => c.args.join(' '))
       assert.ok(cmds.includes(`disable --now ${timerUnitName(task.name)}`))
       assert.ok(!cmds.some(c => c.startsWith('enable ')))
@@ -331,17 +315,17 @@ describe('replication units (Epic 5.5.3 — units are the store)', () => {
       // task stores' removal.
       await withStampDir(async (stampDir) => {
         const task = makeTask()
-        await writeTaskUnits(mock, dir, task)
+        await replicationTasks(dir).writeTaskUnits(mock, task)
         await writeFile(join(stampDir, `stamp-${timerUnitName(task.name)}`), '')
         // Another task's stamp — one removal must not reach past its own name.
         await writeFile(join(stampDir, 'stamp-anas-repl-other.timer'), '')
         // A stray unrelated file must survive removal.
         await writeFile(join(dir, 'keep.txt'), 'x')
-        await removeTaskUnits(mock, dir, task.name)
+        await replicationTasks(dir).removeTaskUnits(mock, task.name)
 
         assert.deepEqual(await readdir(dir), ['keep.txt'])
         assert.deepEqual(await readdir(stampDir), ['stamp-anas-repl-other.timer'])
-        assert.equal(replicationStampPath(task.name), `${stampDir}/stamp-${timerUnitName(task.name)}`)
+        assert.equal(taskStampPath(REPLICATION_UNIT_KIND, task.name), `${stampDir}/stamp-${timerUnitName(task.name)}`)
         const cmds = mock.calls.map(c => c.args.join(' '))
         assert.ok(cmds.includes(`disable --now ${timerUnitName(task.name)}`))
         // ONE unit per reset-failed call (review R2) — service, then timer.
@@ -352,16 +336,16 @@ describe('replication units (Epic 5.5.3 — units are the store)', () => {
     })
 
     it('readAllTasks parses valid units and skips invalid ones (fail-open)', async () => {
-      await writeTaskUnits(mock, dir, makeTask({ name: 'one' }))
-      await writeTaskUnits(mock, dir, makeTask({ name: 'two' }))
+      await replicationTasks(dir).writeTaskUnits(mock, makeTask({ name: 'one' }))
+      await replicationTasks(dir).writeTaskUnits(mock, makeTask({ name: 'two' }))
       // An anas-repl service file with no marker → skipped, not fatal.
       await writeFile(join(dir, serviceUnitName('broken')), '[Unit]\nDescription=broken\n')
-      const names = (await readAllTasks(dir)).map(t => t.name).sort()
+      const names = (await replicationTasks(dir).readAllTasks()).map(t => t.name).sort()
       assert.deepEqual(names, ['one', 'two'])
     })
 
     it('readAllTasks on a missing dir returns []', async () => {
-      assert.deepEqual(await readAllTasks(join(dir, 'does-not-exist')), [])
+      assert.deepEqual(await replicationTasks(join(dir, 'does-not-exist')).readAllTasks(), [])
     })
 
     // cr.51r (review possibles 1 + 3): the name in BOTH Description= lines and
@@ -372,7 +356,7 @@ describe('replication units (Epic 5.5.3 — units are the store)', () => {
       const evil = makeTask({ name: 'x\n[Service]\nExecStartPre=/bin/touch /root/pwned' })
       assert.throws(() => renderServiceUnit(evil), /control characters/)
       assert.throws(() => renderTimerUnit(evil), /control characters/)
-      await assert.rejects(() => writeTaskUnits(mock, dir, evil), /control characters/)
+      await assert.rejects(() => replicationTasks(dir).writeTaskUnits(mock, evil), /control characters/)
       assert.deepEqual(await readdir(dir), [])
       // Not one systemctl call either — the refusal precedes every side effect.
       assert.deepEqual(mock.calls, [])
@@ -386,9 +370,128 @@ describe('replication units (Epic 5.5.3 — units are the store)', () => {
       const evil = makeTask({ schedule: 'daily\n[Install]\nWantedBy=multi-user.target' })
       assert.doesNotThrow(() => renderServiceUnit(evil))
       assert.throws(() => renderTimerUnit(evil), /control characters/)
-      await assert.rejects(() => writeTaskUnits(mock, dir, evil), /control characters/)
+      await assert.rejects(() => replicationTasks(dir).writeTaskUnits(mock, evil), /control characters/)
       assert.deepEqual(await readdir(dir), [])
       assert.deepEqual(mock.calls, [])
+    })
+  })
+
+  // --- the store (own.13 1a) ------------------------------------------------
+  describe('replication tasks are read through the store (own.13 1a)', () => {
+    let dir: string
+
+    beforeEach(async () => {
+      dir = await mkdtemp(join(tmpdir(), 'anas-repl-store-'))
+    })
+    afterEach(async () => {
+      await rm(dir, { recursive: true, force: true })
+    })
+
+    /** The store's four unit states: a good task, a lenient `invalid` one, an unparseable one, a mismatched name. */
+    async function fourUnits(): Promise<void> {
+      await writeFile(join(dir, serviceUnitName('good')), renderServiceUnit(makeTask({ name: 'good' })), 'utf-8')
+      // A dataset that no longer matches the strict regex: kept VISIBLE and flagged.
+      const lenient = makeTask({ name: 'lenient', source: { pool: 'testpool', dataset: 'media/movies/' } })
+      await writeFile(join(dir, serviceUnitName('lenient')), `# X-ANAS-Task=${JSON.stringify(lenient)}\n`, 'utf-8')
+      await writeFile(join(dir, serviceUnitName('broken')), '[Unit]\nDescription=broken\n', 'utf-8')
+      // Its stored name is not the name its file carries.
+      await writeFile(join(dir, serviceUnitName('renamed')), renderServiceUnit(makeTask({ name: 'original' })), 'utf-8')
+    }
+
+    it('list answers a good unit and a lenient one as ITEMS, the unparseable one and the name mismatch as rows', async () => {
+      await fourUnits()
+      const list = await replicationTasks(dir).list()
+      assert.ok(list.code === 'ok')
+      const byName = new Map(list.items.map(t => [t.name, t]))
+      assert.deepEqual([...byName.keys()], ['good', 'lenient'])
+      assert.equal(byName.get('good')!.invalid, undefined)
+      assert.equal(byName.get('lenient')!.invalid, true)
+      assert.deepEqual(list.unreadable.map(u => [u.name, u.why]), [
+        ['broken', 'parsed'],
+        ['renamed', 'name-mismatch'],
+      ])
+    })
+
+    it('the single read answers the same four, plus absent', async () => {
+      await fourUnits()
+      const store = replicationTasks(dir)
+      const good = await store.readTaskChecked('good')
+      assert.ok(good.state === 'task')
+      assert.equal(good.task.name, 'good')
+      const lenient = await store.readTaskChecked('lenient')
+      assert.ok(lenient.state === 'task')
+      assert.equal(lenient.task.invalid, true)
+      const broken = await store.readTaskChecked('broken')
+      assert.ok(broken.state === 'unreadable')
+      assert.equal(broken.reason, 'no valid X-ANAS-Task JSON')
+      const renamed = await store.readTaskChecked('renamed')
+      assert.ok(renamed.state === 'unreadable')
+      assert.equal(renamed.reason, 'its unit file anas-repl-renamed.service names the task \'original\', not \'renamed\'')
+      assert.equal((await store.readTaskChecked('absent')).state, 'absent')
+    })
+
+    it('the journal bound is asked of the unit file in the STORE\'S directory', async () => {
+      await writeFile(join(dir, serviceUnitName('nightly-media')), renderServiceUnit(makeTask()), 'utf-8')
+      const st = await stat(join(dir, serviceUnitName('nightly-media')))
+      const birth = st.birthtimeMs > 0 ? st.birthtimeMs : st.ctimeMs
+      const mock = new MockExecutor()
+      // The ONLY fixture is the birth-bounded argv: a read of any other
+      // directory would stat nothing, ask unbounded and get ''.
+      mock.addFixture({
+        command: '/usr/bin/journalctl',
+        args: ['-u', serviceUnitName('nightly-media'), '--since', `@${Math.floor(birth / 1000)}`, '-n', '200', '-o', 'short-iso', '--no-pager'],
+        result: { stdout: 'a journal line', stderr: '', exitCode: 0 },
+      })
+      assert.equal(await replicationTasks(dir).readRecentJournal(mock, 'nightly-media'), 'a journal line')
+    })
+  })
+
+  // --- own.13 2a fold (a): a task's history survives an edit ----------------
+  describe('own.13 2a fold (a): the store records when a unit came into being', () => {
+    let dir: string
+
+    beforeEach(async () => {
+      dir = await mkdtemp(join(tmpdir(), 'anas-repl-created-'))
+    })
+    afterEach(async () => {
+      await rm(dir, { recursive: true, force: true })
+    })
+
+    /** The STORE's own `createdAt` from a stored unit's marked JSON (never the task's schema). */
+    function markedCreatedAt(text: string): string | undefined {
+      const line = text.split('\n').find(l => l.includes('X-ANAS-Task='))
+      const json = JSON.parse(line!.slice(line!.indexOf('X-ANAS-Task=') + 'X-ANAS-Task='.length))
+      return typeof json.createdAt === 'string' ? json.createdAt : undefined
+    }
+
+    /** A mock whose journalctl answers ONLY the read bounded at `ms` — any other argv yields ''. */
+    function boundedJournal(ms: number): MockExecutor {
+      const mock = new MockExecutor()
+      mock.addFixture({
+        command: '/usr/bin/journalctl',
+        args: ['-u', serviceUnitName('nightly-media'), '--since', `@${Math.floor(ms / 1000)}`, '-n', '200', '-o', 'short-iso', '--no-pager'],
+        result: { stdout: 'the task history', stderr: '', exitCode: 0 },
+      })
+      return mock
+    }
+
+    it('a create stores the instant; an edit keeps it and the journal bound with it', async () => {
+      const store = replicationTasks(dir)
+      const systemctl = new MockExecutor()
+      systemctl.addFixture({ command: SYSTEMCTL, result: { stdout: '', stderr: '', exitCode: 0 } })
+
+      await store.writeTaskUnits(systemctl, makeTask())
+      const first = markedCreatedAt(await readFile(join(dir, serviceUnitName('nightly-media')), 'utf-8'))
+      assert.ok(first, 'the create stores when the unit came into being')
+      const firstMs = Date.parse(first)
+      assert.equal(await store.readRecentJournal(boundedJournal(firstMs), 'nightly-media'), 'the task history')
+
+      // The edit rewrites the files with an atomic rename (a NEW file birth) —
+      // the task's own history must not restart with it.
+      await new Promise(r => setTimeout(r, 10))
+      await store.writeTaskUnits(systemctl, makeTask({ schedule: '*-*-* 04:00:00' }))
+      assert.equal(markedCreatedAt(await readFile(join(dir, serviceUnitName('nightly-media')), 'utf-8')), first)
+      assert.equal(await store.readRecentJournal(boundedJournal(firstMs), 'nightly-media'), 'the task history')
     })
   })
 
@@ -422,13 +525,13 @@ describe('replication units (Epic 5.5.3 — units are the store)', () => {
     // taskstatus.1 wiring — the precedence is proven in unit-run-status.test.ts.
     it('after a reboot the runner\'s journal line answers the verdict', async () => {
       const journal = '2026-10-05T03:00:12+0000 pve anas-repl-nightly-media[910]: {"task":"testpool/media","result":{"sent":["s2"]}}'
-      const st = await deriveTaskStatus(statusMock({ exitStamp: '', journal }), makeTask())
+      const st = await replicationTasks(NO_DIR).deriveStatus(statusMock({ exitStamp: '', journal }), makeTask())
       assert.equal(st.lastRunResult, 'success')
       assert.equal(st.lastRunNote, undefined)
     })
 
     it('after a reboot with only the timer stamp left → unknown with the note', async () => {
-      const st = await deriveTaskStatus(statusMock({ exitStamp: '', journal: '', lastTrigger: 'Mon 2026-10-05 03:00:00 UTC' }), makeTask())
+      const st = await replicationTasks(NO_DIR).deriveStatus(statusMock({ exitStamp: '', journal: '', lastTrigger: 'Mon 2026-10-05 03:00:00 UTC' }), makeTask())
       assert.equal(st.lastRunResult, 'unknown')
       assert.equal(st.lastRunNote, 'ran at 2026-10-05 03:00 UTC; result not retained across the reboot')
     })
@@ -439,7 +542,7 @@ describe('replication units (Epic 5.5.3 — units are the store)', () => {
         target: [{ name: 's2', txg: 200 }, { name: 's1', txg: 100 }],
         result: 'success',
       })
-      const st = await deriveTaskStatus(mock, makeTask())
+      const st = await replicationTasks(NO_DIR).deriveStatus(mock, makeTask())
       assert.equal(st.lastReplicatedSnapshot, 's2')
       assert.equal(st.snapshotsBehind, 0)
       assert.equal(st.lastRunResult, 'success')
@@ -451,13 +554,13 @@ describe('replication units (Epic 5.5.3 — units are the store)', () => {
       // unloaded, and `systemctl show` answers from defaults (`Result=success`,
       // empty timestamps) — a success that never happened.
       const mock = statusMock({ result: 'success', exitStamp: '' })
-      const st = await deriveTaskStatus(mock, makeTask({ enabled: false }))
+      const st = await replicationTasks(NO_DIR).deriveStatus(mock, makeTask({ enabled: false }))
       assert.equal(st.lastRunResult, 'disabled')
       // The ENABLED twin of the same shape: the timer keeps the unit loaded,
       // so empty timestamps mean it has never fired — the default-valued
       // `Result=success` is a run that never happened. (ZFS is still the
       // authority for what actually replicated — untouched by either.)
-      const enabled = await deriveTaskStatus(statusMock({ result: 'success', exitStamp: '' }), makeTask())
+      const enabled = await replicationTasks(NO_DIR).deriveStatus(statusMock({ result: 'success', exitStamp: '' }), makeTask())
       assert.equal(enabled.lastRunResult, 'never-run')
     })
 
@@ -467,7 +570,7 @@ describe('replication units (Epic 5.5.3 — units are the store)', () => {
         target: [{ name: 's1', txg: 100 }],
         result: 'success',
       })
-      const st = await deriveTaskStatus(mock, makeTask())
+      const st = await replicationTasks(NO_DIR).deriveStatus(mock, makeTask())
       assert.equal(st.lastRunResult, 'success')
       assert.equal(st.snapshotsBehind, 0)
     })
@@ -477,7 +580,7 @@ describe('replication units (Epic 5.5.3 — units are the store)', () => {
         source: [{ name: 's2', txg: 200 }, { name: 's1', txg: 100 }],
         target: [{ name: 's1', txg: 100 }],
       })
-      const st = await deriveTaskStatus(mock, makeTask())
+      const st = await replicationTasks(NO_DIR).deriveStatus(mock, makeTask())
       assert.equal(st.lastReplicatedSnapshot, 's1')
       assert.equal(st.snapshotsBehind, 1)
     })
@@ -495,7 +598,7 @@ describe('replication units (Epic 5.5.3 — units are the store)', () => {
         ],
         target: [{ name: 's2', txg: 200 }, { name: 's1', txg: 100 }],
       })
-      const st = await deriveTaskStatus(mock, makeTask())
+      const st = await replicationTasks(NO_DIR).deriveStatus(mock, makeTask())
       assert.equal(st.lastReplicatedSnapshot, 's2')
       assert.equal(st.snapshotsBehind, 0)
     })
@@ -505,7 +608,7 @@ describe('replication units (Epic 5.5.3 — units are the store)', () => {
         source: [{ name: 's2', txg: 200 }, { name: 's1', txg: 100 }],
         target: [],
       })
-      const st = await deriveTaskStatus(mock, makeTask())
+      const st = await replicationTasks(NO_DIR).deriveStatus(mock, makeTask())
       assert.equal(st.lastReplicatedSnapshot, null)
       assert.equal(st.lastReplicatedAt, null)
       assert.equal(st.snapshotsBehind, 2)
@@ -513,34 +616,34 @@ describe('replication units (Epic 5.5.3 — units are the store)', () => {
 
     it('source gone / no snapshots → nulls', async () => {
       const mock = statusMock({ source: undefined })
-      const st = await deriveTaskStatus(mock, makeTask())
+      const st = await replicationTasks(NO_DIR).deriveStatus(mock, makeTask())
       assert.equal(st.lastReplicatedSnapshot, null)
       assert.equal(st.snapshotsBehind, null)
     })
 
     it('systemd failure result → lastRunResult failure; running while active', async () => {
-      const failed = await deriveTaskStatus(statusMock({ source: [{ name: 's1', txg: 1 }], target: [], active: 'failed', result: 'exit-code' }), makeTask())
+      const failed = await replicationTasks(NO_DIR).deriveStatus(statusMock({ source: [{ name: 's1', txg: 1 }], target: [], active: 'failed', result: 'exit-code' }), makeTask())
       assert.equal(failed.lastRunResult, 'failure')
-      const running = await deriveTaskStatus(statusMock({ source: [{ name: 's1', txg: 1 }], target: [], active: 'activating', result: '' }), makeTask())
+      const running = await replicationTasks(NO_DIR).deriveStatus(statusMock({ source: [{ name: 's1', txg: 1 }], target: [], active: 'activating', result: '' }), makeTask())
       assert.equal(running.lastRunResult, 'running')
     })
 
     it('nextRunAt derived from NextElapseUSecRealtime (µs since epoch)', async () => {
       const usec = String(Date.UTC(2026, 6, 20, 2, 0, 0) * 1000)
-      const st = await deriveTaskStatus(statusMock({ source: [{ name: 's1', txg: 1 }], target: [{ name: 's1', txg: 1 }], nextUsec: usec }), makeTask())
+      const st = await replicationTasks(NO_DIR).deriveStatus(statusMock({ source: [{ name: 's1', txg: 1 }], target: [{ name: 's1', txg: 1 }], nextUsec: usec }), makeTask())
       assert.equal(st.nextRunAt, '2026-07-20T02:00:00.000Z')
     })
 
     it('nextRunAt parses the HUMAN date string systemctl actually prints', async () => {
       // Verified live on PVE 9 / systemd 257: `systemctl show -p
       // NextElapseUSecRealtime` prints "Fri 2026-07-17 00:00:00 UTC", not µs.
-      const st = await deriveTaskStatus(statusMock({ source: [{ name: 's1', txg: 1 }], target: [{ name: 's1', txg: 1 }], nextUsec: 'Fri 2026-07-17 00:00:00 UTC' }), makeTask())
+      const st = await replicationTasks(NO_DIR).deriveStatus(statusMock({ source: [{ name: 's1', txg: 1 }], target: [{ name: 's1', txg: 1 }], nextUsec: 'Fri 2026-07-17 00:00:00 UTC' }), makeTask())
       assert.equal(st.nextRunAt, '2026-07-17T00:00:00.000Z')
     })
 
     it('nextRunAt null on n/a and infinity sentinels', async () => {
       for (const v of ['n/a', 'infinity', '0']) {
-        const st = await deriveTaskStatus(statusMock({ source: [{ name: 's1', txg: 1 }], target: [{ name: 's1', txg: 1 }], nextUsec: v }), makeTask())
+        const st = await replicationTasks(NO_DIR).deriveStatus(statusMock({ source: [{ name: 's1', txg: 1 }], target: [{ name: 's1', txg: 1 }], nextUsec: v }), makeTask())
         assert.equal(st.nextRunAt, null, `sentinel ${v}`)
       }
     })
@@ -565,9 +668,13 @@ describe('replication units (Epic 5.5.3 — units are the store)', () => {
       const mock = new MockExecutor()
       mock.addFixture({ command: SYSTEMCTL, result: { stdout: '', stderr: '', exitCode: 0 } })
       mock.addFixture({ command: ZFS, result: { stdout: '', stderr: '', exitCode: 0 } })
-      await writeTaskUnits(mock, dir, makeTask({ name: 'a' }))
-      await writeTaskUnits(mock, dir, makeTask({ name: 'b' }))
-      const statuses = await collectTaskStatuses(mock, dir)
+      const store = replicationTasks(dir)
+      await store.writeTaskUnits(mock, makeTask({ name: 'a' }))
+      await store.writeTaskUnits(mock, makeTask({ name: 'b' }))
+      // own.13 fold: the list door reads the store once and passes its items.
+      const list = await store.list()
+      assert.equal(list.code, 'ok')
+      const statuses = await store.collectStatuses(mock, list.code === 'ok' ? list.items : [])
       assert.deepEqual(statuses.map(s => s.task.name).sort(), ['a', 'b'])
     }
     finally {

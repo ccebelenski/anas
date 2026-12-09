@@ -1,12 +1,9 @@
 import type { AhrPool, AhrScrubSchedule, LastScrub, PeriodicScrubState, ScrubCadence, ScrubRunning } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
-import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { ForeignUnitError, parseScrubServiceUnit, readScrubTimerNext, removeScrubUnits, SCRUB_SERVICE_NAME, SCRUB_TIMER_NAME, scrubUnitsAreForeign, writeScrubUnits } from './scrub-schedule-units.js'
-// The ONE systemd unit dir constant (env-overridable for tests) — reused, not
-// duplicated: the snapshot store owns it.
-import { SYSTEMCTL } from './service-reload.js'
 import { DEFAULT_SYSTEMD_DIR } from './snapshot-schedule-units.js'
+import { execSystemctl, readUnitFileOutcome } from './systemd-unit-store.js'
 
 /**
  * Periodic SCRUB — uniform surface, filesystem-native backend (Epic 17.5 +
@@ -71,16 +68,14 @@ type ScrubScheduleRead
 // Module-private (not in scrub-schedule-units.ts): an export there is an
 // "action" the self-heal decision tree's checker counts.
 async function readScrubScheduleChecked(dir: string): Promise<ScrubScheduleRead> {
-  let content: string
-  try {
-    content = await readFile(join(dir, SCRUB_SERVICE_NAME), 'utf-8')
-  }
-  catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT')
+  const read = await readUnitFileOutcome(join(dir, SCRUB_SERVICE_NAME))
+  if (read.state === 'error') {
+    const err = read.error as NodeJS.ErrnoException
+    if (err.code === 'ENOENT')
       return { state: 'absent' }
-    return { state: 'unreadable', reason: `${SCRUB_SERVICE_NAME} could not be read (${(err as NodeJS.ErrnoException).code ?? (err instanceof Error ? err.message : String(err))})` }
+    return { state: 'unreadable', reason: `${SCRUB_SERVICE_NAME} could not be read (${err.code ?? (read.error instanceof Error ? read.error.message : String(read.error))})` }
   }
-  const schedule = parseScrubServiceUnit(content)
+  const schedule = parseScrubServiceUnit(read.text)
   return schedule
     ? { state: 'ok', schedule }
     : { state: 'unreadable', reason: `${SCRUB_SERVICE_NAME} carries no schedule that parses` }
@@ -218,7 +213,7 @@ export function mdcheckToggleArgs(enabled: boolean): string[] {
  */
 async function readIsEnabled(executor: CommandExecutor, unit: string): Promise<boolean | null> {
   try {
-    const r = await executor.exec(SYSTEMCTL, isEnabledArgs(unit))
+    const r = await execSystemctl(executor, isEnabledArgs(unit))
     if (r.stdout.trim() !== '')
       return parseIsEnabled(r.stdout)
     // A unit that does not exist is not enabled (older systemd says so on
@@ -445,7 +440,7 @@ export async function setAhrScrubEnabled(
 async function setMdcheck(executor: CommandExecutor, on: boolean): Promise<void> {
   const verb = on ? 'restore' : 'disable'
   try {
-    const r = await executor.exec(SYSTEMCTL, mdcheckToggleArgs(on))
+    const r = await execSystemctl(executor, mdcheckToggleArgs(on))
     if (r.exitCode !== 0)
       console.error(`scrub-schedules: could not ${verb} the mdcheck timers: ${r.stderr.trim() || `exit ${r.exitCode}`}`)
   }

@@ -1,8 +1,10 @@
 import type { ZodType } from 'zod'
-import type { CommandExecutor } from '../executor/types.js'
-import { readdir, readFile, unlink } from 'node:fs/promises'
+import type { CommandExecutor, ExecResult } from '../executor/types.js'
+import { readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { hasControlChars } from '@anas/shared'
+import { writeFileAtomic } from './config-writer.js'
+import { SYSTEMCTL } from './service-reload.js'
 
 /**
  * The ONE systemd unit-store helper module — the plumbing every ANAS unit-store
@@ -109,10 +111,117 @@ export function quoteExecArg(a: string): string {
   return out
 }
 
+/**
+ * One unit file read as utf-8 text, or the raw ERROR — the plumbing keeping the
+ * filesystem's answer and leaving the policy to the caller, because the unit
+ * stores draw the absent/unreadable line differently (a task read treats
+ * ENOENT and ENOTDIR as absent; the scrub read treats only ENOENT so, and
+ * a list turns every error into an unreadable row).
+ */
+export type UnitFileRead
+  = | { state: 'text', text: string }
+    | { state: 'error', error: unknown }
+
+/** Read one unit file, handing back its text or the error that stopped the read. */
+export async function readUnitFileOutcome(path: string): Promise<UnitFileRead> {
+  try {
+    return { state: 'text', text: await readFile(path, 'utf-8') }
+  }
+  catch (error) {
+    return { state: 'error', error }
+  }
+}
+
 /** Read one unit file as utf-8 text; null when absent or unreadable. */
 export async function readUnitFile(dir: string, name: string): Promise<string | null> {
+  const read = await readUnitFileOutcome(join(dir, name))
+  return read.state === 'text' ? read.text : null
+}
+
+/**
+ * A unit file's text before a write — null only when there is no file (ENOENT);
+ * any OTHER error THROWS, because a rollback that cannot read what it must
+ * restore has to fail rather than overwrite with a guess.
+ */
+export async function readUnitFilePrior(path: string): Promise<string | null> {
+  const read = await readUnitFileOutcome(path)
+  if (read.state === 'text')
+    return read.text
+  if ((read.error as NodeJS.ErrnoException).code === 'ENOENT')
+    return null
+  throw read.error
+}
+
+/**
+ * Write a unit file's text in place (utf-8, default mode) — the plain writer
+ * the node pairs use, whose file bytes are what they have always been. Throws;
+ * the caller owns the rollback.
+ */
+export async function writeUnitFile(dir: string, name: string, text: string): Promise<void> {
+  await writeFile(join(dir, name), text, 'utf-8')
+}
+
+/**
+ * Write a unit file atomically (temp + rename, mode 0o644) — the task store's
+ * writer: a crash or a full disk never leaves a truncated unit, and an edit
+ * keeps the file's content all-or-nothing. Throws.
+ */
+export async function writeUnitFileAtomic(path: string, data: string): Promise<void> {
+  await writeFileAtomic(path, data, { mode: 0o644 })
+}
+
+/** Remove a unit file, letting a failure THROW (the strict counterpart of {@link unlinkQuiet}). */
+export async function removeUnitFile(path: string): Promise<void> {
+  await unlink(path)
+}
+
+/**
+ * The outcome of removing one unit file, as a code: it went, it was already
+ * absent (the goal state holds), or it could not be removed and here is the
+ * error. The task stores' remover reports the last one to the operator; a
+ * boolean cannot tell "already gone" from "still there".
+ */
+export type UnitFileRemoval
+  = | { state: 'removed' }
+    | { state: 'absent' }
+    | { state: 'failed', error: unknown }
+
+/** Remove one unit file, handing the outcome back as a {@link UnitFileRemoval}. */
+export async function removeUnitFileOutcome(path: string): Promise<UnitFileRemoval> {
   try {
-    return await readFile(join(dir, name), 'utf-8')
+    await unlink(path)
+    return { state: 'removed' }
+  }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+      return { state: 'absent' }
+    return { state: 'failed', error }
+  }
+}
+
+/**
+ * Every entry NAME in a directory, or the raw ERROR — the plumbing keeps the
+ * filesystem's answer; the caller decides what ENOENT means to it (an empty
+ * stamp dir, an absent unit dir, or an unlistable one).
+ */
+export type DirListing
+  = | { code: 'ok', names: string[] }
+    | { code: 'unreadable', error: unknown }
+
+/** List a directory's entry names, or hand back the error that stopped the read. */
+export async function readDirNames(dir: string): Promise<DirListing> {
+  try {
+    return { code: 'ok', names: await readdir(dir) }
+  }
+  catch (error) {
+    return { code: 'unreadable', error }
+  }
+}
+
+/** A file's mtime in epoch ms, or null for any stat error (vanished or unreadable). */
+export async function unitFileMtimeMs(path: string): Promise<number | null> {
+  try {
+    return (await stat(path)).mtimeMs
   }
   catch {
     return null
@@ -126,23 +235,10 @@ export async function readUnitFile(dir: string, name: string): Promise<string | 
  * depends on what other units say — checks `complete`.
  */
 export async function listServiceUnitsChecked(dir: string, prefix: string): Promise<{ files: string[], complete: boolean }> {
-  let files: string[]
-  try {
-    files = await readdir(dir)
-  }
-  catch {
+  const listing = await readDirNames(dir)
+  if (listing.code === 'unreadable')
     return { files: [], complete: false }
-  }
-  return { files: files.filter(f => f.startsWith(prefix) && f.endsWith('.service')), complete: true }
-}
-
-/**
- * All `<prefix>*.service` file NAMES in a unit dir (fail-open to [] — an
- * unreadable unit dir means an empty store, which is exactly how a node with
- * no schedules of this kind reads).
- */
-export async function listServiceUnits(dir: string, prefix: string): Promise<string[]> {
-  return (await listServiceUnitsChecked(dir, prefix)).files
+  return { files: listing.names.filter(f => f.startsWith(prefix) && f.endsWith('.service')), complete: true }
 }
 
 /**
@@ -158,19 +254,55 @@ export function systemdTimersStampDir(): string {
   return process.env.ANAS_TIMERS_STAMP_DIR ?? '/var/lib/systemd/timers'
 }
 
-/** Delete a file quietly — a missing file is fine, the goal state already holds. */
-export async function unlinkQuiet(path: string): Promise<void> {
+/**
+ * Delete a file quietly — a missing file is fine, the goal state already holds.
+ * Returns whether the file was actually removed (false on any error), so a
+ * sweep that logs what it deleted can tell the difference.
+ */
+export async function unlinkQuiet(path: string): Promise<boolean> {
   try {
     await unlink(path)
+    return true
   }
   catch {
     // Missing file is fine — the goal state (absent) already holds.
+    return false
   }
+}
+
+/**
+ * Run one systemctl call and hand back its result — the plumbing's ONE place
+ * that names the binary. It throws only when the executor cannot START the
+ * command; a nonzero EXIT is the caller's to read (some ignore it, some branch).
+ */
+export async function execSystemctl(executor: CommandExecutor, args: string[]): Promise<ExecResult> {
+  return executor.exec(SYSTEMCTL, args)
 }
 
 /** Run one systemctl call, throwing its stderr on a nonzero exit. */
 export async function runSystemctl(executor: CommandExecutor, args: string[]): Promise<void> {
-  const r = await executor.exec('/usr/bin/systemctl', args)
+  const r = await execSystemctl(executor, args)
   if (r.exitCode !== 0)
     throw new Error(r.stderr.trim() || `systemctl ${args.join(' ')} exited with code ${r.exitCode}`)
+}
+
+/**
+ * Run one systemctl call best-effort: a failure to START the command is
+ * swallowed and its EXIT CODE is not checked (the goal state holds either way).
+ * Returns whether the command ran at all — a reset of nothing must not throw,
+ * but a caller that reports success can tell "it ran" from "it could not".
+ */
+export async function runSystemctlBestEffort(executor: CommandExecutor, args: string[]): Promise<boolean> {
+  return execSystemctl(executor, args).then(() => true, () => false)
+}
+
+/**
+ * Start a unit without blocking — `systemctl start --no-block <unit>` — so the
+ * caller owns the run's timeout. A nonzero start throws with the command's
+ * stderr, or the exit-code sentence when it said nothing.
+ */
+export async function startUnitNoBlock(executor: CommandExecutor, unit: string): Promise<void> {
+  const r = await execSystemctl(executor, ['start', '--no-block', unit])
+  if (r.exitCode !== 0)
+    throw new Error(r.stderr.trim() || `systemctl start ${unit} exited with code ${r.exitCode}`)
 }

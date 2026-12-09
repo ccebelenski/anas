@@ -3,6 +3,7 @@ import type { RunResultContext, SystemdRunResult } from './systemd-status.js'
 import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { BACKUP_SKIPPED_OFF_WEEK } from '@anas/shared'
+import { JOURNALCTL, SYSTEMCTL } from './service-reload.js'
 import { deriveRunResult, hasRetainedRunHistory, parseShow, parseSystemdTimestamp } from './systemd-status.js'
 
 /**
@@ -24,25 +25,21 @@ import { deriveRunResult, hasRetainedRunHistory, parseShow, parseSystemdTimestam
  * Every read fails OPEN, so one unreadable source never blanks a row. Nothing
  * is persisted (stateless — systemd and journald are the record).
  *
- * **A unit's journal starts when its unit file was created.** journald keys
- * history by unit NAME, so a task or schedule deleted and re-created under the
- * same name would otherwise inherit its predecessor's result lines (the timer
- * stamp is unlinked with the unit, the journal is not). Every journal read here
- * is bounded by the service unit file's BIRTH time ({@link readUnitFileBirth}):
- * the stores rewrite a unit in place (`writeFile` truncates the same inode), so
- * an edit keeps the birth time and the unit's history, while a delete + create
- * is a new file with a new birth time and starts clean.
+ * **A unit's journal starts when the unit was created.** journald keys history
+ * by unit NAME, so a task or schedule deleted and re-created under the same
+ * name would otherwise inherit its predecessor's result lines (the timer stamp
+ * is unlinked with the unit, the journal is not). The BOUND is the store's to
+ * name, never this module's: a store that writes a unit in place bounds at the
+ * file's birth ({@link readUnitFileBirth}), and a store that writes by atomic
+ * rename (the task stores' shared writer) carries the instant the unit was
+ * created in the unit itself and bounds at that (task-units.ts
+ * `taskUnitCreatedAtMs`); only a delete + create starts clean. Every caller
+ * passes the read its store built — there is no module-level directory a read
+ * can fall back to.
  */
 
-const SYSTEMCTL = '/usr/bin/systemctl'
-const JOURNALCTL = '/usr/bin/journalctl'
-/**
- * Where the stores write their units — the same default and override every
- * store's `DEFAULT_SYSTEMD_DIR` and the server's `systemdDir` use.
- */
-const UNIT_FILE_DIR = process.env.ANAS_SYSTEMD_DIR ?? '/etc/systemd/system'
 /** How many recent journald lines a journal read returns (the detail views show them verbatim). */
-export const JOURNAL_TAIL = 200
+const JOURNAL_TAIL = 200
 /** The service properties a status derivation reads — the ONE list. */
 export const SERVICE_STATUS_PROPS = 'ActiveState,Result,ExecMainStatus,ExecMainExitTimestamp,InactiveEnterTimestamp'
 /**
@@ -112,7 +109,7 @@ export function execSystemctlShow(executor: CommandExecutor, unit: string, props
 const FAILED_SHOW_READS = new WeakSet<Record<string, string>>()
 
 /** Did this prop map come from a `systemctl show` that could not answer? */
-export function showReadFailed(props: Record<string, string>): boolean {
+function showReadFailed(props: Record<string, string>): boolean {
   return FAILED_SHOW_READS.has(props)
 }
 
@@ -153,8 +150,24 @@ export async function showUnitPropsStrict(executor: CommandExecutor, unit: strin
   return parseShow(r.stdout)
 }
 
+/**
+ * A unit's bare `ActiveState` (`systemctl show -p ActiveState --value`), or
+ * null when the command threw or exited non-zero — the delete gates' "did the
+ * timer actually stop?" read (own.13 2a). No `TZ`: a state word needs none,
+ * and the original read set none.
+ */
+export async function showUnitActiveStateValue(executor: CommandExecutor, unit: string): Promise<string | null> {
+  try {
+    const r = await executor.exec(SYSTEMCTL, ['show', '-p', 'ActiveState', '--value', unit])
+    return r.exitCode === 0 ? r.stdout.trim() : null
+  }
+  catch {
+    return null
+  }
+}
+
 /** The service's {@link SERVICE_STATUS_PROPS} snapshot (fail-open to {}). */
-export function readServiceStatusProps(executor: CommandExecutor, serviceUnit: string): Promise<Record<string, string>> {
+function readServiceStatusProps(executor: CommandExecutor, serviceUnit: string): Promise<Record<string, string>> {
   return showUnitProps(executor, serviceUnit, SERVICE_STATUS_PROPS)
 }
 
@@ -176,7 +189,7 @@ export function unitFileBirthMs(st: { birthtimeMs: number, ctimeMs: number }): n
 }
 
 /** {@link unitFileBirthMs} of `<unitDir>/<unit>` (fail-open to null — no bound). */
-export async function readUnitFileBirth(unit: string, unitDir: string = UNIT_FILE_DIR): Promise<number | null> {
+export async function readUnitFileBirth(unit: string, unitDir: string): Promise<number | null> {
   try {
     return unitFileBirthMs(await stat(join(unitDir, unit)))
   }
@@ -186,21 +199,36 @@ export async function readUnitFileBirth(unit: string, unitDir: string = UNIT_FIL
 }
 
 /**
+ * Where a journal read starts. One explicit value per outcome (own.13 1a):
+ * `file-birth` asks the unit file's birth in the read's own directory,
+ * `instant` uses an instant the caller already knows (a store's marked
+ * `createdAt`), and `none` reads unbounded (a unit file that is gone).
+ */
+export type JournalBound
+  = | { from: 'file-birth' }
+    | { from: 'instant', ms: number }
+    | { from: 'none' }
+
+/**
  * The bounded recent journald tail of a service unit, `short-iso`, as a raw
  * text blob (labeled recent-only forensics — it rotates, older history simply
- * ages out), from the unit file's birth on (`--since @<s>`, see the module
- * note — a re-created unit never shows its predecessor's lines). Fail-open to
- * '' so a journald hiccup never breaks a view; an unreadable unit file reads
- * unbounded.
+ * ages out), from the bound the caller names (see the module note — a
+ * re-created unit never shows its predecessor's lines). Fail-open to '' so a
+ * journald hiccup never breaks a view; an unreadable unit file reads unbounded.
  */
 export async function readUnitJournal(
   executor: CommandExecutor,
   unit: string,
-  unitDir: string = UNIT_FILE_DIR,
+  bound: JournalBound,
+  unitDir: string,
 ): Promise<string> {
   try {
-    const birth = await readUnitFileBirth(unit, unitDir)
-    const since = birth === null ? [] : ['--since', `@${Math.floor(birth / 1000)}`]
+    const sinceMs = bound.from === 'none'
+      ? null
+      : bound.from === 'instant'
+        ? bound.ms
+        : await readUnitFileBirth(unit, unitDir)
+    const since = sinceMs === null ? [] : ['--since', `@${Math.floor(sinceMs / 1000)}`]
     const r = await executor.exec(JOURNALCTL, ['-u', unit, ...since, '-n', String(JOURNAL_TAIL), '-o', 'short-iso', '--no-pager'])
     return r.exitCode === 0 ? r.stdout.trim() : ''
   }
@@ -227,7 +255,7 @@ export function isRunActive(props: Record<string, string>): boolean {
 }
 
 /** journalctl `short-iso` line → its timestamp as ISO, or null. */
-export function parseJournalTimestamp(line: string): string | null {
+function parseJournalTimestamp(line: string): string | null {
   const stamp = line.split(' ')[0]
   if (!stamp)
     return null
@@ -483,12 +511,12 @@ export interface UnitRunStatusOptions {
   /** The kind's live-result map; default the shared systemd map. */
   mapLive?: (props: Record<string, string>, ctx: RunResultContext) => UnitRunResult
   /**
-   * The journal read, when the caller already has (or will need) the tail —
-   * the detail views and the task kinds' last-success lookup pass theirs
-   * (a {@link readOnce}) so the unit is read once per row. Default: a fresh
-   * {@link readUnitJournal} of the service, made only if a rung needs it.
+   * The journal read for this unit — REQUIRED, because only the store that
+   * wrote the unit knows where its history starts (the module note). The
+   * caller passes its store's member (a {@link readOnce} where one read must
+   * serve the rungs and a last-success lookup too).
    */
-  readJournal?: () => Promise<string>
+  readJournal: () => Promise<string>
 }
 
 /**
@@ -510,7 +538,7 @@ export async function deriveUnitRunStatus(
   const last = await deriveLastRun({
     serviceProps,
     liveResult: mapLive(serviceProps, { enabled: opts.enabled }),
-    readJournal: opts.readJournal ?? (() => readUnitJournal(executor, opts.serviceUnit)),
+    readJournal: opts.readJournal,
     lastTriggerRaw: timerProps.LastTriggerUSec,
   })
   return {

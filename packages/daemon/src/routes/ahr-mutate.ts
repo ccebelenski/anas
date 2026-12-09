@@ -7,6 +7,7 @@ import type { Advisory, Gate, GuardReads, GuardSpec, ObjectView, Refusal } from 
 import type { AhrLayoutDisk } from '../services/ahr-layout.js'
 import type { DiskIdentityCache } from '../services/disk-identity-cache.js'
 import type { IscsiPaths } from '../services/iscsi.js'
+import type { PoolReferenceStores } from '../services/pool-references.js'
 import { lstat } from 'node:fs/promises'
 import { dirname, join, relative, resolve as resolvePath } from 'node:path'
 import { AhrCreateRequest, AhrMirrorReconcileRequest, AhrMountpointRequest, AhrParityRewriteRequest, AhrRepairRequest, AhrScrubJobDetail, configPathKey, isComposableDisk, PoolName } from '@anas/shared'
@@ -343,6 +344,8 @@ export interface AhrMutationRouteOptions {
    * and schedules that reference the pool. Absent ⇒ these kinds are not checked.
    */
   systemdDir?: string
+  /** The server's task stores (own.13 2a fold); absent, each is built from `systemdDir`. */
+  stores?: PoolReferenceStores
   /** mdadm.conf location (ANAS_MDADM_CONF, else the node's file); the server always resolves it. */
   mdadmConfPath: string
   /** Pool mount-base override (else ANAS_AHR_MOUNT_BASE / /mnt/anas-ahr). */
@@ -413,7 +416,7 @@ const AHR_JOB_OPERATIONS = [
  * routes/ahr.ts.
  */
 export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutationRouteOptions) {
-  const { executor, jobQueue, confirmStore, diskIdentityCache, fstabPath, mdadmConfPath, mountBase, kernelRelease, smbConfPath, exportsPath, systemdDir } = opts
+  const { executor, jobQueue, confirmStore, diskIdentityCache, fstabPath, mdadmConfPath, mountBase, kernelRelease, smbConfPath, exportsPath, systemdDir, stores } = opts
   const iscsiPaths = opts.iscsiPaths ?? {}
   const intentDir = opts.intentDir ?? defaultAhrIntentDir()
 
@@ -463,6 +466,7 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
       ...(smbConfPath ? { smbConfPath } : {}),
       ...(exportsPath ? { exportsPath } : {}),
       ...(systemdDir ? { systemdDir } : {}),
+      ...(stores ? { stores } : {}),
       ...(fstabPath ? { fstabPath } : {}),
     })
   }

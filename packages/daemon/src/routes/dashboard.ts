@@ -24,9 +24,13 @@ import type { FastifyInstance } from 'fastify'
 import type { AbandonedChild } from '../executor/deadline.js'
 import type { CommandExecutor } from '../executor/types.js'
 import type { JobQueue } from '../jobs/queue.js'
+import type { BackupTaskStore } from '../services/backup-units.js'
+import type { CloudTaskStore } from '../services/cloud-units.js'
 import type { DiskIdentityCache } from '../services/disk-identity-cache.js'
 import type { IscsiPaths } from '../services/iscsi.js'
+import type { ReplicationTaskStore } from '../services/replication-units.js'
 import type { SharePathProbe } from '../services/share-path.js'
+import type { SnapshotScheduleStore } from '../services/snapshot-schedule-units.js'
 import { readFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { basename } from 'node:path'
@@ -43,18 +47,19 @@ import { ahrConfDashboardMessage } from '../services/ahr-conf-unreadable.js'
 import { buildFailedCreateWarnings, withAhrCreateStatus } from '../services/ahr-create-status.js'
 import { collectAhrTelemetry } from '../services/ahr-io.js'
 import { buildAhrCapacityWarnings, collectAhrPoolBriefs, collectAhrWarnings } from '../services/ahr-topology.js'
-import { collectBackupWarnings } from '../services/backup-units.js'
-import { collectCloudWarnings } from '../services/cloud-units.js'
+import { backupTasks } from '../services/backup-units.js'
+import { cloudTasks } from '../services/cloud-units.js'
 import { ConfigFileUnreadableError } from '../services/config-file-owner.js'
 import { nfsExports } from '../services/exports-owner.js'
 import { collectIscsiWarnings } from '../services/iscsi-warnings.js'
 import { mdadmConf } from '../services/mdadm-conf-owner.js'
 import { collectMountWarnings } from '../services/mounts.js'
-import { buildReplicationWarnings, deriveTaskStatus, driftUnreadTasks, readAllTasksChecked } from '../services/replication-units.js'
+import { buildReplicationWarnings, driftUnreadTasks, replicationTasks } from '../services/replication-units.js'
 import { restoreJobsOf } from '../services/restore-mark.js'
 import { checkSharePaths, isSambaTemplatedPath, notMountedSentence } from '../services/share-path.js'
 import { smbShares } from '../services/smb-conf-owner.js'
-import { collectScheduleWarnings } from '../services/snapshot-schedule-units.js'
+import { snapshotSchedules } from '../services/snapshot-schedule-units.js'
+import { listIsComplete } from '../services/task-units.js'
 import { collectDiskInventory } from './disks.js'
 
 const ARCSTATS_PATH = '/proc/spl/kstat/zfs/arcstats'
@@ -113,6 +118,18 @@ export async function dashboardRoutes(
     exportsPath: string
     /** systemd unit dir — replication task store, for failure warnings (5.5.3). */
     systemdDir: string
+    /**
+     * The backup and cloud task stores (own.13), built once by the server on the
+     * same unit dir (their unit trees are `anas-backup-*` / `anas-cloud-*`).
+     * Absent, each is built here from `systemdDir` — the way a route test that
+     * registers the dashboard alone gets its dir.
+     */
+    backupStore?: BackupTaskStore
+    cloudStore?: CloudTaskStore
+    /** The replication task store (own.13), built once by the server on `systemdDir`; absent, built here. */
+    replicationStore?: ReplicationTaskStore
+    /** The snapshot schedule store (own.13 1b), built once by the server on `systemdDir`; absent, built here. */
+    scheduleStore?: SnapshotScheduleStore
     /** /etc/fstab location — for failing-mount warnings (Epic 18). */
     fstabPath: string
     /** storage.cfg location for read-only PVE tagging (undefined = default). */
@@ -128,6 +145,12 @@ export async function dashboardRoutes(
   },
 ) {
   const { executor, jobQueue, diskIdentityCache, smbConfPath, exportsPath, systemdDir, fstabPath, storagePath, mdadmConfPath, ahrIntentDir, iscsiPaths } = opts
+  // The server builds each store once and passes it (own.13); the `??` build is
+  // only for a test registering this route module alone, with no server above it.
+  const backupStore = opts.backupStore ?? backupTasks(systemdDir)
+  const cloudStore = opts.cloudStore ?? cloudTasks(systemdDir)
+  const replicationStore = opts.replicationStore ?? replicationTasks(systemdDir)
+  const scheduleStore = opts.scheduleStore ?? snapshotSchedules(systemdDir)
   const sectionBudgetMs = opts.sectionBudgetMs ?? DASHBOARD_SECTION_BUDGET_MS
 
   // A pool mid-create must not card as a CRITICAL failure for the whole build
@@ -187,11 +210,11 @@ export async function dashboardRoutes(
       // unavailable with the error's message as the reason — and never
       // answers [] for a read it could not make.
       readSection('mounts', [] as DashboardWarning[], exec => collectMountWarnings(exec, { fstabPath, storagePath, mdadmConfPath })),
-      readSection('backup', [] as DashboardWarning[], (exec, incomplete) => collectBackupWarnings(exec, systemdDir, incomplete)),
+      readSection('backup', [] as DashboardWarning[], (exec, incomplete) => backupStore.collectWarnings(exec, incomplete)),
       // Cloud sync (rclone.2): failed/overdue enabled tasks → 'cloud' warnings,
       // the same rule and the same code backup's go through (task-units.ts with
       // the cloud descriptor). Healthy and disabled tasks contribute nothing.
-      readSection('cloud', [] as DashboardWarning[], (exec, incomplete) => collectCloudWarnings(exec, systemdDir, incomplete)),
+      readSection('cloud', [] as DashboardWarning[], (exec, incomplete) => cloudStore.collectWarnings(exec, incomplete)),
       // AHR (11.10): only bad states card (degraded/failed/readonly/halted
       // expansion); healthy pools contribute nothing.
       readSection('ahr', [] as DashboardWarning[], exec => collectAhrWarnings(exec, ahrIntentDir, ahrCreateStatus, mdadmConfPath)),
@@ -200,7 +223,7 @@ export async function dashboardRoutes(
       readSection('ahrPools', [] as AhrPoolBrief[], (exec, incomplete) => collectAhrPoolBriefs(exec, mdadmConfPath, ahrCreateStatus, incomplete)),
       // Snapshot schedules (17.7): failed/overdue enabled schedules → 'schedule'
       // warnings; healthy/idle and disabled contribute nothing.
-      readSection('schedules', [] as DashboardWarning[], (exec, incomplete) => collectScheduleWarnings(exec, systemdDir, incomplete)),
+      readSection('schedules', [] as DashboardWarning[], (exec, incomplete) => scheduleStore.collectWarnings(exec, incomplete)),
       // iSCSI (iscsi.5): the saveconfig ⟷ configfs diff → 'iscsi' warnings. A
       // boot restore whose backing device was missing reports systemd SUCCESS
       // and silently drops the LUN, so this PULL is the ONLY place a missing
@@ -279,14 +302,15 @@ export async function dashboardRoutes(
    *  tasks". A throw makes the section unavailable.
    */
   async function collectReplicationWarnings(exec: CommandExecutor, incomplete: (reason: string) => void): Promise<DashboardWarning[]> {
-    const { tasks, complete } = await readAllTasksChecked(systemdDir)
-    if (!complete)
+    const list = await replicationStore.list()
+    const tasks = list.code === 'ok' ? list.items : []
+    if (!listIsComplete(list))
       incomplete(`the replication task units in ${systemdDir} could not all be read`)
     // repl.drift (coordinator's decision): the dashboard opens no ssh. A
     // target on this node is read live (a local `zfs get`); a peer or remote
     // target's drift is what its last run recorded, as of that run. A READ
     // only — nothing here notifies.
-    const statuses = await Promise.all(tasks.map(t => deriveTaskStatus(exec, t, undefined, undefined, { remoteDriftFromLastRun: true })))
+    const statuses = await Promise.all(tasks.map(t => replicationStore.deriveStatus(exec, t, undefined, undefined, { remoteDriftFromLastRun: true })))
     // cr3.followup: a row whose status systemd could not answer derives
     // `unknown`, which warns about nothing — as the task stores' collector
     // does, it is reported incomplete, and with no readable row the section

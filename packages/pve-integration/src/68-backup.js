@@ -1979,48 +1979,18 @@
      * as the last good read (with its time), and an empty grid says the list
      * could not be read instead of "No backup tasks defined".
      */
-    // cr3.followup: list the task units the daemon could not read (each
-    // { name, reason }, both encoded) above the grid, or hide the note when
-    // there are none. Rows they are not: no verb can act on a task nobody
-    // could read.
+    // cr3.followup: list the task units the daemon could not read above the
+    // grid, or hide the note when there are none. Rows they are not: no verb
+    // can act on a task nobody could read. The builder is shared (00-core.js)
+    // so the cloud, replication and schedules grids say it the same way; this
+    // wrapper keeps the panel's own noun and its exported name (a harness asks
+    // it), and its rendered HTML is what it always was.
     function unreadableTasksHtml(list) {
-        var items = [];
-        var src = isArray(list) ? list : [];
-        for (var i = 0; i < src.length; i++) {
-            var u = src[i] || {};
-            if (typeof u.name !== 'string' || !u.name) {
-                continue;
-            }
-            items.push('<li><span style="font-family:monospace;">' + enc(u.name) + '</span>: '
-                + enc(typeof u.reason === 'string' && u.reason ? u.reason : t('the reason was not given')) + '</li>');
-        }
-        if (!items.length) {
-            return '';
-        }
-        return '<div style="font-size:12px;color:var(--anas-danger,#c23b2c);">'
-            + '<i class="fa fa-exclamation-triangle" style="margin-right:6px;"></i>'
-            + enc(t('Backup tasks that could not be read') + ' (' + items.length + '). '
-                + t('They are not listed below and cannot be run, edited or deleted from here until their units can be read'))
-            + ':<ul style="margin:4px 0 0 18px;padding:0;">' + items.join('') + '</ul></div>';
+        return ANAS.unreadableUnitsHtml(list, t('Backup tasks'));
     }
 
     function showUnreadableTasks(view, list) {
-        var note = null;
-        try {
-            note = view && view.down ? view.down('#backupUnreadableNote') : null;
-        } catch (e) {
-            note = null;
-        }
-        if (!note) {
-            return;
-        }
-        try {
-            var html = unreadableTasksHtml(list);
-            note.update(html);
-            note.setHidden(!html);
-        } catch (e2) {
-            ANAS.warn('backup unreadable-task note failed: ' + ANAS.errText(e2));
-        }
+        ANAS.showUnreadableNote(view, 'backupUnreadableNote', list, t('Backup tasks'));
     }
 
     function showTaskLoadFailure(view, grid, reason) {

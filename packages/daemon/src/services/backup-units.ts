@@ -1,8 +1,6 @@
-import type { BackupArchiveConsistency, BackupExpandedArchive, BackupPruneResult, BackupRunResult, BackupTask, BackupTransientSnapshot, DashboardWarning } from '@anas/shared'
+import type { BackupArchiveConsistency, BackupExpandedArchive, BackupPruneResult, BackupTask, BackupTransientSnapshot } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
-import type { JobQueue } from '../jobs/queue.js'
-import type { BackupTrigger, CadenceGateDecision } from './backup-cadence.js'
-import type { RunActiveState, SuperviseRunOptions, TaskUnitKind, TaskUnitRead, UnreadableTaskUnit } from './task-units.js'
+import type { SuperviseRunOptions, TaskUnitKind } from './task-units.js'
 import type { TaskHelperResult } from './unit-run-status.js'
 import { BACKUP_SKIP_EXIT_CODE, BackupTask as BackupTaskSchema } from '@anas/shared'
 import { DISABLED_HISTORY_NOTE, parseSystemdTimestamp } from './systemd-status.js'
@@ -16,35 +14,7 @@ import { quoteExecArg, refuseControlChars } from './systemd-unit-store.js'
 // with its own descriptor (rclone.2). Everything below hands it
 // BACKUP_UNIT_KIND and keeps the signature backup's callers have always
 // imported.
-import {
-  buildTaskWarnings,
-  clearCancelledRunFailedState as clearCancelledRunFailedStateGeneric,
-  collectTaskWarnings,
-  deriveTaskRunResult,
-  deriveTaskStatus as deriveTaskStatusGeneric,
-  deriveTriggerSource as deriveTriggerSourceGeneric,
-  effectiveSchedule as effectiveScheduleGeneric,
-  failureDetailFromJournal as failureDetailFromJournalGeneric,
-  gateRun as gateRunGeneric,
-  parseTaskUnit,
-  readAllTaskUnits,
-  readAllTaskUnitsChecked,
-  readLastSuccessAt as readLastSuccessAtGeneric,
-  readRecentJournal as readRecentJournalGeneric,
-  readRunActive as readRunActiveGeneric,
-  readTaskUnit,
-  readTaskUnitOrThrow,
-  readUnitTexts as readUnitTextsGeneric,
-  removeTaskUnits as removeTaskUnitsGeneric,
-  runningDirectJobFields as runningDirectJobFieldsGeneric,
-  runningDirectJobProgress as runningDirectJobProgressGeneric,
-  runningRunConflictMessage as runningRunConflictMessageGeneric,
-  serviceUnitName as serviceUnitNameGeneric,
-  superviseTaskRun,
-  taskFileExists as taskFileExistsGeneric,
-  timerUnitName as timerUnitNameGeneric,
-  writeTaskUnitFiles,
-} from './task-units.js'
+import { collectTaskWarnings, effectiveSchedule, listTaskUnits, parseTaskUnit, superviseTaskRun, taskStore } from './task-units.js'
 import { parseHelperResult as parseHelperResultGeneric } from './unit-run-status.js'
 
 /**
@@ -100,13 +70,6 @@ export const BACKUP_UNIT_KIND: TaskUnitKind = {
 
 export { DEFAULT_SYSTEMD_DIR, runFailed, validateSchedule } from './task-units.js'
 
-export function serviceUnitName(name: string): string {
-  return serviceUnitNameGeneric(BACKUP_UNIT_KIND, name)
-}
-export function timerUnitName(name: string): string {
-  return timerUnitNameGeneric(BACKUP_UNIT_KIND, name)
-}
-
 // --- Runner argv -------------------------------------------------------------
 
 /** The argv the timer passes to the runner (which POSTs the run job + polls it). */
@@ -135,14 +98,20 @@ export function runnerArgs(task: BackupTask): string[] {
  * {@link quoteExecArg} — the `--name` value was unquoted until cr.51r. The
  * marker JSON is safe by construction (`JSON.stringify` escapes every control
  * character onto its one line). Throws — the caller writes NOTHING.
+ *
+ * `createdAt` (own.13 0b) is the STORE's own field — when the unit came into
+ * being, ISO 8601 UTC — written beside the task's fields so an edit (an atomic
+ * rename that gives the file a new birth) keeps the task's journal history.
+ * The store always supplies it; a caller rendering for a parse proof may omit
+ * it, and no task schema ever sees it (zod strips it on the way back in).
  */
-export function renderServiceUnit(task: BackupTask): string {
+export function renderServiceUnit(task: BackupTask, createdAt?: string): string {
   refuseControlChars(task.name, 'task name')
   const execStart = [RUNNER_NODE, BACKUP_UNIT_KIND.runnerScript, ...runnerArgs(task).map(quoteExecArg)].join(' ')
   return [
     '[Unit]',
     `Description=ANAS backup task ${task.name}`,
-    `# ${TASK_MARKER}${JSON.stringify(task)}`,
+    `# ${TASK_MARKER}${JSON.stringify(createdAt === undefined ? task : { ...task, createdAt })}`,
     '',
     '[Service]',
     'Type=oneshot',
@@ -153,15 +122,6 @@ export function renderServiceUnit(task: BackupTask): string {
     `ExecStart=${execStart}`,
     '',
   ].join('\n')
-}
-
-/**
- * The OnCalendar expression a task's timer actually gets — a cadence generates
- * it, a raw-schedule task keeps its expression verbatim (see task-units.ts,
- * where the rule is shared with every other task kind).
- */
-export function effectiveSchedule(task: BackupTask): string {
-  return effectiveScheduleGeneric(task)
 }
 
 /**
@@ -186,16 +146,6 @@ export function renderTimerUnit(task: BackupTask): string {
     'WantedBy=timers.target',
     '',
   ].join('\n')
-}
-
-/**
- * Parse the canonical BackupTask out of a `.service` unit's body via its
- * `X-ANAS-Task=` line (with or without the leading `# `), zod-validated. Returns
- * null when the marker is absent or the JSON is invalid — the caller skips (and
- * warns about) such files, fail-open.
- */
-export function parseServiceUnit(content: string): BackupTask | null {
-  return parseTaskUnit(BACKUP_UNIT_KIND, content, BackupTaskSchema)
 }
 
 // --- The update contract (cr3.backup M4) ----------------------------------
@@ -272,80 +222,37 @@ export function mergeBackupTaskUpdate(stored: BackupTask, body: unknown): unknow
   return merged
 }
 
-// --- Store: read ------------------------------------------------------------
+// --- The store object -------------------------------------------------------
 
-/** All valid tasks parsed from `anas-backup-*.service` files (invalid → skipped). */
-export async function readAllTasks(dir: string): Promise<BackupTask[]> {
-  return readAllTaskUnits(BACKUP_UNIT_KIND, dir, BackupTaskSchema)
-}
-
-/**
- * cr3 (INVENTED-STATE-H1): every task, plus every `anas-backup-*.service` that
- * is there and could not be read or parsed — listed by name, never dropped.
- */
-export async function readAllTasksChecked(dir: string): Promise<{ tasks: BackupTask[], unreadable: UnreadableTaskUnit[] }> {
-  return readAllTaskUnitsChecked(BACKUP_UNIT_KIND, dir, BackupTaskSchema)
-}
+/** This store's parse of its marked JSON — the ONE copy the factory and the warning collector use. */
+/** Parse a unit's text as a backup task (null when it is not one) — the kind's public parse. */
+export const parseServiceUnit = (content: string) => parseTaskUnit(BACKUP_UNIT_KIND, content, BackupTaskSchema)
 
 /**
- * One task by name: the task, or null when its service file is ABSENT
- * (cr4 D-20). A file that is there and cannot be read throws
- * `TaskUnitUnreadableError` instead — never null, which a caller would take
- * for "no task" and act on.
+ * Backup's task store (own.13): the factory object with BACKUP_UNIT_KIND, the
+ * BackupTask schema, the unit rendering and the directory bound ONCE, plus the
+ * mapping of the shared supervision's helper result onto a backup run result
+ * (pbc's archive/retention vocabulary is this store's, not every kind's) and
+ * the shared warning collector over its ONE list answer.
  */
-export async function readTask(dir: string, name: string): Promise<BackupTask | null> {
-  return readTaskUnitOrThrow(BACKUP_UNIT_KIND, dir, name, BackupTaskSchema)
+export function backupTasks(dir: string) {
+  return {
+    ...taskStore<BackupTask>({
+      kind: BACKUP_UNIT_KIND,
+      parse: parseServiceUnit,
+      keyOf: task => task.name,
+      render: (task, createdAt) => ({ service: renderServiceUnit(task, createdAt), timer: renderTimerUnit(task) }),
+      runOperation: 'backup.task.run',
+    }, dir),
+    superviseRun: (executor: CommandExecutor, name: string, opts: SuperviseRunOptions = {}) =>
+      superviseRunAt(dir, executor, name, opts),
+    collectWarnings: async (executor: CommandExecutor, incomplete?: (reason: string) => void) =>
+      collectTaskWarnings(BACKUP_UNIT_KIND, executor, dir, await listTaskUnits(BACKUP_UNIT_KIND, dir, parseServiceUnit, task => task.name), incomplete),
+  }
 }
 
-/** {@link readTask}, three-valued: the task, absent, or there and unreadable. */
-export async function readTaskChecked(dir: string, name: string): Promise<TaskUnitRead<BackupTask>> {
-  return readTaskUnit(BACKUP_UNIT_KIND, dir, name, BackupTaskSchema)
-}
-
-/** Does a task's service file exist on disk? (the store is the files). */
-export async function taskFileExists(dir: string, name: string): Promise<boolean> {
-  return taskFileExistsGeneric(BACKUP_UNIT_KIND, dir, name)
-}
-
-/** The verbatim `.service` + `.timer` unit text for a task ('' when absent). */
-export async function readUnitTexts(dir: string, name: string): Promise<{ unit: string, timer: string }> {
-  return readUnitTextsGeneric(BACKUP_UNIT_KIND, dir, name)
-}
-
-// --- Store: write + remove ---------------------------------------------------
-
-/**
- * Write (or rewrite) a task's service+timer, reload systemd, then bring the
- * timer to match `enabled`. Throws on any systemctl failure so the mutation
- * surfaces it.
- */
-export async function writeTaskUnits(
-  executor: CommandExecutor,
-  dir: string,
-  task: BackupTask,
-): Promise<void> {
-  // Render BOTH before writing anything (cr.51r): a refusal must leave the unit
-  // dir exactly as it was — no half-written pair.
-  return writeTaskUnitFiles(BACKUP_UNIT_KIND, executor, dir, task, {
-    service: renderServiceUnit(task),
-    timer: renderTimerUnit(task),
-  })
-}
-
-/**
- * Remove a task: stop+disable the timer, delete both unit files AND the
- * timer's Persistent stamp, reset the failed-state ghost, reload systemd
- * (task-units.ts — SCHEDULES-GT-17/18). Deliberately touches NOTHING on the
- * PBS server — snapshots already stored are left exactly as they are (deleting
- * a schedule is not deleting a backup).
- */
-export async function removeTaskUnits(
-  executor: CommandExecutor,
-  dir: string,
-  name: string,
-): Promise<void> {
-  return removeTaskUnitsGeneric(BACKUP_UNIT_KIND, executor, dir, name)
-}
+/** The backup task store as a consumer sees it (the factory's object, one kind). */
+export type BackupTaskStore = ReturnType<typeof backupTasks>
 
 // --- Status derivation ------------------------------------------------------
 //
@@ -355,131 +262,7 @@ export async function removeTaskUnits(
 
 export { DISABLED_HISTORY_NOTE, parseSystemdTimestamp }
 
-/**
- * Map a service's systemd state to a backup run result: the shared oneshot map
- * plus the runner's deliberate-skip code (task-units.ts — every ANAS task
- * runner uses the same one, declared on the unit as `SuccessExitStatus=`).
- */
-export function deriveRunResult(
-  props: Record<string, string>,
-  ctx: { enabled?: boolean } = {},
-): BackupRunResult {
-  return deriveTaskRunResult(props, ctx)
-}
-
-export interface BackupTaskStatus {
-  lastRunResult: BackupRunResult
-  lastRunAt: string | null
-  nextRunAt: string | null
-  overdue: boolean
-  /**
-   * When the task last completed a real backup (ISO), or null when there is no
-   * record. Cheap when the last run itself succeeded; otherwise read from the
-   * journal, and only for a cadence whose period makes staleness meaningful.
-   */
-  lastSuccessAt: string | null
-  /** The unit's service is still running right now (task-units.ts — free off the same `systemctl show`). */
-  runActive: boolean
-  /** "cancelled by <user> at <time>" for a cancelled last run (rclone.5), or the not-retained note for an `unknown` one (taskstatus.1). */
-  lastRunNote?: string
-}
-
-/**
- * Derive one task's LOCAL-ONLY status from persistent systemd state (see
- * task-units.ts: last result + last-run time from the service, next elapse from
- * the timer, cadence-aware overdue, fail-open per source).
- */
-export async function deriveTaskStatus(
-  executor: CommandExecutor,
-  task: BackupTask,
-  now: number = Date.now(),
-): Promise<BackupTaskStatus> {
-  return deriveTaskStatusGeneric(BACKUP_UNIT_KIND, executor, task, now)
-}
-
-/**
- * Recent journald output for a task's service, as a raw text blob (labeled
- * recent-only forensics — it rotates). Fail-open to ''.
- */
-export async function readRecentJournal(executor: CommandExecutor, name: string): Promise<string> {
-  return readRecentJournalGeneric(BACKUP_UNIT_KIND, executor, name)
-}
-
-/**
- * When the task last completed a REAL backup, from the unit's own journal — the
- * only local record of a success that an off-week skip or a later failure has
- * since overwritten in systemd's last-result. LOCAL-ONLY by operator ruling: the
- * PBS server is never asked. Fail-open to null.
- */
-export async function readLastSuccessAt(executor: CommandExecutor, name: string): Promise<string | null> {
-  return readLastSuccessAtGeneric(BACKUP_UNIT_KIND, executor, name)
-}
-
-// --- Cadence gate inputs: last success + who triggered this run (16.10) ------
-
-export { classifyTrigger } from './task-units.js'
-
-/** Read the two systemd props `classifyTrigger` needs (fail-open to manual). */
-export async function deriveTriggerSource(executor: CommandExecutor, name: string): Promise<BackupTrigger> {
-  return deriveTriggerSourceGeneric(BACKUP_UNIT_KIND, executor, name)
-}
-
-/**
- * Decide whether this fire of a task should actually back up: the pure cadence
- * decision (backup-cadence.ts) plus the two LOCAL reads it needs — who triggered
- * the run, and when the task last succeeded.
- */
-export async function gateRun(
-  executor: CommandExecutor,
-  task: BackupTask,
-  now: Date = new Date(),
-): Promise<CadenceGateDecision> {
-  return gateRunGeneric(BACKUP_UNIT_KIND, executor, task, now)
-}
-
 // --- Run-Now supervision (LOCAL-ONLY: systemd + journald, never PBS) ---------
-
-/**
- * The Run-Now door's pre-check (rclone.3 human-pass finding 1, backup parity):
- * is this task's run executing right now, and since when — the generic half in
- * task-units.ts, handed this store's descriptor.
- */
-export async function readRunActive(executor: CommandExecutor, name: string): Promise<RunActiveState> {
-  return readRunActiveGeneric(executor, BACKUP_UNIT_KIND, name)
-}
-
-/**
- * The in-flight DIRECT run job's live progress text (pbc's own lines), or
- * null — the ONE lookup the status payload's `runningProgress` and the Run-Now
- * 409 both use.
- */
-export function runningDirectJobProgress(jobQueue: JobQueue, name: string): string | null {
-  return runningDirectJobProgressGeneric(jobQueue, 'backup.task.run', name)
-}
-
-/**
- * The status payload's running-run fields — `runningProgress` and the direct
- * job's `runningJobId` (rclone.5: what Cancel run targets) — from ONE lookup.
- */
-export function runningDirectJobFields(jobQueue: JobQueue, name: string): { runningProgress?: string, runningJobId?: string } {
-  return runningDirectJobFieldsGeneric(jobQueue, 'backup.task.run', name)
-}
-
-/** The Run-Now refusal sentence for a run already in flight (kind baked in). */
-export function runningRunConflictMessage(name: string, run: RunActiveState, progress?: string | null): string {
-  return runningRunConflictMessageGeneric(BACKUP_UNIT_KIND, name, run, progress)
-}
-
-/**
- * Settle systemd's failed state after a CANCELLED run (task-units.ts, kind
- * baked in, backup parity): the runner's cancel exit leaves the unit in
- * `systemctl --failed` until the next run — one `reset-failed` after it goes
- * terminal clears it. The direct run body's cancelled branch calls this
- * DETACHED (never awaited).
- */
-export function clearCancelledRunFailedState(executor: CommandExecutor, name: string): Promise<boolean> {
-  return clearCancelledRunFailedStateGeneric(BACKUP_UNIT_KIND, executor, name)
-}
 
 export type { SuperviseRunOptions }
 
@@ -546,31 +329,18 @@ export function parseHelperResult(journal: string): HelperResult | null {
 }
 
 /**
- * The client-safe failure detail from the unit journal: prefer the runner's
- * verbatim `Error:` line (or the thrown owner/failed message), else the last
- * non-JSON message line. Carries no RAW secret: pbc's stderr *could* quote a
- * credential a backend echoed back, but the only stderr that ever reaches the
- * journal is what the `backup-task` runner prints — the job's error line,
- * already masked as `[secret]` (cr.48e), and the result JSON, already masked
- * at parseBackupProgress (cr.48f) — so this reader, which holds no secret at
- * read time and is not a mask door, can see the marker but never the value.
- */
-export function failureDetailFromJournal(journal: string): string | null {
-  return failureDetailFromJournalGeneric(BACKUP_UNIT_KIND, journal)
-}
-
-/**
  * Run a task NOW through its own systemd unit and supervise to completion
  * (task-units.ts owns the start/poll/classify loop). What stays backup's is the
  * MAPPING below: the helper's per-archive stats, retention counts, nested
  * boundary facts and consistency records are pbc's, not every task kind's.
  */
-export async function superviseRun(
+async function superviseRunAt(
+  dir: string,
   executor: CommandExecutor,
   name: string,
   opts: SuperviseRunOptions = {},
 ): Promise<SuperviseRunResult> {
-  const run = await superviseTaskRun<HelperResult>(BACKUP_UNIT_KIND, executor, name, opts)
+  const run = await superviseTaskRun<HelperResult>(BACKUP_UNIT_KIND, dir, executor, name, opts)
   const helper = run.helper
   const result: SuperviseRunResult = { status: run.status, alreadyRunning: run.alreadyRunning }
   if (helper?.archives?.length)
@@ -609,37 +379,4 @@ export async function superviseRun(
   else if (result.status === 'skipped')
     result.reason = 'snapshot timestamp collision (1-second resolution) — nothing new to back up yet'
   return result
-}
-
-// --- Dashboard warnings -----------------------------------------------------
-
-/** A minimal task-status shape the dashboard warning builder needs. */
-export interface BackupWarningInput {
-  name: string
-  enabled: boolean
-  lastRunResult: BackupRunResult
-  overdue: boolean
-}
-
-/**
- * Dashboard warnings for failing/overdue backup tasks (category 'backup'). Warns
- * ONLY on an ENABLED task whose last run failed OR which is silently overdue —
- * benign too-soon (a 'success' oneshot result) and disabled tasks never warn
- * (the replication policy). One warning per task; the ref is the task name.
- */
-export function buildBackupWarnings(inputs: BackupWarningInput[]): DashboardWarning[] {
-  return buildTaskWarnings(BACKUP_UNIT_KIND, inputs)
-}
-
-/**
- * Collect the dashboard 'backup' warnings from the task store, fail-open. Mirrors
- * how replication/mount warnings are wired into GET /v1/status.
- */
-export async function collectBackupWarnings(
-  executor: CommandExecutor,
-  dir: string,
-  /** cr3: the dashboard section reader's partial-read callback (see collectTaskWarnings). */
-  incomplete?: (reason: string) => void,
-): Promise<DashboardWarning[]> {
-  return collectTaskWarnings(BACKUP_UNIT_KIND, executor, dir, readAllTasksChecked, incomplete)
 }

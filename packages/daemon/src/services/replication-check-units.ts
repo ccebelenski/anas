@@ -1,8 +1,8 @@
 import type { CommandExecutor } from '../executor/types.js'
-import { writeFile } from 'node:fs/promises'
+import type { ReplicationTaskStore } from './replication-units.js'
 import { join } from 'node:path'
-import { readAllTasksChecked } from './replication-units.js'
-import { readUnitFile, runSystemctl, systemdTimersStampDir, unlinkQuiet } from './systemd-unit-store.js'
+import { readUnitFile, runSystemctl, runSystemctlBestEffort, systemdTimersStampDir, unlinkQuiet, writeUnitFile } from './systemd-unit-store.js'
+import { listIsComplete } from './task-units.js'
 
 /**
  * repl.drift, ruling 3 (operator 2026-11-15): the node-wide DAILY check of
@@ -26,7 +26,6 @@ export const DRIFT_CHECK_TIMER = 'anas-replcheck.timer'
 const MARKER_LINE = '# X-ANAS-Unit=replication-drift-check'
 const RUNNER_NODE = '/usr/bin/node'
 const RUNNER_SCRIPT = '/opt/anas/packages/daemon/dist/repl-drift-check.js'
-const SYSTEMCTL = '/usr/bin/systemctl'
 
 export function renderDriftCheckService(): string {
   return [
@@ -81,14 +80,22 @@ export type DriftCheckSync = 'installed' | 'removed' | 'unchanged' | 'foreign'
  */
 let syncQueue: Promise<unknown> = Promise.resolve()
 
-export function syncDriftCheckUnits(executor: CommandExecutor, dir: string): Promise<DriftCheckSync> {
-  const run = syncQueue.then(() => syncDriftCheckUnitsNow(executor, dir))
+export function syncDriftCheckUnits(executor: CommandExecutor, store: ReplicationTaskStore): Promise<DriftCheckSync> {
+  const run = syncQueue.then(() => syncDriftCheckUnitsNow(executor, store))
   syncQueue = run.catch(() => undefined)
   return run
 }
 
-async function syncDriftCheckUnitsNow(executor: CommandExecutor, dir: string): Promise<DriftCheckSync> {
-  const { tasks, complete } = await readAllTasksChecked(dir)
+async function syncDriftCheckUnitsNow(executor: CommandExecutor, store: ReplicationTaskStore): Promise<DriftCheckSync> {
+  // The unit directory is the STORE's own (own.13 4): the pair it installs is
+  // read and written beside the task units it was built on, and a caller can no
+  // longer hand a directory that agrees with a different store only by
+  // convention. The server passes its store from the task routes; the
+  // daemon-start sync (index.ts) builds one on the unit directory.
+  const dir = store.unitDir
+  const list = await store.list()
+  const tasks = list.code === 'ok' ? list.items : []
+  const complete = listIsComplete(list)
   const service = await readUnitFile(dir, DRIFT_CHECK_SERVICE)
   const timer = await readUnitFile(dir, DRIFT_CHECK_TIMER)
   if ((service !== null && !service.includes(MARKER_LINE)) || (timer !== null && !timer.includes(MARKER_LINE)))
@@ -96,8 +103,8 @@ async function syncDriftCheckUnitsNow(executor: CommandExecutor, dir: string): P
   if (tasks.length > 0) {
     if (service === renderDriftCheckService() && timer === renderDriftCheckTimer())
       return 'unchanged'
-    await writeFile(join(dir, DRIFT_CHECK_SERVICE), renderDriftCheckService(), 'utf-8')
-    await writeFile(join(dir, DRIFT_CHECK_TIMER), renderDriftCheckTimer(), 'utf-8')
+    await writeUnitFile(dir, DRIFT_CHECK_SERVICE, renderDriftCheckService())
+    await writeUnitFile(dir, DRIFT_CHECK_TIMER, renderDriftCheckTimer())
     await runSystemctl(executor, ['daemon-reload'])
     await runSystemctl(executor, ['enable', '--now', DRIFT_CHECK_TIMER])
     return 'installed'
@@ -105,14 +112,14 @@ async function syncDriftCheckUnitsNow(executor: CommandExecutor, dir: string): P
   if (!complete || (service === null && timer === null))
     return 'unchanged'
   // Best-effort disable first (the unit may already be gone).
-  await executor.exec(SYSTEMCTL, ['disable', '--now', DRIFT_CHECK_TIMER]).catch(() => undefined)
+  await runSystemctlBestEffort(executor, ['disable', '--now', DRIFT_CHECK_TIMER])
   await Promise.all([
     unlinkQuiet(join(dir, DRIFT_CHECK_SERVICE)),
     unlinkQuiet(join(dir, DRIFT_CHECK_TIMER)),
     unlinkQuiet(driftCheckStampPath()),
   ])
-  await executor.exec(SYSTEMCTL, ['reset-failed', DRIFT_CHECK_SERVICE]).catch(() => undefined)
-  await executor.exec(SYSTEMCTL, ['reset-failed', DRIFT_CHECK_TIMER]).catch(() => undefined)
+  await runSystemctlBestEffort(executor, ['reset-failed', DRIFT_CHECK_SERVICE])
+  await runSystemctlBestEffort(executor, ['reset-failed', DRIFT_CHECK_TIMER])
   await runSystemctl(executor, ['daemon-reload'])
   return 'removed'
 }

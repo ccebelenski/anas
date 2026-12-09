@@ -52,6 +52,8 @@ import { createAccessService } from './services/access.js'
 import { ahrMountBase as resolveAhrMountBase } from './services/ahr-paths.js'
 import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS, AhrTopologyUnreadableError } from './services/ahr-topology.js'
 import { defaultBackupReposPaths } from './services/backup-repos.js'
+import { backupTasks } from './services/backup-units.js'
+import { cloudTasks } from './services/cloud-units.js'
 import { ConfigFileUnreadableError } from './services/config-file-owner.js'
 import { DiskIdentityCache } from './services/disk-identity-cache.js'
 import { exportsFile } from './services/exports-file.js'
@@ -61,8 +63,10 @@ import { mdadmFile } from './services/mdadm-conf-file.js'
 import { defaultRcloneConfigPaths, RCLONE, rcloneBaseArgs } from './services/rclone-config.js'
 import { defaultRemotesPaths } from './services/replication-remotes.js'
 import { createTransport, defaultMembersFile } from './services/replication-transport.js'
+import { replicationTasks } from './services/replication-units.js'
 import { imageRestorePin } from './services/restore-mark.js'
 import { smbConfFile } from './services/smb-conf-file.js'
+import { snapshotSchedules } from './services/snapshot-schedule-units.js'
 import { TaskUnitUnreadableError } from './services/task-units.js'
 
 /** Methods that change state — the cr.26 JSON-only rule applies to these. */
@@ -320,6 +324,12 @@ export function createServer(opts?: ServerOptions) {
   // pool-reference helper reads these stores as "what references the pool".
   const systemdDir = process.env.ANAS_SYSTEMD_DIR
     ?? (opts?.mock ? join(tmpdir(), `anas-mock-systemd-${process.pid}`) : '/etc/systemd/system')
+  // own.13: each task kind's store, built ONCE on that directory and handed to
+  // the routes that ask it — the journal bound it carries uses the same dir.
+  const backupStore = backupTasks(systemdDir)
+  const cloudStore = cloudTasks(systemdDir)
+  const replicationStore = replicationTasks(systemdDir)
+  const scheduleStore = snapshotSchedules(systemdDir)
 
   // /proc root for the fuser holder-name reads that follow an absent lsof (D3).
   // Override via ANAS_PROC_ROOT (a test points fuser's `<pid>/comm` reads at a
@@ -962,6 +972,7 @@ export function createServer(opts?: ServerOptions) {
     smbConfPath,
     exportsPath,
     systemdDir,
+    stores: { backup: backupStore, cloud: cloudStore, replication: replicationStore, schedule: scheduleStore },
     // cr.32r: was `process.env.ANAS_STORAGE_CFG` un-defaulted — with the env
     // unset the pool gates read the REAL /etc/pve/storage.cfg on a PVE host.
     // Now the same resolved path as the mounts routes: env, then (mock only)
@@ -982,8 +993,8 @@ export function createServer(opts?: ServerOptions) {
   // datasetRoutes also reads the share configs to report associated shares
   // (Epic 4.4) and the reference sources to warn on destroy (cr5.dr) — same
   // paths the share routes edit, fstab included.
-  server.register(datasetRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, smbConfPath, exportsPath, fstabPath, transport, iscsiPaths, accessService, systemdDir, membersFile })
-  server.register(smbShareRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, smbConfPath, fstabPath, systemdDir, accessService, mdadmConfPath })
+  server.register(datasetRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, smbConfPath, exportsPath, fstabPath, transport, iscsiPaths, accessService, systemdDir, replicationStore, stores: { backup: backupStore, cloud: cloudStore, replication: replicationStore, schedule: scheduleStore }, membersFile })
+  server.register(smbShareRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, smbConfPath, fstabPath, systemdDir, scheduleStore, accessService, mdadmConfPath })
   server.register(nfsExportRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, exportsPath, fstabPath, accessService })
   server.register(shareIdentityRoutes, {
     prefix: '/v1',
@@ -1005,9 +1016,9 @@ export function createServer(opts?: ServerOptions) {
     mdadmConfPath,
   })
   // Recurring replication tasks (Epic 5.5.3) — units-as-store CRUD + status.
-  server.register(replicationTaskRoutes, { prefix: '/v1', executor, jobQueue, systemdDir, transport })
+  server.register(replicationTaskRoutes, { prefix: '/v1', executor, jobQueue, store: replicationStore, transport })
   // Stage-3 remotes registry (Epic 5.5.2) — corosync-store CRUD + diagnostics.
-  server.register(replicationRemotesRoutes, { prefix: '/v1', executor, jobQueue, paths: remotesPaths, transport, systemdDir })
+  server.register(replicationRemotesRoutes, { prefix: '/v1', executor, jobQueue, paths: remotesPaths, transport, store: replicationStore })
   // PBS file backup (Epic 16) — repositories registry (CAS + creds + test) and
   // the systemd units-as-store task CRUD + LOCAL-ONLY status + Run-Now.
   // The iSCSI read layer's paths ride along for backup2.4's LUN-source picker —
@@ -1022,7 +1033,7 @@ export function createServer(opts?: ServerOptions) {
     // other data-destroying op does.
     confirmStore,
     paths: backupReposPaths,
-    systemdDir,
+    store: backupStore,
     iscsiPaths,
     mdadmConfPath,
     // backup2.10 — a file-backed new LUN on an AHR pool takes its boot ordering
@@ -1041,7 +1052,7 @@ export function createServer(opts?: ServerOptions) {
     executor,
     jobQueue,
     paths: rclonePaths,
-    systemdDir,
+    store: cloudStore,
     fstabPath,
     mdadmConfPath,
     // ident.4 (b): a remote PUT that re-points tasks is a 409 + confirm.
@@ -1055,13 +1066,13 @@ export function createServer(opts?: ServerOptions) {
   // fire (take + prune). AHR targets mount @data on demand at subvolRuntimeDir.
   const subvolRuntimeDir = process.env.ANAS_AHR_SUBVOL_RUNTIME_DIR
     ?? (opts?.mock ? join(tmpdir(), `anas-mock-ahr-subvol-${process.pid}`) : undefined)
-  server.register(scheduleRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, systemdDir, subvolRuntimeDir, mdadmConfPath })
+  server.register(scheduleRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, store: scheduleStore, subvolRuntimeDir, mdadmConfPath })
   // Periodic scrub (Epic 17.5 + selfheal.4) — uniform on/off surface; ZFS
   // property + the node-level anas-scrub timer (same unit dir as schedules).
   server.register(scrubRoutes, { prefix: '/v1', executor, jobQueue, systemdDir, mdadmConfPath })
   // Mounts (Epic 18) — external & local storage. fstab round-trip + findmnt
   // inventory + PVE-tagged hands-off + guarded status probe.
-  server.register(mountsRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, fstabPath, credsDir, storagePath: mountsStoragePath, mdadmConfPath, iscsiPaths, smbConfPath, exportsPath, systemdDir, procRoot })
+  server.register(mountsRoutes, { prefix: '/v1', executor, jobQueue, confirmStore, fstabPath, credsDir, storagePath: mountsStoragePath, mdadmConfPath, iscsiPaths, smbConfPath, exportsPath, systemdDir, stores: { backup: backupStore, cloud: cloudStore, replication: replicationStore, schedule: scheduleStore }, procRoot })
   // iSCSI reads (iscsi epic, story iscsi.2) — LIO's persisted saveconfig.json
   // joined against live configfs. Read-only; every mutation is iscsi.4's. The
   // paths default inside the service to the real host locations and are
@@ -1092,6 +1103,7 @@ export function createServer(opts?: ServerOptions) {
     smbConfPath,
     exportsPath,
     systemdDir,
+    stores: { backup: backupStore, cloud: cloudStore, replication: replicationStore, schedule: scheduleStore },
     mdadmConfPath,
     mountBase: ahrMountBase,
     iscsiPaths,
@@ -1120,7 +1132,7 @@ export function createServer(opts?: ServerOptions) {
   // The dashboard takes the SAME injectable iSCSI paths the read routes do, so
   // the `iscsi` warning category (story iscsi.5) reads the fixture tree in tests
   // and the real one in production, and never a mix of the two.
-  server.register(dashboardRoutes, { prefix: '/v1', executor, jobQueue, diskIdentityCache, smbConfPath, exportsPath, systemdDir, fstabPath, storagePath: mountsStoragePath, mdadmConfPath, ahrIntentDir, iscsiPaths })
+  server.register(dashboardRoutes, { prefix: '/v1', executor, jobQueue, diskIdentityCache, smbConfPath, exportsPath, systemdDir, backupStore, cloudStore, replicationStore, scheduleStore, fstabPath, storagePath: mountsStoragePath, mdadmConfPath, ahrIntentDir, iscsiPaths })
 
   server.decorate('jobQueue', jobQueue)
   server.decorate('executor', baseExecutor)

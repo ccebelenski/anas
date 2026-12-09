@@ -1,4 +1,4 @@
-import type { DashboardWarning, Job, TaskCadence } from '@anas/shared'
+import type { DashboardWarning, Job, TaskCadence, UnreadableUnitRow } from '@anas/shared'
 import type { ZodType } from 'zod'
 import type { CommandExecutor } from '../executor/types.js'
 import type { JobQueue } from '../jobs/queue.js'
@@ -6,16 +6,30 @@ import type { Refusal } from '../safety/guard.js'
 import type { CadenceGateDecision, TaskTrigger } from './backup-cadence.js'
 import type { TaskHelperResult, UnitRunResult } from './unit-run-status.js'
 import { createHash } from 'node:crypto'
-import { readdir, readFile, stat, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { BACKUP_SKIP_EXIT_CODE, BACKUP_SKIPPED_OFF_WEEK, cadenceToOnCalendar, TASK_CANCELLED_EXIT_CODE } from '@anas/shared'
 import { z } from 'zod'
 import { JobCancelledError } from '../jobs/queue.js'
 import { decideCadenceRun, isTaskOverdue, overdueWindowMs } from './backup-cadence.js'
-import { writeFileAtomic } from './config-writer.js'
 import { errorWord } from './error-word.js'
 import { deriveRunResult as deriveSystemdRunResult, parseSystemdTimestamp } from './systemd-status.js'
-import { listServiceUnits, parseMarkedJson, runSystemctl, systemdTimersStampDir, unlinkQuiet } from './systemd-unit-store.js'
+import {
+  execSystemctl,
+  parseMarkedJson,
+  readDirNames,
+  readUnitFile,
+  readUnitFileOutcome,
+  readUnitFilePrior,
+  removeUnitFile,
+  removeUnitFileOutcome,
+  runSystemctl,
+  runSystemctlBestEffort,
+  startUnitNoBlock,
+  systemdTimersStampDir,
+  unitFileMtimeMs,
+  unlinkQuiet,
+  writeUnitFileAtomic,
+} from './systemd-unit-store.js'
 import {
   deriveUnitRunStatus,
   isRunActive,
@@ -23,7 +37,9 @@ import {
   messageFromJournalLine,
   parseHelperResult,
   readOnce,
+  readUnitFileBirth,
   readUnitJournal,
+  showUnitActiveStateValue,
   showUnitProps,
   showUnitPropsStrict,
   TRIGGER_SLACK_MS,
@@ -42,22 +58,24 @@ import {
  * canonical-JSON parse (each store has its own zod schema) and what a write
  * means — stays in the store, because those genuinely differ.
  *
- * **Shape: a descriptor as the first argument, not a curried factory.** Every
- * entry point takes `kind` explicitly (the pure ones — {@link classifyTrigger},
+ * **Shape: the generics take a descriptor, the store binds it once.** Every
+ * entry point here takes `kind` explicitly (the pure ones — {@link classifyTrigger},
  * {@link runFailed}, {@link validateSchedule}, {@link effectiveSchedule} — take
- * none at all; the journal/systemd primitives are unit-run-status.ts's). A store's wrapper is then a one-line delegation with the
- * SAME signature it always had, a stack trace names the real function, and
- * nothing is captured in a closure. A factory would only have moved that same
- * one line into the factory call.
+ * none at all; the journal/systemd primitives are unit-run-status.ts's), so a
+ * stack trace names the real function and the generics stay callable by the
+ * stores that are not this one yet. A kind's module builds {@link taskStore}
+ * once with its descriptor, schema and unit directory, and every consumer of
+ * the kind asks that object (own.13).
  *
  * This module is the systemd/journald half only: no store semantics, no
  * rendering, and (as everywhere in the unit stores) every derivation fails OPEN
  * so one unreadable source never blanks a view.
  */
 
-const SYSTEMCTL = '/usr/bin/systemctl'
 /** Just the `enabled` of a stored task's marked JSON (cr3 review: the rollback's prior enablement). */
 const PRIOR_ENABLED_SCHEMA = z.object({ enabled: z.boolean().default(true) })
+/** Just the `createdAt` of a stored task's marked JSON (own.13 0b: the store's own field, not the task's). */
+const TASK_CREATED_AT_SCHEMA = z.object({ createdAt: z.string() })
 const SYSTEMD_ANALYZE = '/usr/bin/systemd-analyze'
 /** Trailing `=` of a marker token — trimmed for the skip warning's prose. */
 const MARKER_EQUALS_RE = /=$/
@@ -105,6 +123,23 @@ export interface TaskUnitKind {
    * owner-coupling message). Optional — most kinds need none.
    */
   causeHints?: readonly RegExp[]
+  /**
+   * How this kind's sentence for a unit it could not use reads (own.13 1b).
+   * Absent = the generic wording every named-task kind has always used. The
+   * snapshot store names its own reasons (`its X-ANAS-Schedule JSON ...`) and
+   * needs the file's content to tell "no marker" from "JSON invalid" — the
+   * content is the one already read, never a second read of the file.
+   */
+  reasonFor?: (facts: TaskUnitUnreadableFacts) => string
+  /**
+   * The noun a delete refusal uses for the object to delete again (own.13 2a):
+   * `delete the <objectLabel> again`. Absent = `task` (backup, cloud,
+   * replication); the snapshot store says `schedule`. Never derived from a
+   * kind's name — the descriptor states it. A kind that has one also names its
+   * objects by `label` alone in the unreadable-unit fact (own.13 2b, so the
+   * schedule reads `snapshot schedule 'x'`, not `snapshot schedule task 'x'`).
+   */
+  objectLabel?: string
 }
 
 export function serviceUnitName(kind: TaskUnitKind, name: string): string {
@@ -124,17 +159,6 @@ export function timerUnitName(kind: TaskUnitKind, name: string): string {
 // schema arrives as a PARAMETER (a descriptor field cannot carry a generic
 // type), the tag as `kind.logTag`, and the write takes the two rendered texts.
 
-/** Does a task's service file exist on disk? (the store is the files). */
-export async function taskFileExists(kind: TaskUnitKind, dir: string, name: string): Promise<boolean> {
-  try {
-    await readFile(join(dir, serviceUnitName(kind, name)), 'utf-8')
-    return true
-  }
-  catch {
-    return false
-  }
-}
-
 /** The verbatim `.service` + `.timer` unit text for a task ('' when absent). */
 export async function readUnitTexts(
   kind: TaskUnitKind,
@@ -142,10 +166,10 @@ export async function readUnitTexts(
   name: string,
 ): Promise<{ unit: string, timer: string }> {
   const [unit, timer] = await Promise.all([
-    readFile(join(dir, serviceUnitName(kind, name)), 'utf-8').catch(() => ''),
-    readFile(join(dir, timerUnitName(kind, name)), 'utf-8').catch(() => ''),
+    readUnitFile(dir, serviceUnitName(kind, name)),
+    readUnitFile(dir, timerUnitName(kind, name)),
   ])
-  return { unit, timer }
+  return { unit: unit ?? '', timer: timer ?? '' }
 }
 
 /**
@@ -159,77 +183,176 @@ export function parseTaskUnit<T>(kind: TaskUnitKind, content: string, schema: Zo
 }
 
 /**
- * Every valid task parsed from this kind's `<prefix>*.service` files. An
- * unreadable or unparseable file is SKIPPED with a warning (fail-open: one bad
- * unit never blanks a store), tagged with the kind's own journald prefix.
+ * One task kind's WHOLE list answer (own.13 0b) — the one shape every reader of
+ * a task store asks, so the list cannot mean different things at different
+ * doors. A directory that could not be listed — gone, a file where it should
+ * be, or any other read error — is `unlistable`: a read that could not see
+ * never says "there are none" (own.13 2a). A row says whether it was there and
+ * unreadable, unparseable, or names a task its own file name contradicts.
  */
-export async function readAllTaskUnits<T>(kind: TaskUnitKind, dir: string, schema: ZodType<T>): Promise<T[]> {
-  const services = await listServiceUnits(dir, kind.prefix)
-  const tasks: T[] = []
-  for (const file of services) {
-    try {
-      const content = await readFile(join(dir, file), 'utf-8')
-      const task = parseTaskUnit(kind, content, schema)
-      if (task)
-        tasks.push(task)
-      else
-        console.warn(`${kind.logTag} skipping ${file}: no valid ${kind.marker.replace(MARKER_EQUALS_RE, '')} JSON`)
-    }
-    catch (err) {
-      console.warn(`${kind.logTag} skipping ${file}: ${err instanceof Error ? err.message : String(err)}`)
-    }
-  }
-  return tasks
-}
+export type TaskUnitUnreadableWhy = 'read' | 'parsed' | 'name-mismatch'
 
-/** A unit file of a kind that is THERE but could not be read or parsed (cr3). */
-export interface UnreadableTaskUnit {
+/** A unit file of a kind that is THERE but is not a task (cr3, own.13 0b). */
+export interface TaskUnitUnreadableRow {
   /** The task name the file name carries (`<prefix><name>.service`). */
   name: string
+  /** The unit file's own name, `<prefix><name>.service`. */
+  file: string
+  /** Why it is not a task: could not be read, has no valid task JSON, or names another task. */
+  why: TaskUnitUnreadableWhy
+  /** The operator sentence for the row (the kind's `reasonFor`, else the generic wording). */
   reason: string
 }
 
 /**
- * cr3 (INVENTED-STATE-H1): {@link readAllTaskUnits} without dropping anything
- * silently. A unit file that exists and cannot be read (EACCES, EIO) or whose
- * marked JSON does not parse is LISTED by name with its reason — the operator
- * can see it and delete it (cr.41b's delete reads the unit as stored) — never
- * left out as if the task did not exist. A unit DIRECTORY that cannot be
- * listed (anything but ENOENT, which is an empty store) throws.
+ * What a kind's `reasonFor` is told about a unit it could not use (own.13 1b):
+ * the facts the reader already holds, so a kind's sentence never needs a second
+ * read of the file.
  */
-export async function readAllTaskUnitsChecked<T>(
+export interface TaskUnitUnreadableFacts {
+  why: TaskUnitUnreadableWhy
+  /** The task name the file name carries. */
+  name: string
+  /** The unit file's own name. */
+  file: string
+  /** The file's text when it was read; null when the read itself failed. */
+  content: string | null
+  /** The read error, for `why: 'read'`. */
+  error?: unknown
+  /** The key the parsed record names, for `why: 'name-mismatch'`. */
+  storedKey?: string
+}
+
+/** One kind's list answer: the tasks it holds and what it could not use. */
+export type TaskUnitList<T>
+  = | { code: 'ok', items: T[], unreadable: TaskUnitUnreadableRow[] }
+    | { code: 'unlistable', reason: string }
+
+/**
+ * The list reply's rows for the units the store could not use (own.13 change
+ * 5): the shared {@link UnreadableUnitRow} shape, so the four list doors
+ * (backup, cloud sync, replication, snapshot schedules) name what they could
+ * not read the same way. The store's own row carries more than a reply needs
+ * (the file name, the why code); only the name and the sentence travel.
+ */
+export function unreadableUnitRows(rows: TaskUnitUnreadableRow[]): UnreadableUnitRow[] {
+  return rows.map(u => ({ name: u.name, reason: u.reason }))
+}
+
+/**
+ * The fail-closed reading of one list answer (own.13 1a): true when the
+ * directory was read AND every unit it holds is a task this store can use. A
+ * door whose decision depends on what the OTHER units are — a remote delete,
+ * a hold release, the daily check's exit code — asks this rather than reading
+ * "unreadable" as "no other task". A directory that could not be listed is
+ * never complete (own.13 2a): it holds who knows what.
+ */
+export function listIsComplete(list: TaskUnitList<unknown>): boolean {
+  return list.code === 'ok' && list.unreadable.length === 0
+}
+
+/**
+ * Every task of this kind, with what could not be read said by name (cr3
+ * INVENTED-STATE-H1, own.13 0b's ONE list answer). A unit file that exists and
+ * cannot be read (EACCES, EIO), whose marked JSON does not parse, or whose
+ * marked JSON names a task its own file name contradicts (the snapshot store's
+ * rule, own.13 behaviour change 6) is LISTED as an unreadable row — the
+ * operator can see it and delete it (cr.41b's delete reads the unit as stored)
+ * — never left out as if the task did not exist. A unit DIRECTORY that cannot
+ * be listed — including one that does not exist — is `unlistable` (own.13 2a:
+ * a read that could not see never says "there are none").
+ */
+export async function listTaskUnits<T extends object>(
   kind: TaskUnitKind,
   dir: string,
-  schema: ZodType<T>,
-): Promise<{ tasks: T[], unreadable: UnreadableTaskUnit[] }> {
-  let files: string[]
-  try {
-    files = (await readdir(dir)).filter(f => f.startsWith(kind.prefix) && f.endsWith('.service'))
+  parse: (content: string) => T | null,
+  keyOf: (task: T) => string,
+): Promise<TaskUnitList<T>> {
+  const listing = await readDirNames(dir)
+  if (listing.code === 'unreadable') {
+    // own.13 2a: a directory that does not exist is not an empty store. A
+    // read that could not see must never say "there are none" — the prune's
+    // legacy convergence reads a complete-and-empty list as "no other
+    // schedule" and would destroy the pre-stamp snapshots it is meant to keep.
+    const why = (listing.error as NodeJS.ErrnoException).code === 'ENOENT' ? 'the directory does not exist' : errorWord(listing.error)
+    return { code: 'unlistable', reason: `the ${kind.title.toLowerCase()} task units in ${dir} could not be listed (${why})` }
   }
-  catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT')
-      return { tasks: [], unreadable: [] }
-    throw new Error(`the ${kind.title.toLowerCase()} task units in ${dir} could not be listed (${errorWord(err)})`)
-  }
-  const tasks: T[] = []
-  const unreadable: UnreadableTaskUnit[] = []
+  const files = listing.names.filter(f => f.startsWith(kind.prefix) && f.endsWith('.service'))
+  const items: T[] = []
+  const unreadable: TaskUnitUnreadableRow[] = []
   for (const file of files.sort()) {
     const name = file.slice(kind.prefix.length, -'.service'.length)
-    let content: string
-    try {
-      content = await readFile(join(dir, file), 'utf-8')
-    }
-    catch (err) {
-      unreadable.push({ name, reason: `its unit file ${file} could not be read (${errorWord(err)})` })
+    const read = await readUnitFileOutcome(join(dir, file))
+    if (read.state === 'error') {
+      unreadable.push({ name, file, why: 'read', reason: unreadableReason(kind, { why: 'read', name, file, content: null, error: read.error }) })
       continue
     }
-    const task = parseTaskUnit(kind, content, schema)
-    if (task)
-      tasks.push(task)
-    else
-      unreadable.push({ name, reason: `its unit file ${file} carries no valid ${kind.marker.replace(MARKER_EQUALS_RE, '')} JSON` })
+    const content = read.text
+    const task = parse(content)
+    if (!task) {
+      unreadable.push({ name, file, why: 'parsed', reason: unreadableReason(kind, { why: 'parsed', name, file, content }) })
+      continue
+    }
+    // own.13 behaviour change 6 (the snapshot store's rule, applied to every
+    // kind): a unit whose stored key contradicts its file name belongs to
+    // neither — adopting it would let a delete-by-name and the list disagree
+    // about which task the file is.
+    const storedKey = keyOf(task)
+    if (storedKey !== name) {
+      unreadable.push({ name, file, why: 'name-mismatch', reason: unreadableReason(kind, { why: 'name-mismatch', name, file, content, storedKey }) })
+      continue
+    }
+    items.push(task)
   }
-  return { tasks, unreadable }
+  return { code: 'ok', items, unreadable }
+}
+
+/**
+ * The operator sentence for an unreadable unit (own.13 1b): the kind's own
+ * `reasonFor` when it has one, else the generic wording every named-task kind
+ * has always printed.
+ */
+function unreadableReason(kind: TaskUnitKind, facts: TaskUnitUnreadableFacts): string {
+  if (kind.reasonFor)
+    return kind.reasonFor(facts)
+  const marker = kind.marker.replace(MARKER_EQUALS_RE, '')
+  switch (facts.why) {
+    case 'read':
+      return `its unit file ${facts.file} could not be read (${errorWord(facts.error)})`
+    case 'parsed':
+      return `its unit file ${facts.file} carries no valid ${marker} JSON`
+    case 'name-mismatch':
+      return `its unit file ${facts.file} names the task '${facts.storedKey}', not '${facts.name}'`
+  }
+}
+
+/** The fail-open warning a skipped row prints — the parsed case keeps its old wording exactly. */
+function skippedUnitWarning(kind: TaskUnitKind, row: TaskUnitUnreadableRow): string {
+  // A kind with its own reasons (own.13 1b) prints them for every row; the
+  // generic kinds keep the terse `parsed` wording they have always used.
+  return row.why === 'parsed' && !kind.reasonFor
+    ? `${kind.logTag} skipping ${row.file}: no valid ${kind.marker.replace(MARKER_EQUALS_RE, '')} JSON`
+    : `${kind.logTag} skipping ${row.file}: ${row.reason}`
+}
+
+/**
+ * Every valid task parsed from this kind's `<prefix>*.service` files — the
+ * fail-open projection of {@link listTaskUnits}: rows that are not a task are
+ * SKIPPED with a warning (one bad unit never blanks a store), an unlistable
+ * directory still reads as empty (this reader's one place a failed read is
+ * tolerated, and it says so in the journal), and what is NOT a task (read
+ * failure, no task JSON, a name the file contradicts) is logged, tagged with
+ * the kind's own journald prefix.
+ */
+export async function readAllTaskUnits<T extends object>(kind: TaskUnitKind, dir: string, parse: (content: string) => T | null, keyOf: (task: T) => string): Promise<T[]> {
+  const list = await listTaskUnits(kind, dir, parse, keyOf)
+  if (list.code === 'unlistable') {
+    console.warn(`${kind.logTag} ${list.reason}, so this is read as no tasks`)
+    return []
+  }
+  for (const row of list.unreadable)
+    console.warn(skippedUnitWarning(kind, row))
+  return list.items
 }
 
 /**
@@ -245,39 +368,61 @@ export type TaskUnitRead<T>
     | { state: 'unreadable', path: string, reason: string }
 
 /** One task by name, three-valued: the task, absent, or there and unreadable. */
-export async function readTaskUnit<T>(
+export async function readTaskUnit<T extends object>(
   kind: TaskUnitKind,
   dir: string,
   name: string,
-  schema: ZodType<T>,
+  parse: (content: string) => T | null,
+  keyOf: (task: T) => string,
 ): Promise<TaskUnitRead<T>> {
   const path = join(dir, serviceUnitName(kind, name))
-  let content: string
-  try {
-    content = await readFile(path, 'utf-8')
-  }
-  catch (err) {
-    const code = (err as NodeJS.ErrnoException).code
+  const read = await readUnitFileOutcome(path)
+  if (read.state === 'error') {
+    const code = (read.error as NodeJS.ErrnoException).code
     if (code === 'ENOENT' || code === 'ENOTDIR')
       return { state: 'absent' }
-    return { state: 'unreadable', path, reason: errorWord(err) }
+    const reason = kind.reasonFor
+      ? unreadableReason(kind, { why: 'read', name, file: serviceUnitName(kind, name), content: null, error: read.error })
+      : errorWord(read.error)
+    return { state: 'unreadable', path, reason }
   }
-  const task = parseTaskUnit(kind, content, schema)
-  if (task)
-    return { state: 'task', task }
-  return { state: 'unreadable', path, reason: `no valid ${kind.marker.replace(MARKER_EQUALS_RE, '')} JSON` }
+  const content = read.text
+  const task = parse(content)
+  if (!task) {
+    const reason = kind.reasonFor
+      ? unreadableReason(kind, { why: 'parsed', name, file: serviceUnitName(kind, name), content })
+      : `no valid ${kind.marker.replace(MARKER_EQUALS_RE, '')} JSON`
+    return { state: 'unreadable', path, reason }
+  }
+  // own.13 behaviour change 6: the same name rule as the list — a unit whose
+  // stored key contradicts its file name is not this task.
+  const storedKey = keyOf(task)
+  if (storedKey !== name) {
+    const reason = unreadableReason(kind, { why: 'name-mismatch', name, file: serviceUnitName(kind, name), content, storedKey })
+    return { state: 'unreadable', path, reason }
+  }
+  return { state: 'task', task }
+}
+
+/**
+ * How a kind names one of its objects in prose: the task kinds are named
+ * `<label> task 'x'`; a kind whose own `objectLabel` already names it (the
+ * snapshot store's `snapshot schedule 'x'`) does not append `task` (own.13 2b).
+ */
+function kindObjectNoun(kind: TaskUnitKind): string {
+  return kind.objectLabel === undefined ? `${kind.label} task` : kind.label
 }
 
 /**
  * The fact every door says about a unit file that is there and could not be
  * read (cr4 D-20): where it is, and why it could not be read.
  */
-export function unitFileUnreadableFact(
+function unitFileUnreadableFact(
   kind: TaskUnitKind,
   name: string,
   read: { path: string, reason: string },
 ): string {
-  return `A unit file for ${kind.label} task '${name}' already exists at ${read.path} and could not be read (${read.reason}).`
+  return `A unit file for ${kindObjectNoun(kind)} '${name}' already exists at ${read.path} and could not be read (${read.reason}).`
 }
 
 /**
@@ -324,16 +469,45 @@ export class TaskUnitUnreadableError extends Error {
  * file is there and could not be read. Never the collapsed null — a caller
  * cannot mistake an unreadable unit for a missing one.
  */
-export async function readTaskUnitOrThrow<T>(
+async function readTaskUnitOrThrow<T extends object>(
   kind: TaskUnitKind,
   dir: string,
   name: string,
-  schema: ZodType<T>,
+  parse: (content: string) => T | null,
+  keyOf: (task: T) => string,
 ): Promise<T | null> {
-  const read = await readTaskUnit(kind, dir, name, schema)
+  const read = await readTaskUnit(kind, dir, name, parse, keyOf)
   if (read.state === 'unreadable')
     throw new TaskUnitUnreadableError(unreadableTaskUnitMessage(kind, name, read))
   return read.state === 'task' ? read.task : null
+}
+
+/**
+ * When a task's unit came into being, in epoch ms — the marked JSON's
+ * `createdAt` (the STORE's own field, own.13 0b) when the unit carries one,
+ * else the file's birth time (a unit written before the field existed, so its
+ * visible history does not change at its first save). `absent` only when there
+ * is no unit file. This is the ONE answer the write and the journal bound both
+ * ask: the store writes a unit by atomic rename, so the FILE's birth moves on
+ * every edit and cannot bound the task's own history by itself.
+ */
+export type TaskUnitCreatedAt = { state: 'created', ms: number } | { state: 'absent' }
+
+export async function taskUnitCreatedAtMs(kind: TaskUnitKind, dir: string, name: string): Promise<TaskUnitCreatedAt> {
+  const content = await readUnitFile(dir, serviceUnitName(kind, name))
+  if (content !== null) {
+    const marked = parseMarkedJson(content, kind.marker, TASK_CREATED_AT_SCHEMA)
+    const ms = marked === null ? Number.NaN : Date.parse(marked.createdAt)
+    // own.13 1a: a createdAt LATER than now is not believed. Believed, it
+    // would bound every journal read past the task's own history (a hand edit,
+    // a clock that moved back, a unit copied from another node) and hide the
+    // runs the operator needs to see. It falls back to the file's birth
+    // exactly as a missing or unparseable field does.
+    if (!Number.isNaN(ms) && ms <= Date.now())
+      return { state: 'created', ms }
+  }
+  const birth = await readUnitFileBirth(serviceUnitName(kind, name), dir)
+  return birth === null ? { state: 'absent' } : { state: 'created', ms: birth }
 }
 
 /**
@@ -347,10 +521,14 @@ export async function writeTaskUnitFiles(
   dir: string,
   task: { name: string, enabled: boolean },
   units: { service: string, timer: string },
-  /** Test seam (cr3 review): the atomic writer. Absent = {@link writeFileAtomic}. */
+  /** Test seam (cr3 review): the atomic writer. Absent = {@link writeUnitFileAtomic}. */
   seams: { write?: (path: string, data: string) => Promise<void> } = {},
 ): Promise<void> {
-  const write = seams.write ?? (async (path: string, data: string) => writeFileAtomic(path, data, { mode: 0o644 }))
+  const write = seams.write ?? writeUnitFileAtomic
+  // The kind's object noun for the rollback sentence (own.13 fold): the task
+  // kinds read "the task's previous units"; a snapshot schedule reads "the
+  // schedule's". `objectLabel` is the store's word when it has one.
+  const object = kind.objectLabel ?? 'task'
   const servicePath = join(dir, serviceUnitName(kind, task.name))
   const timerPath = join(dir, timerUnitName(kind, task.name))
   const timer = timerUnitName(kind, task.name)
@@ -359,7 +537,7 @@ export async function writeTaskUnitFiles(
   // any act puts back exactly what this write changed. The units ARE the task
   // store: a failed `daemon-reload` or enable/disable used to fail the job
   // while the new task stayed stored, read back as saved.
-  const [priorService, priorTimer] = await Promise.all([readPrior(servicePath), readPrior(timerPath)])
+  const [priorService, priorTimer] = await Promise.all([readUnitFilePrior(servicePath), readUnitFilePrior(timerPath)])
   // The prior ENABLEMENT is the stored task's own `enabled` (the unit's marked
   // JSON) — the store's word, read with no extra systemd call; null when there
   // was no prior unit or it does not parse (then the rollback leaves the
@@ -388,12 +566,12 @@ export async function writeTaskUnitFiles(
       ? await restoreEnablement(executor, timer, priorTimer === null ? false : priorEnabled, task.enabled)
       : true
     const restored = await restorePrior([[servicePath, priorService], [timerPath, priorTimer]], write)
-    await runSystemctl(executor, ['daemon-reload']).catch(() => undefined)
+    await runSystemctlBestEffort(executor, ['daemon-reload'])
     if (restored && enablementBack && err instanceof Error) {
-      err.message = `${err.message} - the task's previous units were put back, so nothing was changed`
+      err.message = `${err.message} - the ${object}'s previous units were put back, so nothing was changed`
     }
     else if (err instanceof Error) {
-      err.message = `${err.message} - and the previous state could not all be put back; the task's unit files `
+      err.message = `${err.message} - and the previous state could not all be put back; the ${object}'s unit files `
         + `in ${dir} or its timer's enablement may hold the new configuration`
     }
     throw err
@@ -424,25 +602,13 @@ async function restoreEnablement(executor: CommandExecutor, timer: string, prior
   }
 }
 
-/** A unit file's text before a write, or null when there was none (ENOENT); other errors throw. */
-async function readPrior(path: string): Promise<string | null> {
-  try {
-    return await readFile(path, 'utf-8')
-  }
-  catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT')
-      return null
-    throw err
-  }
-}
-
 /** Put each file back as it was (rewrite it, or remove the one this write created). True when all went back. */
 async function restorePrior(files: [string, string | null][], write: (path: string, data: string) => Promise<void>): Promise<boolean> {
   let ok = true
   for (const [path, prior] of files) {
     try {
       if (prior === null)
-        await unlink(path)
+        await removeUnitFile(path)
       else
         await write(path, prior)
     }
@@ -472,6 +638,13 @@ export function taskStampPath(kind: TaskUnitKind, name: string): string {
  * server, files already at a cloud remote, are left exactly as they are
  * (deleting a schedule is not deleting a backup).
  *
+ * ANAS never reports removed what is still there (own.13 fold): each unit
+ * file's unlink answers removed / already absent / could not be removed, and a
+ * failure fails the job with the path and the reason — a directory a hand put
+ * at the path, a read-only directory. The timer is stopped and the
+ * reset-failed/daemon-reload bookkeeping still runs first, so the job leaves
+ * the units stopped and names exactly what it could not delete.
+ *
  * The stamp and the failed state are systemd's OWN bookkeeping about the task,
  * and leaving either behind poisons the task's NEXT life: a leftover stamp
  * makes the re-created timer fire immediately (`Persistent=true` reads the
@@ -490,29 +663,48 @@ export async function removeTaskUnits(
   name: string,
 ): Promise<void> {
   const timer = timerUnitName(kind, name)
-  const disabled = await executor.exec(SYSTEMCTL, ['disable', '--now', timer])
+  const disabled = await execSystemctl(executor, ['disable', '--now', timer])
   // cr3.backup L10: a failed `disable --now` was ignored, and the files were
   // removed under a timer that might still be armed. It may fail harmlessly
   // (a unit file a hand already removed), so the ANSWER is asked: the timer
   // must read inactive before anything is deleted; an active timer, or a state
   // that cannot be read, refuses with nothing removed.
   if (disabled.exitCode !== 0) {
-    const state = await executor.exec(SYSTEMCTL, ['show', '-p', 'ActiveState', '--value', timer]).catch(() => null)
-    const active = state === null || state.exitCode !== 0 ? null : state.stdout.trim()
+    const active = await showUnitActiveStateValue(executor, timer)
     if (active === null || active === 'active' || active === 'activating' || active === 'reloading') {
-      throw new Error(`could not stop ${timer} (${disabled.stderr.trim() || `systemctl disable exited with code ${disabled.exitCode}`})`
-        + `${active ? ` and it is still ${active}` : ' and its state could not be read'} - nothing was removed`)
+      // own.13 2a step 4: the refusal names ANAS as the actor and gives the way
+      // out. A state that could not be READ is its own sentence: it is not
+      // evidence the timer stopped, so the operator is told to look.
+      const reason = disabled.stderr.trim() || `systemctl disable exited with code ${disabled.exitCode}`
+      const noun = kind.objectLabel ?? 'task'
+      throw new Error(active
+        ? `ANAS could not stop ${timer} (${reason}) and it is still ${active}, so ANAS removed nothing. Run 'systemctl stop ${timer}', then delete the ${noun} again.`
+        : `ANAS could not stop ${timer} (${reason}) and could not read whether it is still running, so ANAS removed nothing. Run 'systemctl status ${timer}', stop it if it is running, then delete the ${noun} again.`)
     }
   }
-  await Promise.all([
-    unlinkQuiet(join(dir, serviceUnitName(kind, name))),
-    unlinkQuiet(join(dir, timerUnitName(kind, name))),
-    unlinkQuiet(taskStampPath(kind, name)),
-  ])
+  const servicePath = join(dir, serviceUnitName(kind, name))
+  const timerPath = join(dir, timerUnitName(kind, name))
+  const [service, timerFile] = await Promise.all([removeUnitFileOutcome(servicePath), removeUnitFileOutcome(timerPath)])
+  // The stamp stays best-effort: it is systemd's own bookkeeping, not a unit.
+  await unlinkQuiet(taskStampPath(kind, name))
   // Best-effort: not failed / already gone is exactly the goal state.
-  await executor.exec(SYSTEMCTL, ['reset-failed', serviceUnitName(kind, name)]).catch(() => undefined)
-  await executor.exec(SYSTEMCTL, ['reset-failed', timerUnitName(kind, name)]).catch(() => undefined)
+  await runSystemctlBestEffort(executor, ['reset-failed', serviceUnitName(kind, name)])
+  await runSystemctlBestEffort(executor, ['reset-failed', timerUnitName(kind, name)])
   await runSystemctl(executor, ['daemon-reload'])
+  const noun = kind.objectLabel ?? 'task'
+  const failed: string[] = []
+  for (const [path, outcome] of [[servicePath, service], [timerPath, timerFile]] as const) {
+    if (outcome.state === 'failed')
+      failed.push(`ANAS could not remove ${path} (${removalReason(outcome.error)}). Remove it by hand to finish deleting the ${noun}.`)
+  }
+  if (failed.length > 0)
+    throw new Error(failed.join(' '))
+}
+
+/** Why a unit file could not be removed: its errno code, or the message when there is none. */
+function removalReason(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  return code ?? (error instanceof Error ? error.message : String(error))
 }
 
 // --- The guard objects (story cr.41, docs/WAVE3-DESIGN.md §3.3 Unit-store row)
@@ -523,8 +715,8 @@ export async function removeTaskUnits(
 // namespace identity), revision is the sha256 of the service text — an edit is
 // bound to the exact unit the request was computed from (F4: an update can
 // resurrect a deleted task; a hand-edited unit refuses STATE_CHANGED). A unit
-// that is gone or unparseable reads null → the guard answers "gone" (never a
-// resurrection over an unreadable file).
+// that is ABSENT reads null → the guard answers "gone"; a unit that is there
+// and cannot be parsed throws the 503 naming it (TaskUnitUnreadableError).
 
 /** sha256 of a unit store's `.service` text — the revision the update verbs bind. */
 export function serviceUnitRevision(unit: string): string {
@@ -568,8 +760,8 @@ export async function readUnitTaskObject<T>(
  *
  * The UPDATE verbs deliberately stay bound to {@link readUnitTaskObject}: an
  * edit cannot be bound to bytes that do not parse — over an unreadable unit
- * the only honest answers are gone (404) or the caller's own refusal, never a
- * rewrite over bytes the guard could not read.
+ * the answer is the 503 that read throws (naming the file), or the caller's
+ * own refusal, never a rewrite over bytes the guard could not read.
  */
 export async function readUnitStoreEntry(
   readUnitTexts: (dir: string, name: string) => Promise<{ unit: string, timer: string }>,
@@ -659,9 +851,9 @@ const STAMP_FILE_PREFIX = 'stamp-'
 
 /**
  * What the stamp sweep needs from a unit store: just its unit-name prefix.
- * The task stores pass their full {@link TaskUnitKind} descriptors (which
- * satisfy this structurally); the replication and snapshot-schedule stores,
- * which have no task-kind descriptor, pass their exported prefix constant.
+ * The backup and cloud stores pass their full {@link TaskUnitKind} descriptors
+ * (which satisfy this structurally); replication and snapshot schedules pass
+ * a prefix constant (replication's descriptor carries the same one).
  */
 export interface TaskStampSource {
   /** Unit-name prefix, e.g. `anas-backup-` / `anas-repl-`. MUST be disjoint from every other source's. */
@@ -677,26 +869,23 @@ const PROCESS_START_MS = Date.now() - process.uptime() * 1000
 
 /**
  * The `.service` file NAMES in a unit dir, as a set — the unit stores' own
- * definition of "this task exists" ({@link listServiceUnits} reads the same
- * way). A not-listed service means the task is gone.
+ * definition of "this task exists". A not-listed service means the task is
+ * gone.
  *
- * Deliberately NOT {@link listServiceUnits} itself: that helper fails open to
- * [] on ANY error, which here would read "every task is gone" and WIDEN the
- * delete (review N2). An unreadable unit dir is not evidence of absence — so
- * only ENOENT (no unit dir at all: nothing exists) is quiet, and any other
- * read error throws to the boot caller, which logs it and starts anyway.
+ * Deliberately not the plumbing's fail-open list: that helper answers [] on
+ * ANY error, which here would read "every task is gone" and WIDEN the delete
+ * (review N2). An unreadable unit dir is not evidence of absence — so only
+ * ENOENT (no unit dir at all: nothing exists) is quiet, and any other read
+ * error throws to the boot caller, which logs it and starts anyway.
  */
 async function listServiceUnitNames(unitDir: string): Promise<Set<string>> {
-  let files: string[]
-  try {
-    files = await readdir(unitDir)
-  }
-  catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT')
+  const listing = await readDirNames(unitDir)
+  if (listing.code === 'unreadable') {
+    if ((listing.error as NodeJS.ErrnoException).code === 'ENOENT')
       return new Set()
-    throw err
+    throw listing.error
   }
-  return new Set(files.filter(f => f.endsWith('.service')))
+  return new Set(listing.names.filter(f => f.endsWith('.service')))
 }
 
 /**
@@ -738,41 +927,30 @@ export async function sweepOrphanTaskStamps(
   stampDir: string = systemdTimersStampDir(),
   startedAt: number = PROCESS_START_MS,
 ): Promise<string[]> {
-  let entries: string[]
-  try {
-    entries = await readdir(stampDir)
-  }
-  catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT')
+  const listing = await readDirNames(stampDir)
+  if (listing.code === 'unreadable') {
+    if ((listing.error as NodeJS.ErrnoException).code === 'ENOENT')
       return []
-    throw err
+    throw listing.error
   }
   const services = await listServiceUnitNames(unitDir)
   const swept: string[] = []
-  for (const file of entries) {
+  for (const file of listing.names) {
     if (!file.startsWith(STAMP_FILE_PREFIX) || !file.endsWith('.timer'))
       continue
     const unit = file.slice(STAMP_FILE_PREFIX.length, -'.timer'.length)
     if (!sources.some(source => unit.startsWith(source.prefix)))
       continue
-    // Fresh stamp — possibly a create in flight; never ours to delete.
-    try {
-      if ((await stat(join(stampDir, file))).mtimeMs >= startedAt)
-        continue
-    }
-    catch {
-      // Vanished under us, or unreadable — either way not provably an orphan.
+    // Fresh stamp — possibly a create in flight; never ours to delete. A stamp
+    // that vanished or cannot be stat'd is not provably an orphan either.
+    const mtimeMs = await unitFileMtimeMs(join(stampDir, file))
+    if (mtimeMs === null || mtimeMs >= startedAt)
       continue
-    }
     if (services.has(`${unit}.service`))
       continue
-    try {
-      await unlink(join(stampDir, file))
+    // Left for the next boot if a stubborn stamp cannot be removed.
+    if (await unlinkQuiet(join(stampDir, file)))
       swept.push(file)
-    }
-    catch {
-      // Left for the next boot — one stubborn stamp must not stop the sweep.
-    }
   }
   return swept
 }
@@ -939,13 +1117,7 @@ export async function clearCancelledRunFailedState(
     return false
   // Best-effort: not failed / already gone is exactly the goal state
   // (removeTaskUnits' pattern — a reset of nothing must not throw).
-  try {
-    await executor.exec(SYSTEMCTL, ['reset-failed', serviceUnitName(kind, name)])
-    return true
-  }
-  catch {
-    return false
-  }
+  return runSystemctlBestEffort(executor, ['reset-failed', serviceUnitName(kind, name)])
 }
 
 /** The minimum a status derivation needs to know about a task. */
@@ -1005,6 +1177,7 @@ export interface TaskStatus {
  */
 export async function deriveTaskStatus(
   kind: TaskUnitKind,
+  dir: string,
   executor: CommandExecutor,
   task: TaskStatusSubject,
   now: number = Date.now(),
@@ -1014,7 +1187,7 @@ export async function deriveTaskStatus(
   // last trigger. The task map (skip code, cancel exit) is this kind's own.
   // ONE journal read per row, shared by the derivation's rungs and the
   // last-success lookup below (whichever needs it first pays for it).
-  const readJournal = readOnce(() => readRecentJournal(kind, executor, task.name))
+  const readJournal = readOnce(() => readRecentJournal(kind, dir, executor, task.name))
   const { lastRunResult, lastRunAt, lastRunNote, nextRunAt, runActive, statusUnreadable } = await deriveUnitRunStatus(executor, {
     serviceUnit: serviceUnitName(kind, task.name),
     timerUnit: timerUnitName(kind, task.name),
@@ -1028,7 +1201,7 @@ export async function deriveTaskStatus(
   // and only when a cadence period makes the answer matter at all.
   let lastSuccessAt = lastRunResult === 'success' ? lastRunAt : null
   if (lastSuccessAt === null && overdueWindowMs(task.cadence) !== undefined)
-    lastSuccessAt = await readLastSuccessAt(kind, executor, task.name, readJournal)
+    lastSuccessAt = await readLastSuccessAt(kind, dir, executor, task.name, readJournal)
 
   const overdue = isTaskOverdue({
     enabled: task.enabled,
@@ -1055,13 +1228,25 @@ export async function deriveTaskStatus(
  * recent-only forensics — it rotates, older history simply ages out). Fail-open
  * to '' so a journald hiccup never breaks the detail view. The UI renders this
  * verbatim.
+ *
+ * The read starts when the UNIT was created ({@link taskUnitCreatedAtMs}) —
+ * not when its file was, which the store's atomic-rename write moves on every
+ * edit (own.13 behaviour change 7). A unit that is gone reads unbounded, as
+ * before.
  */
 export async function readRecentJournal(
   kind: TaskUnitKind,
+  dir: string,
   executor: CommandExecutor,
   name: string,
 ): Promise<string> {
-  return readUnitJournal(executor, serviceUnitName(kind, name))
+  const created = await taskUnitCreatedAtMs(kind, dir, name)
+  return readUnitJournal(
+    executor,
+    serviceUnitName(kind, name),
+    created.state === 'created' ? { from: 'instant', ms: created.ms } : { from: 'none' },
+    dir,
+  )
 }
 
 // --- Cadence gate inputs: last success + who triggered this run (16.10) ------
@@ -1083,9 +1268,10 @@ export async function readRecentJournal(
  */
 export async function readLastSuccessAt(
   kind: TaskUnitKind,
+  dir: string,
   executor: CommandExecutor,
   name: string,
-  readJournal: () => Promise<string> = () => readRecentJournal(kind, executor, name),
+  readJournal: () => Promise<string> = () => readRecentJournal(kind, dir, executor, name),
 ): Promise<string | null> {
   return lastSuccessFromJournal(await readJournal())
 }
@@ -1142,6 +1328,7 @@ export async function deriveTriggerSource(
  */
 export async function gateRun(
   kind: TaskUnitKind,
+  dir: string,
   executor: CommandExecutor,
   task: { name: string, cadence?: TaskCadence },
   now: Date = new Date(),
@@ -1162,7 +1349,7 @@ export async function gateRun(
     cadence: task.cadence,
     trigger,
     now,
-    lastSuccessAt: await readLastSuccessAt(kind, executor, task.name),
+    lastSuccessAt: await readLastSuccessAt(kind, dir, executor, task.name),
     label,
   })
 }
@@ -1252,7 +1439,7 @@ export async function readRunActive(
  * the recursion-guard flag the runner POSTs and a UI Run-Now omits, so it is
  * exactly what separates the job that does the work from the job that watches.
  */
-export function runningDirectJob(
+function runningDirectJob(
   jobQueue: JobQueue,
   operation: string,
   name: string,
@@ -1407,12 +1594,13 @@ function showRunProps(
  */
 async function classifyTerminalRun<H extends TaskHelperResult>(
   kind: TaskUnitKind,
+  dir: string,
   executor: CommandExecutor,
   name: string,
   props: Record<string, string>,
   alreadyRunning: boolean,
 ): Promise<SupervisedRun<H>> {
-  const journal = await readRecentJournal(kind, executor, name)
+  const journal = await readRecentJournal(kind, dir, executor, name)
   // rclone.5: the run this Run-Now was watching was CANCELLED (the runner's
   // cancel exit). The supervising job ends `cancelled` too, carrying the
   // runner's own "cancelled by <user> at <time>" — never a failure.
@@ -1450,6 +1638,7 @@ async function classifyTerminalRun<H extends TaskHelperResult>(
  */
 export async function superviseTaskRun<H extends TaskHelperResult = TaskHelperResult>(
   kind: TaskUnitKind,
+  dir: string,
   executor: CommandExecutor,
   name: string,
   opts: SuperviseRunOptions = {},
@@ -1471,9 +1660,7 @@ export async function superviseTaskRun<H extends TaskHelperResult = TaskHelperRe
     progress(`${kind.label} task '${name}' is already running — waiting for it to finish`)
   }
   else {
-    const started = await executor.exec(SYSTEMCTL, ['start', '--no-block', service])
-    if (started.exitCode !== 0)
-      throw new Error(started.stderr.trim() || `systemctl start ${service} exited with code ${started.exitCode}`)
+    await startUnitNoBlock(executor, service)
     progress(`started ${kind.label} task '${name}'`)
   }
 
@@ -1491,7 +1678,7 @@ export async function superviseTaskRun<H extends TaskHelperResult = TaskHelperRe
     const inv = props.InvocationID ?? ''
     const invocationChanged = inv !== '' && inv !== baseInvocation
     if (!active && (seenActive || invocationChanged))
-      return classifyTerminalRun<H>(kind, executor, name, props, alreadyRunning)
+      return classifyTerminalRun<H>(kind, dir, executor, name, props, alreadyRunning)
   }
 
   // Ceiling — the run is legitimately still going. Truthful, not a failure.
@@ -1548,25 +1735,26 @@ export function buildTaskWarnings(kind: TaskUnitKind, inputs: TaskWarningInput[]
 }
 
 /**
- * Collect a kind's dashboard warnings from its task store. `readTasks` is the
- * store's own reader (each kind parses its own canonical JSON); every status
- * read after that is this module's. Mirrors how replication/mount warnings are
- * wired into GET /v1/status.
+ * Collect a kind's dashboard warnings from its task store. `list` is the
+ * store's ONE list answer ({@link listTaskUnits}); every status read after
+ * that is this module's. Mirrors how replication/mount warnings are wired into
+ * GET /v1/status.
  *
  * cr3 (INVENTED-STATE-H1): a read that FAILED THROWS, so the dashboard's
  * `readDashboardSection` marks the section unavailable. It used to catch
  * everything and return `[]` — a successful read of "no task needs
  * attention" — and an unreadable unit directory showed as all clear. An
- * unreadable unit DIRECTORY is that failure; a single unit whose JSON does not
- * parse is not a read failure (a hand edit — the store skips it, as the list
- * does), and a task whose status cannot be derived reads `unknown`, which the
- * derivation already says per row.
+ * `unlistable` directory is that failure; a single unit that is not a task (a
+ * hand edit, a name its file contradicts) is not a read failure (the store
+ * lists it as unreadable and the section says what it could not see), and a
+ * task whose status cannot be derived reads `unknown`, which the derivation
+ * already says per row.
  */
 export async function collectTaskWarnings(
   kind: TaskUnitKind,
   executor: CommandExecutor,
   dir: string,
-  readTasks: (dir: string) => Promise<TaskStatusSubject[] | { tasks: TaskStatusSubject[], unreadable: UnreadableTaskUnit[] }>,
+  list: TaskUnitList<TaskStatusSubject>,
   /**
    * cr3: the dashboard's partial-read callback (the pools branch's section
    * reader passes it). With it, a section where SOME rows could not be read
@@ -1575,24 +1763,15 @@ export async function collectTaskWarnings(
    */
   incomplete?: (reason: string) => void,
 ): Promise<DashboardWarning[]> {
-  // An ABSENT unit directory is an empty store (nothing was ever written);
-  // any other failure to list it is a failed read.
-  try {
-    await readdir(dir)
-  }
-  catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
-      throw new Error(`the ${kind.title.toLowerCase()} task units in ${dir} could not be listed (${err instanceof Error ? err.message : String(err)})`)
-  }
-  const read = await readTasks(dir)
-  const tasks = Array.isArray(read) ? read : read.tasks
-  const unreadableUnits = Array.isArray(read) ? [] : read.unreadable
-  const statuses = await Promise.all(tasks.map(async task => ({ task, st: await deriveTaskStatus(kind, executor, task) })))
+  if (list.code === 'unlistable')
+    throw new Error(list.reason)
+  const tasks = list.items
+  const statuses = await Promise.all(tasks.map(async task => ({ task, st: await deriveTaskStatus(kind, dir, executor, task) })))
   // cr3 (INVENTED-STATE-H1): a row whose status could not be read derives
   // `unknown`, which warns about nothing — the section would read all clear.
   const unreadRows = statuses.filter(r => r.st.statusUnreadable).map(r => r.task.name)
   const unseen = [
-    ...unreadableUnits.map(u => `${kind.title} task '${u.name}': ${u.reason}`),
+    ...list.unreadable.map(u => `${kind.title} task '${u.name}': ${u.reason}`),
     ...(unreadRows.length ? [`systemd could not be asked about ${kind.title.toLowerCase()} task${unreadRows.length === 1 ? '' : 's'} ${unreadRows.map(n => `'${n}'`).join(', ')}`] : []),
   ]
   const readable = statuses.filter(r => !r.st.statusUnreadable)
@@ -1602,4 +1781,119 @@ export async function collectTaskWarnings(
     incomplete(unseen.join('; '))
   const inputs: TaskWarningInput[] = readable.map(({ task, st }) => ({ name: task.name, enabled: task.enabled, lastRunResult: st.lastRunResult, overdue: st.overdue }))
   return buildTaskWarnings(kind, inputs)
+}
+
+// --- The store object (own.13) ---------------------------------------------
+
+/**
+ * One task kind's store, bound ONCE: every generic operation above with its
+ * `kind`, its parse, its key accessor and its unit directory filled in. A
+ * consumer (a route, the dashboard, a reference reader) asks the store and
+ * never repeats any of them; the directory reaches the journal bound too, so
+ * the unit file that decides where a journal read starts is the one the store
+ * reads and writes — never a second module-load copy.
+ *
+ * `render` is the store's own unit rendering (each kind's `.service` and
+ * `.timer`), so `writeTaskUnits` writes what its store renders and nothing
+ * else. A kind's module builds this object (`backupTasks(dir)`,
+ * `cloudTasks(dir)`, `snapshotSchedules(dir)`) and adds the few members that
+ * map its own result vocabulary on top.
+ */
+export function taskStore<T extends { enabled: boolean }>(
+  spec: {
+    kind: TaskUnitKind
+    /**
+     * The store's OWN parse of its marked JSON: the task, or null when the
+     * marker is absent or the JSON is not a task this store can read. Most
+     * kinds pass {@link parseTaskUnit} over their zod schema; replication
+     * passes its LENIENT parse, whose record still carries an `invalid` flag
+     * rather than vanishing (own.13 1a).
+     */
+    parse: (content: string) => T | null
+    /**
+     * The record's unit KEY (own.13 1b): the instance name its unit files
+     * carry. The task kinds key on `task.name`; a snapshot schedule keys on
+     * `schedule.id` (its `name` is the display label). Read by the one list
+     * answer's name rule, the single read's, and the write's journal bound —
+     * nowhere else.
+     */
+    keyOf: (task: T) => string
+    /**
+     * The store's unit rendering. `createdAt` is the instant the unit came
+     * into being (ISO 8601, UTC) — the STORE's field, written into the marked
+     * JSON beside the task's own, so an edit (which renames a fresh file into
+     * place) keeps the task's journal history.
+     */
+    render: (task: T, createdAt: string) => { service: string, timer: string }
+    runOperation: string
+  },
+  dir: string,
+) {
+  const { kind, parse, keyOf, render, runOperation } = spec
+  const serviceName = (name: string) => serviceUnitName(kind, name)
+  // The read pair the guard objects take: they hand back the directory they
+  // were given, so these keep the (dir, name) shape and the members bind `dir`.
+  const readTexts = (unitDir: string, name: string) => readUnitTexts(kind, unitDir, name)
+  const readOne = (unitDir: string, name: string) => readTaskUnitOrThrow(kind, unitDir, name, parse, keyOf)
+  return {
+    // The directory this store was built on (own.13 4): a caller that must
+    // touch the same files the store reads (the daily replication check's
+    // unit pair) asks it here instead of carrying a second copy that agrees
+    // with the store only by convention.
+    unitDir: dir,
+    serviceUnitName: serviceName,
+    serviceUnitPath: (name: string) => join(dir, serviceName(name)),
+    list: () => listTaskUnits(kind, dir, parse, keyOf),
+    // The one journal note a list door prints for each unit it could not use
+    // (own.13 fold): the door reads the store ONCE and hands the rows back here,
+    // so the line is written once per request, never twice.
+    warnSkippedUnits: (rows: TaskUnitUnreadableRow[]) => {
+      for (const row of rows)
+        console.warn(skippedUnitWarning(kind, row))
+    },
+    readAllTasks: () => readAllTaskUnits(kind, dir, parse, keyOf),
+    readTask: (name: string) => readOne(dir, name),
+    readTaskChecked: (name: string) => readTaskUnit(kind, dir, name, parse, keyOf),
+    readUnitTexts: (name: string) => readTexts(dir, name),
+    readUnitTaskObject: (name: string) => readUnitTaskObject(readOne, readTexts, dir, name),
+    readUnitStoreEntry: (name: string) => readUnitStoreEntry(readTexts, dir, name),
+    // `async` so a renderer's refusal (cr.51r) is a REJECTION, exactly as the
+    // store's old standalone writer answered it — never a synchronous throw at
+    // the call expression.
+    writeTaskUnits: async (executor: CommandExecutor, task: T) => {
+      // own.13 behaviour change 7: a NEW unit starts its history now; an EDIT
+      // keeps the instant the unit was created (the marked JSON's `createdAt`,
+      // or the current file's birth for a unit written before the field). The
+      // atomic rename that writes it gives the FILE a new birth, so without
+      // this every edit would hide the task's own runs.
+      const key = keyOf(task)
+      const created = await taskUnitCreatedAtMs(kind, dir, key)
+      const createdAt = new Date(created.state === 'created' ? created.ms : Date.now()).toISOString()
+      await writeTaskUnitFiles(kind, executor, dir, { name: key, enabled: task.enabled }, render(task, createdAt))
+    },
+    removeTaskUnits: (executor: CommandExecutor, name: string) => removeTaskUnits(kind, executor, dir, name),
+    unreadableTaskUnitRefusal: (name: string, read: { path: string, reason: string }) => unreadableTaskUnitRefusal(kind, name, read),
+    // The single-task read's 503 sentence (own.13 2a), so a door that asked
+    // {@link readTaskChecked} answers with the exact text the edit door's
+    // TaskUnitUnreadableError carries.
+    unreadableTaskUnitMessage: (name: string, read: { path: string, reason: string }) => unreadableTaskUnitMessage(kind, name, read),
+    // The shared status derivation is the NAMED-TASK contract (it keys on
+    // `name` and reads a TaskCadence): a kind whose record is not a named task
+    // — the snapshot schedule, keyed on `id` — does not ask it, and its own
+    // status derivation owns that answer.
+    deriveTaskStatus: (executor: CommandExecutor, task: T & TaskStatusSubject, now?: number) => deriveTaskStatus(kind, dir, executor, task, now),
+    readRecentJournal: (executor: CommandExecutor, name: string) => readRecentJournal(kind, dir, executor, name),
+    gateRun: (executor: CommandExecutor, task: { name: string, cadence?: TaskCadence }, now?: Date) => gateRun(kind, dir, executor, task, now),
+    readRunActive: (executor: CommandExecutor, name: string) => readRunActive(executor, kind, name),
+    // The ONE way a door starts a task's service without supervising it (the
+    // replication Run-Now): the store owns the act, so the route never imports
+    // the plumbing for it (own.13 fold, step 1b).
+    startService: (executor: CommandExecutor, name: string) => startUnitNoBlock(executor, serviceName(name)),
+    taskRunInFlight: (jobQueue: JobQueue, executor: CommandExecutor, name: string) => taskRunInFlight(jobQueue, runOperation, executor, kind, name),
+    runningDirectJobProgress: (jobQueue: JobQueue, name: string) => runningDirectJobProgress(jobQueue, runOperation, name),
+    runningDirectJobFields: (jobQueue: JobQueue, name: string) => runningDirectJobFields(jobQueue, runOperation, name),
+    runningRunConflictMessage: (name: string, run: RunActiveState, progress?: string | null) => runningRunConflictMessage(kind, name, run, progress),
+    clearCancelledRunFailedState: (executor: CommandExecutor, name: string) => clearCancelledRunFailedState(kind, executor, name),
+    buildWarnings: (inputs: TaskWarningInput[]) => buildTaskWarnings(kind, inputs),
+  }
 }

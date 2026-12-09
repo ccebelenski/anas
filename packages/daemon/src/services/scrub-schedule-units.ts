@@ -1,12 +1,22 @@
 import type { AhrScrubSchedule, ScrubCadence } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
-import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { AhrScrubSchedule as AhrScrubScheduleSchema } from '@anas/shared'
 import { parseSystemdTimestamp } from './systemd-status.js'
-// The unit-store plumbing (marker parse, unlink, systemctl) is the ONE shared
+// The unit-store plumbing (unit files, stamps, systemctl) is the ONE shared
 // copy in systemd-unit-store.ts — this store was its fourth hand-copy.
-import { parseMarkedJson, quoteExecArg, readUnitFile, refuseControlChars, runSystemctl, systemdTimersStampDir, unlinkQuiet } from './systemd-unit-store.js'
+import {
+  execSystemctl,
+  parseMarkedJson,
+  quoteExecArg,
+  readUnitFile,
+  refuseControlChars,
+  runSystemctl,
+  runSystemctlBestEffort,
+  systemdTimersStampDir,
+  unlinkQuiet,
+  writeUnitFile,
+} from './systemd-unit-store.js'
 import { readTimerNextRaw } from './unit-run-status.js'
 
 /**
@@ -33,7 +43,6 @@ import { readTimerNextRaw } from './unit-run-status.js'
  * parser already reads before it adopts.
  */
 
-const SYSTEMCTL = '/usr/bin/systemctl'
 /** The timer executes this compiled runner (ships in dist — see scrub-task.ts). */
 const RUNNER_NODE = '/usr/bin/node'
 const RUNNER_SCRIPT = '/opt/anas/packages/daemon/dist/scrub-task.js'
@@ -250,8 +259,8 @@ export async function writeScrubUnits(
     [SCRUB_TIMER_NAME]: await readUnitFile(dir, SCRUB_TIMER_NAME),
   }
   try {
-    await writeFile(join(dir, SCRUB_SERVICE_NAME), service, 'utf-8')
-    await writeFile(join(dir, SCRUB_TIMER_NAME), timer, 'utf-8')
+    await writeUnitFile(dir, SCRUB_SERVICE_NAME, service)
+    await writeUnitFile(dir, SCRUB_TIMER_NAME, timer)
     await runSystemctl(executor, ['daemon-reload'])
     await runSystemctl(executor, ['enable', '--now', SCRUB_TIMER_NAME])
   }
@@ -260,14 +269,14 @@ export async function writeScrubUnits(
       if (prev === null)
         await unlinkQuiet(join(dir, name))
       else
-        await writeFile(join(dir, name), prev, 'utf-8')
+        await writeUnitFile(dir, name, prev)
     }
     // Best-effort: systemd may be holding the CACHED half-written definition,
     // and the enablement call below acts on the restored files — reload FIRST,
     // so systemd cannot act on the pair it never should have seen (fourth
     // pass). A failure here is not fatal: the enablement call and the next
     // write's own daemon-reload both re-read from disk.
-    await executor.exec(SYSTEMCTL, ['daemon-reload']).catch(() => undefined)
+    await runSystemctlBestEffort(executor, ['daemon-reload'])
     // Enablement rides the files (third pass). Best-effort both ways — the
     // original failure below is what the operator sees; a rollback systemctl
     // hiccup on top of it would only bury the cause.
@@ -275,7 +284,7 @@ export async function writeScrubUnits(
       // A rewrite of an ENABLED timer: the restored pair was live before — put
       // the enable back (--now also re-actives the timer; a start that fails
       // again changes nothing the original error does not already report).
-      await executor.exec(SYSTEMCTL, ['enable', '--now', SCRUB_TIMER_NAME]).catch(() => undefined)
+      await runSystemctlBestEffort(executor, ['enable', '--now', SCRUB_TIMER_NAME])
     }
     else {
       // A first write: enable --now may have linked the timer before its start
@@ -283,7 +292,7 @@ export async function writeScrubUnits(
       // rewrite of a DISABLED timer (or an unreadable is-enabled): the write's
       // own `enable --now` armed a timer that was off before, and the rollback
       // must take it back down rather than leave it enabled (fourth pass).
-      await executor.exec(SYSTEMCTL, ['disable', '--now', SCRUB_TIMER_NAME]).catch(() => undefined)
+      await runSystemctlBestEffort(executor, ['disable', '--now', SCRUB_TIMER_NAME])
     }
     throw err
   }
@@ -297,7 +306,7 @@ export async function writeScrubUnits(
  */
 async function readScrubTimerEnabled(executor: CommandExecutor): Promise<boolean> {
   try {
-    const r = await executor.exec(SYSTEMCTL, ['is-enabled', SCRUB_TIMER_NAME])
+    const r = await execSystemctl(executor, ['is-enabled', SCRUB_TIMER_NAME])
     return r.exitCode === 0 && r.stdout.trim().startsWith('enabled')
   }
   catch {
@@ -321,14 +330,14 @@ async function readScrubTimerEnabled(executor: CommandExecutor): Promise<boolean
  */
 export async function removeScrubUnits(executor: CommandExecutor, dir: string): Promise<void> {
   // Best-effort disable first (ignore failure — the unit may already be gone).
-  await executor.exec(SYSTEMCTL, ['disable', '--now', SCRUB_TIMER_NAME])
+  await execSystemctl(executor, ['disable', '--now', SCRUB_TIMER_NAME])
   await Promise.all([
     unlinkQuiet(join(dir, SCRUB_SERVICE_NAME)),
     unlinkQuiet(join(dir, SCRUB_TIMER_NAME)),
     unlinkQuiet(scrubStampPath()),
   ])
   // Best-effort: not failed / already gone is exactly the goal state.
-  await executor.exec(SYSTEMCTL, ['reset-failed', SCRUB_SERVICE_NAME]).catch(() => undefined)
-  await executor.exec(SYSTEMCTL, ['reset-failed', SCRUB_TIMER_NAME]).catch(() => undefined)
+  await runSystemctlBestEffort(executor, ['reset-failed', SCRUB_SERVICE_NAME])
+  await runSystemctlBestEffort(executor, ['reset-failed', SCRUB_TIMER_NAME])
   await runSystemctl(executor, ['daemon-reload'])
 }

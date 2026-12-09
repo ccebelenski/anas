@@ -9,8 +9,8 @@ import Fastify from 'fastify'
 import { MockExecutor } from '../../executor/mock.js'
 import { JobQueue } from '../../jobs/queue.js'
 import { DiskIdentityCache } from '../../services/disk-identity-cache.js'
-import { deriveTaskStatus, writeTaskUnits } from '../../services/replication-units.js'
-import { collectScheduleWarnings, deriveScheduleStatus, writeScheduleUnits } from '../../services/snapshot-schedule-units.js'
+import { replicationTasks } from '../../services/replication-units.js'
+import { deriveScheduleStatus, snapshotSchedules } from '../../services/snapshot-schedule-units.js'
 import { dashboardRoutes } from '../dashboard.js'
 
 /**
@@ -28,6 +28,9 @@ const JOURNALCTL = '/usr/bin/journalctl'
 const BUS_DOWN = { stdout: '', stderr: 'Failed to connect to bus: Connection refused', exitCode: 1 }
 const NO_JOURNAL = { stdout: '', stderr: 'Failed to get journal access', exitCode: 1 }
 const OK = { stdout: '', stderr: '', exitCode: 0 }
+
+/** A unit directory that does not exist: the pure status reads stay unbounded */
+const NO_DIR = '/nonexistent/anas-repl-followup'
 
 const SCHEDULE: SnapshotSchedule = {
   id: 'nightly-tank-media',
@@ -57,8 +60,8 @@ async function store(): Promise<{ root: string, dir: string }> {
   await mkdir(dir, { recursive: true })
   const writer = new MockExecutor()
   writer.addFixture({ command: SYSTEMCTL, result: OK })
-  await writeScheduleUnits(writer, dir, SCHEDULE)
-  await writeTaskUnits(writer, dir, TASK)
+  await snapshotSchedules(dir).writeTaskUnits(writer, SCHEDULE)
+  await replicationTasks(dir).writeTaskUnits(writer, TASK)
   return { root, dir }
 }
 
@@ -71,12 +74,12 @@ function blindSystemd(): MockExecutor {
 
 describe('cr3.followup — a unit status systemd could not answer is never "all clear"', () => {
   it('a schedule row says its status could not be read', async () => {
-    const status = await deriveScheduleStatus(blindSystemd(), SCHEDULE)
+    const status = await deriveScheduleStatus(snapshotSchedules(NO_DIR), blindSystemd(), SCHEDULE)
     assert.equal(status.statusUnreadable, true)
   })
 
   it('a replication task row says its status could not be read', async () => {
-    const status = await deriveTaskStatus(blindSystemd(), TASK)
+    const status = await replicationTasks(NO_DIR).deriveStatus(blindSystemd(), TASK)
     assert.equal(status.statusUnreadable, true)
   })
 
@@ -84,14 +87,14 @@ describe('cr3.followup — a unit status systemd could not answer is never "all 
     const mock = new MockExecutor()
     mock.addFixture({ command: SYSTEMCTL, result: { stdout: 'ActiveState=inactive\nResult=success\n', stderr: '', exitCode: 0 } })
     mock.addFixture({ command: JOURNALCTL, result: OK })
-    assert.equal((await deriveScheduleStatus(mock, SCHEDULE)).statusUnreadable, undefined)
-    assert.equal((await deriveTaskStatus(mock, TASK)).statusUnreadable, undefined)
+    assert.equal((await deriveScheduleStatus(snapshotSchedules(NO_DIR), mock, SCHEDULE)).statusUnreadable, undefined)
+    assert.equal((await replicationTasks(NO_DIR).deriveStatus(mock, TASK)).statusUnreadable, undefined)
   })
 
   it('the schedule collector THROWS when no row could be read (was: [] — nothing warned)', async () => {
     const { root, dir } = await store()
     try {
-      await assert.rejects(collectScheduleWarnings(blindSystemd(), dir), /systemd could not be asked about snapshot schedule 'Nightly tank\/media'/)
+      await assert.rejects(snapshotSchedules(dir).collectWarnings(blindSystemd()), /systemd could not be asked about snapshot schedule 'Nightly tank\/media'/)
     }
     finally {
       await rm(root, { recursive: true, force: true })
@@ -104,14 +107,14 @@ describe('cr3.followup — a unit status systemd could not answer is never "all 
       const failing = { ...SCHEDULE, id: 'hourly-tank', name: 'Hourly tank' } as SnapshotSchedule
       const writer = new MockExecutor()
       writer.addFixture({ command: SYSTEMCTL, result: OK })
-      await writeScheduleUnits(writer, dir, failing)
+      await snapshotSchedules(dir).writeTaskUnits(writer, failing)
       const mock = new MockExecutor()
       mock.addFixture({ command: SYSTEMCTL, argsMatch: a => a[0] === 'show' && a[1] === 'anas-snap-hourly-tank.service', result: BUS_DOWN })
       mock.addFixture({ command: SYSTEMCTL, argsMatch: a => a[0] === 'show' && a[1] === 'anas-snap-nightly-tank-media.service', result: { stdout: 'ActiveState=failed\nResult=exit-code\nExecMainStatus=1\n', stderr: '', exitCode: 0 } })
       mock.addFixture({ command: SYSTEMCTL, result: OK })
       mock.addFixture({ command: JOURNALCTL, result: OK })
       const said: string[] = []
-      const warnings = await collectScheduleWarnings(mock, dir, r => said.push(r))
+      const warnings = await snapshotSchedules(dir).collectWarnings(mock, r => said.push(r))
       assert.deepEqual(warnings.map(w => w.ref), [SCHEDULE.id])
       assert.match(said.join(' '), /systemd could not be asked about snapshot schedule 'Hourly tank'/)
     }
