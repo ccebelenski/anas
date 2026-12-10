@@ -8,6 +8,7 @@ import { matchMountpoint, readZfsMountpointsFull } from '../parsers/pve-storage.
 import { ahrLvPath } from './ahr-paths.js'
 import { SUBVOL_SNAPSHOTS } from './ahr-snapshots.js'
 import { ahrPoolHolding, readAhrPools } from './ahr-topology.js'
+import { directMountOptionArgs } from './fstab-entry.js'
 import { fstabMounts } from './fstab-owner.js'
 import { mountChangeError } from './mount-change-error.js'
 import { mountThroughOpenedDir } from './mounts.js'
@@ -329,7 +330,7 @@ export async function ensureAhrSnapshotsMount(
     // new filesystem; `mount <mountpoint>` resolved the path string instead.
     let mounted: { exitCode: number, stderr: string }
     try {
-      mounted = await mountThroughOpenedDir(executor, mountpoint, ['-c', '-t', line.fstype, ...fstabMounts.directMountOptionArgs(line), '--', line.spec])
+      mounted = await mountThroughOpenedDir(executor, mountpoint, ['-c', '-t', line.fstype, ...directMountOptionArgs(line), '--', line.spec])
     }
     catch (err) {
       mounted = { exitCode: 1, stderr: err instanceof Error ? err.message : String(err) }

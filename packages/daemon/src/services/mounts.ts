@@ -33,7 +33,8 @@ import { ahrLvPath } from './ahr-paths.js'
 import { duplicateKeySentence } from './config-duplicates.js'
 import { ConfigFileUnreadableError } from './config-file-owner.js'
 import { writeFileAtomic } from './config-writer.js'
-import { fstabMounts, mountItemFor } from './fstab-owner.js'
+import { cifsAuthToken } from './fstab-entry.js'
+import { fstabMounts } from './fstab-owner.js'
 import { mdadmFile } from './mdadm-conf-file.js'
 import { ahrArrayLinePool, mdadmConf } from './mdadm-conf-owner.js'
 import { liveAtTarget } from './mount-match.js'
@@ -92,7 +93,7 @@ export function buildBaseInventory(
   ahrSpecs: Set<string> = new Set(),
 ): MountSummary[] {
   const nodes = parseFindmnt(findmntText).filter(n => !isIgnoredMount(n.fstype, n.target))
-  const entries = fstabMounts.entries(fstabText)
+  const entries = fstabMounts.text.entries(fstabText)
   // Every key is `configPathKey(...)`: the join is by path, not by spelling, so
   // a line spelled `/mnt/x/` names the mount the kernel spells `/mnt/x`.
   const entryByMount = new Map(entries.map(e => [configPathKey(e.mountpoint), e]))
@@ -270,7 +271,7 @@ export function buildInventory(
   // same the verbs refuse with. The numbers come from the parser's own
   // `linesFor`, so the count is never a second scan of the file.
   for (const row of rows) {
-    const lines = fstabMounts.linesFor(fstabText, row.mountpoint)
+    const lines = fstabMounts.text.linesFor(fstabText, row.mountpoint)
     if (lines.length > 1)
       row.warnings = [...(row.warnings ?? []), duplicateKeySentence(row.mountpoint, lines, '/etc/fstab')]
   }
@@ -881,7 +882,7 @@ export async function removeCredentialsFileIfUnreferenced(
   }
   if (realParent !== realDir)
     return `Credentials file '${path}' was left in place — it is not in the ANAS credentials directory ${credsDir}.`
-  if (fstabMounts.referencesPath(fstabText, path))
+  if (fstabMounts.text.referencesPath(fstabText, path))
     return `Credentials file '${path}' was left in place — another /etc/fstab line still references it.`
   try {
     const st = await lstat(target)
@@ -1445,7 +1446,7 @@ async function probeMountSpec(executor: CommandExecutor, probe: ProbeMountSpec):
 
 /**
  * The CIFS probe's `-o` list: the version plus the SAME auth token the write
- * path carries (`fstabMounts.cifsAuthToken`) — the creds file for an
+ * path carries (`cifsAuthToken`) — the creds file for an
  * auth probe, `guest` for a no-credentials probe. Without one of the two,
  * `mount.cifs` PROMPTS for a password on stdin ("Password for root@//host/
  * share:") — a probe with no terminal then hangs until the timeout and reports
@@ -1454,7 +1455,7 @@ async function probeMountSpec(executor: CommandExecutor, probe: ProbeMountSpec):
  * maps to the `auth-failed` verdict with its advice.
  */
 function cifsProbeOptions(probe: ProbeMountSpec): string {
-  return `vers=${probe.vers ?? '3.1.1'},${fstabMounts.cifsAuthToken(probe.credentialsFile)}`
+  return `vers=${probe.vers ?? '3.1.1'},${cifsAuthToken(probe.credentialsFile)}`
 }
 
 /**
@@ -1862,7 +1863,7 @@ export interface CifsAccount {
  */
 export function effectiveCifsAccount(entry: MountEntry, fstabText: string, file: Partial<CredentialsFileContent> | null): CifsAccount {
   const inline = entry.inlineCredentials ?? {}
-  const pos: CifsCredentialTokens = fstabMounts.cifsCredentialTokenScan(fstabText, entry.mountpoint) ?? { unhonoured: [], files: 0, secretKeys: [] }
+  const pos: CifsCredentialTokens = fstabMounts.text.cifsCredentialTokenScan(fstabText, entry.mountpoint) ?? { unhonoured: [], files: 0, secretKeys: [] }
   const fileIsLater = (lineAt: number | undefined): boolean => pos.file !== undefined && (lineAt === undefined || pos.file > lineAt)
   const pick = (fromFile: string | undefined, fromLine: string | undefined, lineAt: number | undefined): string | undefined =>
     fromFile !== undefined && (fromLine === undefined || fileIsLater(lineAt)) ? fromFile : fromLine
@@ -1950,7 +1951,7 @@ export async function buildMountDetail(
     health = { state: 'armed', detail: 'Automount armed — mounts on first access.' }
   }
 
-  const entry = fstabMounts.getMount(fstabText, mountpoint)
+  const entry = fstabMounts.text.getMount(fstabText, mountpoint)
   const effective = effectiveMountNode(findmntText, mountpoint)
 
   // own.12d e: the detail carries the SAME fact the list carries once — the
@@ -1964,7 +1965,7 @@ export async function buildMountDetail(
   }
   // cr4.conf D-21: the one-rule-for-both-files warning, the same sentence the
   // list rows carry and the verbs refuse with, from the parser's own model.
-  const dupLines = fstabMounts.linesFor(fstabText, mountpoint)
+  const dupLines = fstabMounts.text.linesFor(fstabText, mountpoint)
   if (dupLines.length > 1)
     detail.warnings.push(duplicateKeySentence(mountpoint, dupLines, '/etc/fstab'))
   if (capacity)
@@ -2042,7 +2043,7 @@ export async function buildMountDetail(
  * reader of this file, so it is skipped). Kept as this module's name for it.
  */
 export function fstabLineFor(fstabText: string, mountpoint: string): string | undefined {
-  return fstabMounts.displayLine(fstabText, mountpoint)
+  return fstabMounts.text.displayLine(fstabText, mountpoint)
 }
 
 // ============================================================================
@@ -2903,5 +2904,5 @@ export async function removeMountpointLeafThroughOpenedParent(mountpoint: string
  * file has no line for the mountpoint.
  */
 export function fstabLineRevision(fstabText: string, mountpoint: string): string | null {
-  return mountItemFor(fstabText, mountpoint)?.revision ?? null
+  return fstabMounts.text.item(fstabText, mountpoint)?.revision ?? null
 }

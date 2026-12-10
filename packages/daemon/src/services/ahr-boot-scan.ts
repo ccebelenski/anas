@@ -17,8 +17,8 @@ import { isIntentStale, isOwnedArray, normalizeMdUuid, pinnedUuids, poolPvNames,
 import { defaultAhrIntentDir, listIntents, writeIntent } from './ahr-intent.js'
 import { mdadmChangeRefusal } from './ahr-mdadm-conf.js'
 import { AhrTopologyUnreadableError, readAhrPools } from './ahr-topology.js'
+import { mountOptionTokens } from './fstab-entry.js'
 import { fstabFile } from './fstab-file.js'
-import { fstabMounts } from './fstab-owner.js'
 import { mdadmFile } from './mdadm-conf-file.js'
 import { ANAS_MD_EVENT_HOOK, mdadmConf } from './mdadm-conf-owner.js'
 import { mountTargetRefusal } from './mounts.js'
@@ -634,7 +634,7 @@ export async function ahrBootScan(executor: CommandExecutor, opts: BootScanOptio
                 await mountAhrPool(executor, {
                   name: target.name,
                   mountpoint: entry.mountpoint,
-                  subvolLayout: isSubvolLayoutMount(fstabMounts.mountOptionTokens(entry)),
+                  subvolLayout: isSubvolLayoutMount(mountOptionTokens(entry)),
                 }, entry)
                 log(`ahr.boot pool=${target.name} rung=mount result=ok`)
               }

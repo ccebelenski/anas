@@ -2,10 +2,9 @@ import type { MountEntry } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import type { Applied, ChangeDecision } from './config-change.js'
 import type { ReloadReport } from './service-reload.js'
-import { sameConfigPath } from '@anas/shared'
-import { addMount, addMountOption, addNewMount, ANAS_MARKER, carriesAutomount, carriesInlineSecret, cifsAuthToken, cifsCredentialTokenScan, directMountOptionArgs, disableMount, enableMount, getMount, hasExactLine, hasExactMountLine, hasMount, isCifs, isNfs, linesFor, mountAlreadyInFstab, mountLine, mountLines, mountOptionTokens, parseFstab, referencesPath, removeExactLine, removeExactMountLine, removeMount, removeMountLinesBySpec, replaceExactLine, replaceMount, serializeMountLine } from '../parsers/fstab.js'
+import { addMount, addMountOption, addNewMount, carriesAutomount, cifsCredentialTokenScan, disableMount, enableMount, getMount, hasExactLine, hasExactMountLine, hasMount, linesFor, mountLine, mountLines, parseFstab, referencesPath, removeExactLine, removeExactMountLine, removeMount, removeMountLinesBySpec, replaceExactLine, replaceMount } from '../parsers/fstab.js'
 import { applyConfigChange } from './config-change.js'
-import { listItems, readDerived, readItem } from './config-file-owner.js'
+import { readDerived, readItem } from './config-file-owner.js'
 import { backupPath, backupPathFor, sha256, writableConfPath, writeFileAtomic } from './config-writer.js'
 import { why } from './error-word.js'
 import { withFileLock } from './file-lock.js'
@@ -27,8 +26,8 @@ export type { ReloadReport } from './service-reload.js'
  *    change is bound to (`mountItemFor`, built from the parser's own
  *    `mountLines`). `/mnt/a` and `/mnt/a/` are one mountpoint at every door,
  *    because the finder is the parser's.
- *  - a read, list and get that answer a precise code (`absent` is a state, an
- *    unreadable file is never an empty one).
+ *  - a read that answers a precise code (`absent` is a state, an unreadable
+ *    file is never an empty one).
  *  - the whole change sequence: the surgical write through the config writer
  *    (the last-moment existence, duplicate and revision checks run inside its
  *    lock), then the `systemctl daemon-reload` that makes systemd read the
@@ -65,13 +64,8 @@ export interface MountItem {
   lines: number[]
 }
 
-/** Every mountpoint in the file. An absent file is `ok` with no items. */
-export type MountsList
-  = | { code: 'ok', items: MountItem[] }
-    | { code: 'unreadable', path: string, reason: string }
-
-/** One mountpoint, by path. */
-export type MountGet
+/** One mountpoint, by path — the private `get`'s answer, the payload `MountChange.after` carries. */
+type MountGet
   = | { code: 'ok', item: MountItem }
     | { code: 'absent' }
     | { code: 'unreadable', path: string, reason: string }
@@ -79,10 +73,10 @@ export type MountGet
 /**
  * A whole-file read: the text and every entry line in it (file order, a
  * mountpoint on several lines once per line); absent; or there and unreadable.
- * Distinct from {@link list}, which is one item per MOUNTPOINT: the readers
- * that need EVERY line ask this. Never throws.
+ * Distinct from the private `get` (one item per MOUNTPOINT): the readers that
+ * need EVERY line ask this. Never throws.
  */
-export type FstabRead
+type FstabRead
   = | { code: 'ok', text: string, entries: MountEntry[] }
     | { code: 'absent' }
     | { code: 'unreadable', path: string, reason: string }
@@ -118,7 +112,7 @@ export type MountChange
 /** The sequence's steps, told as NAMES — a caller says its own sentences. */
 export type ChangeStep = 'writing' | 'reloading'
 
-export interface ChangeOptions {
+interface ChangeOptions {
   /** The revision the change was computed from; a different one in the file answers `changed`. Omitted: not checked. */
   ifRevision?: string
   /** Told as the sequence advances: the write, then the reload. */
@@ -132,7 +126,7 @@ export type RemoveTarget
     | { by: 'line', entry: MountEntry }
 
 /** What a backup scrub answered. */
-export type ScrubResult
+type ScrubResult
   = | { code: 'clean' }
     | { code: 'no-backup' }
     | { code: 'still-holds', reason: string }
@@ -147,7 +141,7 @@ function reload(executor: CommandExecutor): Promise<ReloadReport> {
  * every entry line for the path, its number and its exact text). Null when no
  * line names it.
  */
-export function mountItemFor(text: string, mountpoint: string): MountItem | null {
+function mountItemFor(text: string, mountpoint: string): MountItem | null {
   const found = mountLines(text, mountpoint)
   const first = found[0]
   if (first === undefined)
@@ -174,8 +168,8 @@ function duplicatedUnless(item: MountItem): MountChange | null {
   return item.lines.length > 1 ? { code: 'duplicated', lines: item.lines } : null
 }
 
-/** What the caller's decision on one text said: the text to write, or a value that refuses the change with nothing written. */
-export type FstabDecision<R> = { text: string } | { refuse: R }
+/** What the caller's move decision on one text said: the mountpoint whose line goes first (null: nothing to remove) and the entry appended after it — the owner composes the bytes, REMOVE FIRST THEN APPEND; or a value that refuses the change with nothing written. */
+type FstabDecision<R> = { from: string | null, entry: MountEntry } | { refuse: R }
 
 /** What one `edit` answered: fact codes only, the refusal carrying the caller's own value. */
 export type FstabEdit<R>
@@ -280,12 +274,14 @@ async function writeAndReload(
 }
 
 /**
- * Run the CALLER's decision on the text the config writer read under its lock,
- * then write it and reload. The verb for a change whose CONTENT is the
- * caller's own decision about several lines at once (which line stands for an
- * AHR pool); the single-mountpoint verbs (`create`, `replace`, ...) stay for
- * everything else. `refuse` writes nothing and hands the caller its own value
- * back; a text equal to the file's is `unchanged` with no reload.
+ * Run the CALLER's move decision on the text the config writer read under its
+ * lock, compose it (remove first, then append) and write it, then reload. The
+ * verb for a change whose CONTENT is the caller's own decision about several
+ * lines at once (which line stands for an AHR pool) — the decision reads the
+ * locked text and hands back DATA; composing the bytes is the owner's act, the
+ * same one the single-mountpoint verbs perform. `refuse` writes nothing and
+ * hands the caller its own value back; composed text equal to the file's is
+ * `unchanged` with no reload.
  */
 async function edit<R>(
   executor: CommandExecutor,
@@ -300,7 +296,10 @@ async function edit<R>(
     const decision = decide(current)
     if ('refuse' in decision)
       return { answer: decision.refuse }
-    return { text: decision.text, carry: null }
+    // Remove FIRST, then append: the order the caller's own composition ran
+    // before the owner took it over (own.14 b); kept so the bytes cannot differ.
+    const dropped = decision.from === null ? current : removeMount(current, decision.from)
+    return { text: addMount(dropped, decision.entry), carry: null }
   })
   switch (outcome.code) {
     case 'answered':
@@ -331,15 +330,7 @@ function displayLine(text: string, mountpoint: string): string | undefined {
   return mountLines(text, mountpoint).find(found => !found.raw.startsWith('#'))?.raw
 }
 
-/** Every mountpoint in the file, one item per mountpoint, in file order; a mountpoint on several lines is named once, by its first line's spelling. */
-function list(path: string): Promise<MountsList> {
-  return listItems(fstabFile, path, (text) => {
-    const all = parseFstab(text).map(entry => entry.mountpoint)
-    return all.filter((mountpoint, i) => all.findIndex(other => sameConfigPath(other, mountpoint)) === i)
-  }, mountItemFor)
-}
-
-/** One mountpoint by path, every line it is on, and the revision a change binds to. */
+/** One mountpoint by path, every line it is on, and the revision a change binds to — the `written` answer's `after`. Not on the surface: no consumer asks the file for one item without changing it. */
 function get(path: string, mountpoint: string): Promise<MountGet> {
   return readItem(fstabFile, path, text => mountItemFor(text, mountpoint))
 }
@@ -547,19 +538,15 @@ async function scrubBackup(path: string, oldRaw: string, newRaw: string | null, 
 }
 
 /**
- * The /etc/fstab operations. Every one takes the file's path (the owner is not
- * yet bound to it: a later step binds every owner at once).
- *
- * The text questions and edits are reached here, not by importing the parser
- * (own.12 c): a name that only forwards is the parser function itself. The
- * entry helpers take a returned `MountEntry`; the text questions take text a
- * guard or this owner handed out.
+ * PURE views over text the caller already holds (own.14 b): what a text MEANS,
+ * answered on the text alone — no file, no lock, no side effect. A name that
+ * only forwards is the parser function itself (own.12 c). The three "first
+ * line" rules are THREE questions and stay three: `getMount` is the first
+ * entry line's entry (disabled lines included), `mountLine` the first entry
+ * line whole (raw, entry, disabled flag), `displayLine` the first NON-comment
+ * line — a legacy `#ANAS ` line is a comment only to the display.
  */
-export const fstabMounts = {
-  /** Read the whole file: its text and every entry line; absent; or unreadable. */
-  read,
-  list,
-  get,
+const textViews = {
   /** Every entry line in this text, in file order (a mountpoint on several lines once per line). */
   entries: parseFstab,
   /** The entry for this mountpoint (the first line that names it), or undefined. */
@@ -580,28 +567,21 @@ export const fstabMounts = {
   referencesPath,
   /** Does this text hold an ACTIVE entry line whose serialized form is exactly `entry`'s? */
   hasExactMountLine,
-  /** Is this an NFS fstype? */
-  isNfs,
-  /** Is this a CIFS fstype (`cifs`, `smb3`)? */
-  isCifs,
-  /** The `-o` argv fragment for a direct mount, or nothing when every token is userspace-only. */
-  directMountOptionArgs,
-  /** The option string for a direct mount of an entry. */
-  mountOptionTokens,
-  /** Does the entry carry a secret on its line? */
-  carriesInlineSecret,
-  /** The auth token a CIFS entry's option list carries (file, else lifted username, else `guest`). */
-  cifsAuthToken,
-  /** The canonical serialized line for an entry. */
-  serializeMountLine,
-  /** The `#ANAS ` legacy disable marker. */
-  ANAS_MARKER,
-  /** The sentence for a mountpoint that already has a line. */
-  mountAlreadyInFstab,
-  /** Append a new entry line, keeping every other byte. */
-  addMount,
-  /** Remove the mountpoint's line, keeping every other byte. */
-  removeMount,
+  /** The mountpoint's item: its first line, that line's raw text, every 1-based line number, and the revision a change binds to — found ONCE by the parser's own finder (`mountLines`). Null when no line names it. */
+  item: mountItemFor,
+}
+
+/**
+ * The /etc/fstab operations. Every one takes the file's path (the owner is not
+ * yet bound to it: a later step binds every owner at once).
+ *
+ * What a text MEANS is asked through {@link textViews}; what one entry, its
+ * fstype or a mountpoint's sentence answers lives with the RECORD
+ * (services/fstab-entry.ts). A consumer never imports the parser (own.12 c).
+ */
+export const fstabMounts = {
+  /** Read the whole file: its text and every entry line; absent; or unreadable. */
+  read,
   create,
   replace,
   enable,
@@ -612,4 +592,6 @@ export const fstabMounts = {
   scrubBackup,
   /** Where the writer's recovery copy for an edit of this path lives (the symlink rule's target). */
   backupPathFor,
+  /** The PURE views over text the caller already holds. */
+  text: textViews,
 }

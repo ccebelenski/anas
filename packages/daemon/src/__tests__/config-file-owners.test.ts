@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { fstabMounts } from '../services/fstab-owner.js'
 import { smbShares } from '../services/smb-conf-owner.js'
 import { scanOwners } from './owner-scan.js'
 
@@ -298,6 +299,8 @@ const PARSER_BOUNDARIES: { label: string, parser: string, home: string, planted:
   { label: 'fstab', parser: 'parsers/fstab.js', home: 'services/fstab-owner.ts', planted: [
     { file: 'breaks-import.ts', text: 'import { parseFstab } from \'../parsers/fstab.js\'\n' },
     { file: 'breaks-dynamic.ts', text: 'const late = () => import(\'../parsers/fstab.js\')\n' },
+  ], allows: [
+    { rule: 'parser-import', file: 'services/fstab-entry.ts', pattern: /from '\.\.\/parsers\/fstab\.js'/, max: 1, reason: 'services/fstab-entry.ts is the entry record\'s home (own.14 b): every name it exports is used INSIDE the parser (the enable/disable ops, the serializer and its option builders, addNewMount\'s guard, cifsAuthToken in the option split, the legacy-marker reader), so the definitions stay there and the record holds direct references instead of moving them' },
   ] },
   { label: 'exports', parser: 'parsers/exports.js', home: 'services/exports-owner.ts', planted: [
     { file: 'breaks-import.ts', text: 'import { parseExports } from \'../parsers/exports.js\'\n' },
@@ -396,6 +399,58 @@ describe('the smb.conf owner surface: one read, four changes, one group of text 
       Object.keys(smbShares.text),
       ['shares', 'section', 'share', 'global', 'otherConfiguration', 'identityReferences', 'recycleTargets', 'revision', 'globalRevision', 'quotedListRefused', 'preview'],
     )
+  })
+})
+
+/**
+ * The fstab owner's surface (own.14 b): ONE read, the changes, the writer's
+ * backup-path question (which stays on the surface because the resource-
+ * boundary tripwire does not let a route import a writer operation), and ONE
+ * group of pure text views. A consumer asks the read, hands a change as data,
+ * reads a text through `text`, and asks the entry RECORD
+ * (services/fstab-entry.ts) what a record or its fstype means. A new name here
+ * is a deliberate edit to this list — the surface is the contract, not the
+ * file.
+ */
+describe('the fstab owner surface: one read, the changes, one group of text views', () => {
+  it('the members of fstabMounts are exactly the read, the changes, the backup path and the text group', () => {
+    assert.deepEqual(Object.keys(fstabMounts), ['read', 'create', 'replace', 'enable', 'disable', 'remove', 'addOptions', 'edit', 'scrubBackup', 'backupPathFor', 'text'])
+  })
+
+  it('the members of fstabMounts.text are exactly the pure views over text', () => {
+    assert.deepEqual(
+      Object.keys(fstabMounts.text),
+      ['entries', 'getMount', 'hasMount', 'mountLine', 'linesFor', 'displayLine', 'cifsCredentialTokenScan', 'carriesAutomount', 'referencesPath', 'hasExactMountLine', 'item'],
+    )
+  })
+})
+
+/**
+ * The two fstab compositions (own.14 b): they write fstab bytes, so the owner
+ * composes inside its verbs and no other production file imports or calls them
+ * — `addMount` lives in `edit`'s data composition (remove FIRST, then append)
+ * and `removeMount` there and in `remove`. The parser DEFINES both, and its
+ * `addNewMount` delegates to `addMount` under its own exists guard: those three
+ * lines are the allow entries.
+ */
+const FSTAB_COMPOSITION_RULES: OwnerRule[] = [
+  { name: 'fstab-composition', re: /import\s*\{[^}]*\b(?:addMount|removeMount)\b|\b(?:addMount|removeMount)\s*\(/, home: 'services/fstab-owner.ts', message: 'composes fstab text outside the owner: ask fstabMounts.create / edit / remove (services/fstab-owner.ts, own.14 b)' },
+]
+
+const FSTAB_COMPOSITION_ALLOWS: AllowEntry[] = [
+  { rule: 'fstab-composition', file: 'parsers/fstab.ts', pattern: /export function (addMount|removeMount)\(/, max: 2, reason: 'the parser DEFINES the two compositions; the owner holds the only calls (own.14 b)' },
+  { rule: 'fstab-composition', file: 'parsers/fstab.ts', pattern: /return addMount\(text, entry\)/, max: 1, reason: 'addNewMount is the parser\'s exists-guard variant: it refuses a mountpoint that already has a line, then delegates to addMount — its own definition, its own one call' },
+]
+
+describe('the fstab compositions: only the owner calls them', () => {
+  const scan = scanOwners(SRC, FSTAB_COMPOSITION_RULES, FSTAB_COMPOSITION_ALLOWS)
+
+  it('no production file imports or calls an fstab composition outside the owner', () => {
+    assert.deepEqual(scan.hits.map(scan.describeHit), [])
+  })
+
+  it('every allow entry still allows something real', () => {
+    assert.deepEqual(scan.gone.map(scan.describeGone), [])
   })
 })
 

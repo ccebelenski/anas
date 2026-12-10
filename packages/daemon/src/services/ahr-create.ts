@@ -25,8 +25,9 @@ import { ahrLvPath, ahrMountBase } from './ahr-paths.js'
 import { SUBVOL_DATA, SUBVOL_SNAPSHOTS } from './ahr-snapshots.js'
 import { isAhrMountReadOnly } from './ahr-topology.js'
 import { duplicateKeyRefusal } from './config-duplicates.js'
+import { mountAlreadyInFstab } from './fstab-entry.js'
 import { fstabFile } from './fstab-file.js'
-import { fstabMounts, mountItemFor } from './fstab-owner.js'
+import { fstabMounts } from './fstab-owner.js'
 import { mdadmFile } from './mdadm-conf-file.js'
 import { mdadmConf } from './mdadm-conf-owner.js'
 import { mountChangeError, withUnmountClause } from './mount-change-error.js'
@@ -816,9 +817,9 @@ type PoolMoveRefusal
     | { kind: 'unresolved-line', mountpoint: string, spec: string }
     | { kind: 'layout-unknown' }
 
-/** What the move decides on one text: the entry to mount and the file it produces, or the refusal. */
+/** What the move decides on one text: the line to drop (null: none) and the entry to append — the owner composes the bytes — or the refusal. */
 type PoolMoveDecision
-  = | { text: string, moved: MountEntry }
+  = | { from: string | null, entry: MountEntry }
     | { refuse: PoolMoveRefusal }
 
 /**
@@ -844,7 +845,7 @@ type PoolMoveDecision
  */
 function poolMoveDecision(current: string, pool: PoolMoveFacts, newMountpoint: string, owners: ReadonlyMap<string, SpecOwner>): PoolMoveDecision {
   // b. a mountpoint on more than one line would leave it on two after the move.
-  const poolLines = mountItemFor(current, pool.mountpoint)?.lines ?? []
+  const poolLines = fstabMounts.text.item(current, pool.mountpoint)?.lines ?? []
   if (poolLines.length > 1)
     return { refuse: { kind: 'duplicated', mountpoint: pool.mountpoint, lines: poolLines } }
   // a. the line that STANDS FOR the pool — or a line at its mountpoint that is
@@ -861,13 +862,13 @@ function poolMoveDecision(current: string, pool: PoolMoveFacts, newMountpoint: s
   // place, one line for the volume, never two).
   const existing = at.code === 'line' || at.code === 'disabled' ? at.entry : undefined
   if (existing !== undefined) {
-    const existingLines = mountItemFor(current, existing.mountpoint)?.lines ?? []
+    const existingLines = fstabMounts.text.item(current, existing.mountpoint)?.lines ?? []
     if (existingLines.length > 1)
       return { refuse: { kind: 'duplicated', mountpoint: existing.mountpoint, lines: existingLines } }
   }
   // c. a move must never put a second line on its TARGET — unless the line at
   // the target IS the one being moved (the operator moved it there already).
-  const target = mountItemFor(current, newMountpoint)
+  const target = fstabMounts.text.item(current, newMountpoint)
   const movingTheTarget = existing !== undefined && sameConfigPath(existing.mountpoint, newMountpoint)
   if (target !== null && !movingTheTarget)
     return { refuse: { kind: 'exists', mountpoint: newMountpoint } }
@@ -882,8 +883,9 @@ function poolMoveDecision(current: string, pool: PoolMoveFacts, newMountpoint: s
       : ahrFstabEntry(pool.name, newMountpoint, pool.subvolLayout)
   if (moved === null)
     return { refuse: { kind: 'layout-unknown' } }
-  // f. main's transform: remove the line that stood for the pool, append the moved one.
-  return { text: fstabMounts.addMount(existing ? fstabMounts.removeMount(current, existing.mountpoint) : current, moved), moved }
+  // f. main's transform, byte for byte (proved in own.14 b): the owner removes
+  // the line that stood for the pool and appends the moved one, in ONE write.
+  return { from: existing?.mountpoint ?? null, entry: moved }
 }
 
 /** What every sentence about a pool move is told. */
@@ -904,7 +906,7 @@ function poolMoveRefusalError(refusal: PoolMoveRefusal, subject: PoolMoveSubject
   const moment = duringMove ? 'under-lock' : 'before'
   switch (refusal.kind) {
     case 'exists':
-      return new Error(fstabMounts.mountAlreadyInFstab(refusal.mountpoint))
+      return new Error(mountAlreadyInFstab(refusal.mountpoint))
     case 'duplicated':
       return new GuardRefusalError(duplicateKeyRefusal(refusal.mountpoint, refusal.lines, '/etc/fstab'))
     case 'other-device':
@@ -1011,10 +1013,9 @@ export async function changeAhrMountpoint(
   let moved: MountEntry | null = null
   const change = await fstabMounts.edit<PoolMoveRefusal>(executor, opts.fstabPath, (locked) => {
     const decision = poolMoveDecision(locked, facts, newMountpoint, owners)
-    if ('refuse' in decision)
-      return { refuse: decision.refuse }
-    moved = decision.moved
-    return { text: decision.text }
+    if (!('refuse' in decision))
+      moved = decision.entry
+    return decision
   })
   // `unchanged`: the file already holds exactly what this move would write (the
   // operator moved the line to the new path himself while the pool unmounted).

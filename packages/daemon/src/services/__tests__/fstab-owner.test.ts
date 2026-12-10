@@ -59,6 +59,21 @@ function parsedEntry(text: string, mountpoint: string): MountEntry {
 const ACTIVE = '10.0.0.1:/export /mnt/a nfs defaults 0 0\n'
 const DISABLED = '10.0.0.1:/export /mnt/a nfs defaults,noauto,x-anas.disabled 0 0\n'
 
+/**
+ * `get` left the owner's surface (own.14 b: no consumer asks the file for one
+ * item without changing it); the tests keep asking the same question through
+ * the read and the item view, with the same three answers.
+ */
+async function get(path: string, mountpoint: string) {
+  const read = await fstabMounts.read(path)
+  if (read.code === 'unreadable')
+    return read
+  if (read.code === 'absent')
+    return { code: 'absent' as const }
+  const item = fstabMounts.text.item(read.text, mountpoint)
+  return item === null ? { code: 'absent' as const } : { code: 'ok' as const, item }
+}
+
 describe('the /etc/fstab owner', () => {
   let dir: string
   let fstabPath: string
@@ -72,34 +87,21 @@ describe('the /etc/fstab owner', () => {
     await rm(dir, { recursive: true, force: true })
   })
 
-  describe('list and get', () => {
-    it('list on an absent file is ok with no items', async () => {
-      assert.deepEqual(await fstabMounts.list(fstabPath), { code: 'ok', items: [] })
-    })
-
-    it('list carries one item per mountpoint, every line, and one revision', async () => {
-      await writeFile(fstabPath, `${ACTIVE}10.0.0.2:/export /mnt/b nfs defaults 0 0\n10.0.0.3:/export /mnt/a/ nfs defaults 0 0\n`)
-      const listed = await fstabMounts.list(fstabPath)
-      assert.equal(listed.code, 'ok')
-      if (listed.code !== 'ok')
-        return
-      assert.deepEqual(listed.items.map(item => item.mount.mountpoint), ['/mnt/a', '/mnt/b'])
-      assert.deepEqual(listed.items[0].lines, [1, 3])
-      assert.equal(listed.items[0].raw, '10.0.0.1:/export /mnt/a nfs defaults 0 0')
-      assert.match(listed.items[0].revision, /^[0-9a-f]{64}$/)
-    })
-
-    it('an unreadable file is a code on list and get, never an empty one', async () => {
+  describe('read and get', () => {
+    // `list` (one item per MOUNTPOINT, file order) left the surface with its
+    // two tests (own.14 b): no production caller ever asked it (the consumer
+    // map, FSTAB-SURFACE-MAP-2026-12-09 §1.1), and the item it built is
+    // `text.item` — covered by the trailing-slash test below and by every
+    // change answer's `after`.
+    it('an unreadable file is a code on get, never an empty one', async () => {
       await mkdir(fstabPath)
-      const listed = await fstabMounts.list(fstabPath)
-      assert.equal(listed.code, 'unreadable')
-      const got = await fstabMounts.get(fstabPath, '/mnt/a')
+      const got = await get(fstabPath, '/mnt/a')
       assert.equal(got.code, 'unreadable')
     })
 
     it('get answers absent for a mountpoint the file does not mount', async () => {
       await writeFile(fstabPath, ACTIVE)
-      assert.deepEqual(await fstabMounts.get(fstabPath, '/mnt/elsewhere'), { code: 'absent' })
+      assert.deepEqual(await get(fstabPath, '/mnt/elsewhere'), { code: 'absent' })
     })
 
     describe('read — the whole file, three answers', () => {
@@ -145,8 +147,8 @@ describe('the /etc/fstab owner', () => {
     // read, replaced and removed as `/mnt/a` and as `/mnt/a/`, with ONE revision.
     it('a line written `/mnt/a/` is one mountpoint at every door, with one revision', async () => {
       await writeFile(fstabPath, '10.0.0.1:/export /mnt/a/ nfs defaults 0 0\n')
-      const bare = await fstabMounts.get(fstabPath, '/mnt/a')
-      const slash = await fstabMounts.get(fstabPath, '/mnt/a/')
+      const bare = await get(fstabPath, '/mnt/a')
+      const slash = await get(fstabPath, '/mnt/a/')
       assert.equal(bare.code, 'ok')
       assert.equal(slash.code, 'ok')
       if (bare.code !== 'ok' || slash.code !== 'ok')
@@ -163,7 +165,7 @@ describe('the /etc/fstab owner', () => {
   describe('the revision a change is bound to', () => {
     it('is the sha256 of a one-line mountpoint\'s text', async () => {
       await writeFile(fstabPath, ACTIVE)
-      const found = await fstabMounts.get(fstabPath, '/mnt/a')
+      const found = await get(fstabPath, '/mnt/a')
       assert.equal(found.code, 'ok')
       if (found.code === 'ok')
         assert.equal(found.item.revision, '046a17c6650fbe71147a763345fd9b5c250ed0d89f2d665cc90315db7289e1c7')
@@ -171,7 +173,7 @@ describe('the /etc/fstab owner', () => {
 
     it('is the sha256 of every line the mountpoint is on, joined in file order', async () => {
       await writeFile(fstabPath, `${ACTIVE}10.0.0.2:/export /mnt/a/ nfs defaults 0 0\n`)
-      const found = await fstabMounts.get(fstabPath, '/mnt/a')
+      const found = await get(fstabPath, '/mnt/a')
       assert.equal(found.code, 'ok')
       if (found.code === 'ok')
         assert.equal(found.item.revision, 'd7f56cf4a64660c744ac2897878bae0caa54ebf03a4a92d861b4c70724cc781d')
@@ -342,7 +344,7 @@ describe('the /etc/fstab owner', () => {
 
     it('answers changed with the current item, and writes nothing, when the revision is not the file\'s', async () => {
       await writeFile(fstabPath, ACTIVE)
-      const first = await fstabMounts.get(fstabPath, '/mnt/a')
+      const first = await get(fstabPath, '/mnt/a')
       if (first.code !== 'ok')
         throw new Error('the fixture must mount /mnt/a')
       const now = '10.0.0.1:/export /mnt/a nfs ro 0 0\n'
@@ -363,7 +365,7 @@ describe('the /etc/fstab owner', () => {
     // step, before the writer reads) is checked against the file it holds.
     it('a replace whose line moves before the writer reads answers changed, writing nothing', async () => {
       await writeFile(fstabPath, ACTIVE)
-      const first = await fstabMounts.get(fstabPath, '/mnt/a')
+      const first = await get(fstabPath, '/mnt/a')
       if (first.code !== 'ok')
         throw new Error('the fixture must mount /mnt/a')
       const moved = '10.0.0.1:/export /mnt/a/ nfs ro 0 0\n'
@@ -565,7 +567,7 @@ describe('the /etc/fstab owner', () => {
 
     it('answers changed for a stale revision, writing nothing', async () => {
       await writeFile(fstabPath, ACTIVE)
-      const first = await fstabMounts.get(fstabPath, '/mnt/a')
+      const first = await get(fstabPath, '/mnt/a')
       if (first.code !== 'ok')
         throw new Error('the fixture must mount /mnt/a')
       const edited = '10.0.0.1:/export /mnt/a nfs ro 0 0\n'
@@ -611,24 +613,28 @@ describe('the /etc/fstab owner', () => {
 
   // `edit` is the verb for a caller's own decision about several lines at
   // once (an AHR move: which line stands for the pool). The decision runs on
-  // the text the config writer read UNDER ITS LOCK; the contract below is the
-  // one every verb gives — a code per outcome, the caller's own value for a
-  // refusal, the line kept when a reload fails, and no sentence from the owner.
+  // the text the config writer read UNDER ITS LOCK and hands back DATA — the
+  // line to drop and the entry to append; the owner composes the bytes, remove
+  // first then append. The contract below is the one every verb gives — a code
+  // per outcome, the caller's own value for a refusal, the line kept when a
+  // reload fails, and no sentence from the owner.
   describe('edit', () => {
-    it('writes the decided text in ONE write, reloads once, and answers written with the reload report', async () => {
+    it('writes the composed text in ONE write, reloads once, and answers written with the reload report', async () => {
       const before = `# head\n${ACTIVE}`
       await writeFile(fstabPath, before)
       const run = recorder()
-      const result = await fstabMounts.edit(run.executor, fstabPath, () => ({ text: `${before}10.0.0.2:/export /mnt/b nfs defaults 0 0\n` }))
+      const result = await fstabMounts.edit(run.executor, fstabPath, () => ({ from: null, entry: parsedEntry('10.0.0.2:/export /mnt/b nfs defaults 0 0\n', '/mnt/b') }))
       assert.deepEqual(result, { code: 'written', reload: { ran: true, ok: true, message: '' } })
       assert.deepEqual(run.calls.map(call => [call.command, ...call.args]), [[SYSTEMCTL, 'daemon-reload']])
       assert.equal(await readFile(fstabPath, 'utf8'), `${before}10.0.0.2:/export /mnt/b nfs defaults 0 0\n`)
     })
 
-    it('answers unchanged, runs the executor ZERO times, and leaves the bytes alone when the decision returns the current text', async () => {
+    it('answers unchanged, runs the executor ZERO times, and leaves the bytes alone when the composed text is the file\'s own', async () => {
       await writeFile(fstabPath, ACTIVE)
       const run = recorder()
-      const result = await fstabMounts.edit(run.executor, fstabPath, current => ({ text: current }))
+      // The move that changes nothing: the file's only line dropped and the
+      // same entry appended — the composed bytes equal the file's.
+      const result = await fstabMounts.edit(run.executor, fstabPath, () => ({ from: '/mnt/a', entry: parsedEntry(ACTIVE, '/mnt/a') }))
       assert.deepEqual(result, { code: 'unchanged' })
       assert.deepEqual(run.calls, [])
       assert.equal(await readFile(fstabPath, 'utf8'), ACTIVE)
@@ -644,13 +650,12 @@ describe('the /etc/fstab owner', () => {
       assert.equal(await readFile(fstabPath, 'utf8'), ACTIVE)
     })
 
-    it('a reload that fails after the write keeps the decided line and reports it on written', async () => {
+    it('a reload that fails after the write keeps the appended line and reports it on written', async () => {
       await writeFile(fstabPath, ACTIVE)
       const run = recorder([fails('Failed to load /etc/fstab\n')])
-      const next = '# replaced\n'
-      const result = await fstabMounts.edit(run.executor, fstabPath, () => ({ text: next }))
+      const result = await fstabMounts.edit(run.executor, fstabPath, () => ({ from: null, entry: parsedEntry('10.0.0.2:/export /mnt/b nfs defaults 0 0\n', '/mnt/b') }))
       assert.deepEqual(result, { code: 'written', reload: { ran: true, ok: false, message: 'Failed to load /etc/fstab' } })
-      assert.equal(await readFile(fstabPath, 'utf8'), next, 'the line stays — the config is the state')
+      assert.equal(await readFile(fstabPath, 'utf8'), `${ACTIVE}10.0.0.2:/export /mnt/b nfs defaults 0 0\n`, 'the line stays — the config is the state')
     })
 
     it('answers unreadable for a file that is there and cannot be read, and never runs the decision', async () => {
@@ -658,7 +663,7 @@ describe('the /etc/fstab owner', () => {
       const seen: string[] = []
       const result = await fstabMounts.edit(recorder().executor, fstabPath, (current) => {
         seen.push(current)
-        return { text: '# x\n' }
+        return { from: null, entry: parsedEntry(ACTIVE, '/mnt/a') }
       })
       assert.equal(result.code, 'unreadable')
       if (result.code === 'unreadable')
@@ -668,7 +673,7 @@ describe('the /etc/fstab owner', () => {
 
     it('answers write-failed when the parent directory is missing (ENOENT on the temp file)', async () => {
       const parent = join(dir, 'gone-edit')
-      const result = await fstabMounts.edit(recorder().executor, join(parent, 'fstab'), () => ({ text: '# x\n' }))
+      const result = await fstabMounts.edit(recorder().executor, join(parent, 'fstab'), () => ({ from: null, entry: parsedEntry(ACTIVE, '/mnt/a') }))
       assert.equal(result.code, 'write-failed')
       if (result.code === 'write-failed')
         assert.match(result.reason, /ENOENT/)
@@ -678,7 +683,7 @@ describe('the /etc/fstab owner', () => {
     it('answers backup-failed and refuses the edit when the recovery copy cannot be written', async () => {
       await writeFile(fstabPath, ACTIVE)
       await mkdir(`${fstabPath}.bak`)
-      const result = await fstabMounts.edit(recorder().executor, fstabPath, () => ({ text: '# changed\n' }))
+      const result = await fstabMounts.edit(recorder().executor, fstabPath, () => ({ from: null, entry: parsedEntry(ACTIVE, '/mnt/a') }))
       assert.equal(result.code, 'backup-failed')
       if (result.code === 'backup-failed') {
         assert.equal(result.backup, `${fstabPath}.bak`)
@@ -689,7 +694,7 @@ describe('the /etc/fstab owner', () => {
 
     it('answers conflict when the file changes under the writer, and writes nothing', async () => {
       await symlink('/proc/sys/kernel/random/uuid', fstabPath)
-      const result = await fstabMounts.edit(recorder().executor, fstabPath, () => ({ text: '# x\n' }))
+      const result = await fstabMounts.edit(recorder().executor, fstabPath, () => ({ from: null, entry: parsedEntry(ACTIVE, '/mnt/a') }))
       assert.equal(result.code, 'conflict')
       assert.equal(existsSync(`${fstabPath}.bak`), false)
     })

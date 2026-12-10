@@ -197,7 +197,7 @@ export function buildSourceGuardFacts(
   fstabUnavailable?: string,
 ): SourceGuardFacts {
   const nodes = parseFindmnt(findmntText)
-  const fstab: UnmountedMount[] = fstabMounts.entries(fstabText)
+  const fstab: UnmountedMount[] = fstabMounts.text.entries(fstabText)
     // The parser has already classified the option list (`MountCommonOptions`),
     // so `noauto` is read from its structured field — never re-parsed from
     // the raw line. On a disabled entry that field is the OPERATOR's value (a

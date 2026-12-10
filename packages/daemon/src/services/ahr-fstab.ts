@@ -1,6 +1,7 @@
 import type { MountEntry } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import { ahrLvPath } from './ahr-paths.js'
+import { directMountOptionArgs } from './fstab-entry.js'
 import { fstabMounts } from './fstab-owner.js'
 import { mountThroughOpenedDir } from './mounts.js'
 
@@ -307,7 +308,7 @@ export interface PoolLines {
 }
 
 export async function ahrPoolLines(executor: CommandExecutor, text: string, name: string): Promise<PoolLines> {
-  const entries = fstabMounts.entries(text)
+  const entries = fstabMounts.text.entries(text)
   const { owners, volume } = await resolvePoolSpecs(executor, entries, name)
   const own: MountEntry[] = []
   const snapshots: MountEntry[] = []
@@ -403,7 +404,7 @@ export interface PoolLineQuery {
  * ANAS's spelling, so a normal node costs ZERO commands at every door.
  */
 export function ahrPoolLineAt(text: string, name: string, query: PoolLineQuery, owners: ReadonlyMap<string, SpecOwner>): PoolLineAt {
-  const entries = fstabMounts.entries(text)
+  const entries = fstabMounts.text.entries(text)
   const spelled = entries.filter(e => isAhrPoolOwnLine(e, name))
   const activeSpelled = spelled.find(e => !e.disabled)
   if (activeSpelled !== undefined)
@@ -447,7 +448,7 @@ export async function resolveSpecOwners(
   name: string,
   query: Pick<PoolLineQuery, 'display'> = {},
 ): Promise<ReadonlyMap<string, SpecOwner>> {
-  const entries = fstabMounts.entries(text)
+  const entries = fstabMounts.text.entries(text)
   if (entries.some(e => isAhrPoolOwnLine(e, name) && (query.display === true || !e.disabled)))
     return new Map()
   return (await resolvePoolSpecs(executor, entries.filter(e => !isAhrSnapshotsLine(e)), name)).owners
@@ -579,7 +580,7 @@ export async function mountAhrPool(
   // fails "can't find UUID=<x>", and so does LABEL=). A line only reaches this
   // function as the pool's because its device IS this volume, so the volume's
   // path is the same device; the line still gives the type and the options.
-  const args = ['-c', '-t', entry.fstype, ...fstabMounts.directMountOptionArgs(entry), '--', ahrLvPath(pool.name)]
+  const args = ['-c', '-t', entry.fstype, ...directMountOptionArgs(entry), '--', ahrLvPath(pool.name)]
   const r = await mountThroughOpenedDir(executor, pool.mountpoint, args)
   if (r.exitCode !== 0)
     throw new Error(r.stderr.trim() || `mount exited ${r.exitCode}`)

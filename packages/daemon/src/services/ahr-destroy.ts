@@ -544,7 +544,7 @@ export async function destroyAhrPool(
     ? entries.filter(e => unresolvedSpecs.has(e.spec) && (e.mountpoint === mountpoint || e.mountpoint === ahrSnapshotsMountpoint(name)))
     : []
   const writtenLines = (pool.fstabEntriesWritten ?? [])
-    .filter(e => fstabMounts.hasExactMountLine(fstabText, e))
+    .filter(e => fstabMounts.text.hasExactMountLine(fstabText, e))
 
   // ===== ACTS — from here on the system changes ==============================
 

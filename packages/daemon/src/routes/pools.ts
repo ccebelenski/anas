@@ -1269,7 +1269,7 @@ export async function poolRoutes(
           ? { status: 409, code: 'CONFLICT', message: `'${mp}' is already a mountpoint${pickTail}` }
           : null
       },
-      async (_object, reads) => fstabMounts.hasMount(await poolReads.fstab(reads), mp)
+      async (_object, reads) => fstabMounts.text.hasMount(await poolReads.fstab(reads), mp)
         ? { status: 409, code: 'CONFLICT', message: `'${mp}' is already claimed in fstab${pickTail}` }
         : null,
       async (_object, reads) => {

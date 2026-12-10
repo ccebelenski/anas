@@ -550,7 +550,7 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
           ? { status: 409, code: 'CONFLICT', message: `'${mp}' is already a mountpoint. Pick an unused path` }
           : null
       },
-      async (_o, reads) => fstabMounts.hasMount(await fstabOnce(reads), mp)
+      async (_o, reads) => fstabMounts.text.hasMount(await fstabOnce(reads), mp)
         ? { status: 409, code: 'CONFLICT', message: `'${mp}' is already claimed in fstab. Pick an unused path` }
         : null,
     ]
