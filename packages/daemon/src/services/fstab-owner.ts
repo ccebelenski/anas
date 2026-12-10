@@ -1,9 +1,13 @@
 import type { MountEntry } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
+import type { Applied, ChangeDecision } from './config-change.js'
 import type { ReloadReport } from './service-reload.js'
 import { sameConfigPath } from '@anas/shared'
 import { addMount, addMountOption, addNewMount, ANAS_MARKER, carriesAutomount, carriesInlineSecret, cifsAuthToken, cifsCredentialTokenScan, directMountOptionArgs, disableMount, enableMount, getMount, hasExactLine, hasExactMountLine, hasMount, isCifs, isNfs, linesFor, mountAlreadyInFstab, mountLine, mountLines, mountOptionTokens, parseFstab, referencesPath, removeExactLine, removeExactMountLine, removeMount, removeMountLinesBySpec, replaceExactLine, replaceMount, serializeMountLine } from '../parsers/fstab.js'
-import { backupPath, backupPathFor, ConfigBackupError, ConfigConflictError, editConfig, sha256, writableConfPath, writeFileAtomic } from './config-writer.js'
+import { applyConfigChange } from './config-change.js'
+import { listItems, readDerived, readItem } from './config-file-owner.js'
+import { backupPath, backupPathFor, sha256, writableConfPath, writeFileAtomic } from './config-writer.js'
+import { why } from './error-word.js'
 import { withFileLock } from './file-lock.js'
 import { fstabFile } from './fstab-file.js'
 import { runReload, SYSTEMCTL } from './service-reload.js'
@@ -133,11 +137,6 @@ export type ScrubResult
     | { code: 'no-backup' }
     | { code: 'still-holds', reason: string }
 
-/** A message from an error value, the way the sequence always reported one. */
-function why(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
-}
-
 /** One `systemctl daemon-reload`: what it said (services/service-reload.ts). */
 function reload(executor: CommandExecutor): Promise<ReloadReport> {
   return runReload(executor, SYSTEMCTL, ['daemon-reload'])
@@ -207,18 +206,13 @@ function removedLineCount(before: string, after: string): number {
 }
 
 /**
- * What the lock-held attempt answered: `decided` is the caller's own answer for
- * a transform that wrote nothing; `nochange` is a transform whose text equals
- * the file's (the writer wrote nothing, no reload); `written` is a change on
- * disk and its one reload.
+ * What the lock-held attempt answered: the shared sequence's answer
+ * (`services/config-change.ts`) with the one `systemctl daemon-reload` added
+ * to a `wrote` — the write and its reload are one act (the ruling at the top).
  */
 type Attempt<R>
-  = | { code: 'written', from: string, to: string, reload: ReloadReport }
-    | { code: 'decided', outcome: R }
-    | { code: 'nochange', text: string }
-    | { code: 'conflict' }
-    | { code: 'backup-failed', backup: string, reason: string }
-    | { code: 'write-failed', reason: string }
+  = | { code: 'wrote', from: string, to: string, carry: MountItem | null, reload: ReloadReport }
+    | Exclude<Applied<MountItem | null, R>, { code: 'wrote' }>
 
 /**
  * The one lock-held sequence every verb runs: `decide` receives the text the
@@ -232,44 +226,14 @@ async function attempt<R>(
   executor: CommandExecutor,
   path: string,
   onStep: ((step: ChangeStep) => void) | undefined,
-  decide: (current: string) => { text: string } | { outcome: R },
+  decide: (current: string) => ChangeDecision<MountItem | null, R>,
 ): Promise<Attempt<R>> {
   onStep?.('writing')
-  let from = ''
-  let to = ''
-  let decided: R | null = null
-  let wrote = false
-  try {
-    wrote = await editConfig(path, (current) => {
-      const decision = decide(current)
-      if ('outcome' in decision) {
-        decided = decision.outcome
-        return current
-      }
-      from = current
-      to = decision.text
-      return decision.text
-    })
-  }
-  catch (err) {
-    if (err instanceof ConfigConflictError)
-      return { code: 'conflict' }
-    if (err instanceof ConfigBackupError)
-      return { code: 'backup-failed', backup: err.backup, reason: err.reason }
-    // Any other failure of the writer (the file turned into a directory, the
-    // parent went away or is not a directory) answers itself; nothing was
-    // written by an attempt that could not reach the rename.
-    return { code: 'write-failed', reason: why(err) }
-  }
-  // `decided` is assigned inside the transform above, which the compiler's
-  // flow analysis does not follow across that call — re-assert its declared type.
-  const outcome = decided as R | null
-  if (outcome !== null)
-    return { code: 'decided', outcome }
-  if (!wrote)
-    return { code: 'nochange', text: to }
+  const applied = await applyConfigChange(path, decide)
+  if (applied.code !== 'wrote')
+    return applied
   onStep?.('reloading')
-  return { code: 'written', from, to, reload: await reload(executor) }
+  return { code: 'wrote', from: applied.from, to: applied.to, carry: applied.carry, reload: await reload(executor) }
 }
 
 /**
@@ -285,31 +249,29 @@ async function writeAndReload(
   opts: ChangeOptions,
   decide: (current: string) => Decision,
 ): Promise<MountChange> {
-  let before: MountItem | null = null
-  const outcome = await attempt(executor, path, opts.onStep, (current): { text: string } | { outcome: MountChange } => {
+  const outcome = await attempt(executor, path, opts.onStep, (current): ChangeDecision<MountItem | null, MountChange> => {
     const decision = decide(current)
     if ('answer' in decision)
-      return { outcome: decision.answer }
-    before = scope.before === null ? null : mountItemFor(current, scope.before)
-    return { text: decision.text }
+      return decision
+    return { text: decision.text, carry: scope.before === null ? null : mountItemFor(current, scope.before) }
   })
   switch (outcome.code) {
-    case 'decided':
-      return outcome.outcome
+    case 'answered':
+      return outcome.answer
     case 'conflict':
     case 'backup-failed':
     case 'write-failed':
       return outcome
-    case 'nochange': {
+    case 'same': {
       // The transform ran, so its text is the text the writer compared; it
       // wrote only when that text was not the file's. The item is that text's own.
-      const item = mountItemFor(outcome.text, scope.after)
+      const item = mountItemFor(outcome.to, scope.after)
       return item === null ? { code: 'absent' } : { code: 'unchanged', item }
     }
-    case 'written':
+    case 'wrote':
       return {
         code: 'written',
-        before,
+        before: outcome.carry,
         after: await get(path, scope.after),
         reload: outcome.reload,
         removedLines: scope.removedLines(outcome.from, outcome.to),
@@ -334,18 +296,18 @@ async function edit<R>(
   const read = await fstabFile.read(path)
   if (read.code === 'unreadable')
     return read
-  const outcome = await attempt(executor, path, opts.onStep, (current): { text: string } | { outcome: R } => {
+  const outcome = await attempt(executor, path, opts.onStep, (current): ChangeDecision<MountItem | null, R> => {
     const decision = decide(current)
     if ('refuse' in decision)
-      return { outcome: decision.refuse }
-    return { text: decision.text }
+      return { answer: decision.refuse }
+    return { text: decision.text, carry: null }
   })
   switch (outcome.code) {
-    case 'decided':
-      return { code: 'refused', refusal: outcome.outcome }
-    case 'nochange':
+    case 'answered':
+      return { code: 'refused', refusal: outcome.answer }
+    case 'same':
       return { code: 'unchanged' }
-    case 'written':
+    case 'wrote':
       return { code: 'written', reload: outcome.reload }
     case 'conflict':
     case 'backup-failed':
@@ -356,10 +318,7 @@ async function edit<R>(
 
 /** Read `path` once: its text and every entry line in it; absent; or there and unreadable. Never throws. */
 async function read(path: string): Promise<FstabRead> {
-  const r = await fstabFile.read(path)
-  if (r.code !== 'ok')
-    return r
-  return { code: 'ok', text: r.text, entries: parseFstab(r.text) }
+  return readDerived(fstabFile, path, text => ({ text, entries: parseFstab(text) }))
 }
 
 /**
@@ -372,30 +331,17 @@ function displayLine(text: string, mountpoint: string): string | undefined {
   return mountLines(text, mountpoint).find(found => !found.raw.startsWith('#'))?.raw
 }
 
-/** Every mountpoint in the file, one item per mountpoint, in file order. */
-async function list(path: string): Promise<MountsList> {
-  const read = await fstabFile.read(path)
-  if (read.code === 'unreadable')
-    return read
-  const text = read.code === 'ok' ? read.text : ''
-  const items: MountItem[] = []
-  for (const entry of parseFstab(text)) {
-    if (items.some(item => sameConfigPath(item.mount.mountpoint, entry.mountpoint)))
-      continue
-    const item = mountItemFor(text, entry.mountpoint)
-    if (item !== null)
-      items.push(item)
-  }
-  return { code: 'ok', items }
+/** Every mountpoint in the file, one item per mountpoint, in file order; a mountpoint on several lines is named once, by its first line's spelling. */
+function list(path: string): Promise<MountsList> {
+  return listItems(fstabFile, path, (text) => {
+    const all = parseFstab(text).map(entry => entry.mountpoint)
+    return all.filter((mountpoint, i) => all.findIndex(other => sameConfigPath(other, mountpoint)) === i)
+  }, mountItemFor)
 }
 
 /** One mountpoint by path, every line it is on, and the revision a change binds to. */
-async function get(path: string, mountpoint: string): Promise<MountGet> {
-  const read = await fstabFile.read(path)
-  if (read.code === 'unreadable')
-    return read
-  const item = mountItemFor(read.code === 'ok' ? read.text : '', mountpoint)
-  return item === null ? { code: 'absent' } : { code: 'ok', item }
+function get(path: string, mountpoint: string): Promise<MountGet> {
+  return readItem(fstabFile, path, text => mountItemFor(text, mountpoint))
 }
 
 /** Add a mount: `exists` when the mountpoint already has a line. */

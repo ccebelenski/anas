@@ -1,4 +1,5 @@
 import type { CommandExecutor } from '../executor/types.js'
+import { why } from './error-word.js'
 
 /**
  * The binary paths the unit plumbing and the config-file reloads go through:
@@ -28,11 +29,6 @@ export interface ReloadReport {
   ok: boolean
   /** Empty when the reload ran and exited 0; else its stderr trimmed, else the command's own note, else why it could not run. */
   message: string
-}
-
-/** A message from an error value, the way a reload has always reported one. */
-function why(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
 }
 
 /** The command as the note names it: its basename and its arguments. */

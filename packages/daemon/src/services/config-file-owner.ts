@@ -59,6 +59,41 @@ function textAbsentAsEmpty(read: ConfigFileRead): string {
   throw new ConfigFileUnreadableError(read.path, read.reason)
 }
 
+/** The third answer of {@link ConfigFileRead} alone: the read that failed, passed through by {@link readItem} and {@link listItems}. */
+type Unreadable = Extract<ConfigFileRead, { code: 'unreadable' }>
+
+/** ONE item from one read (own.14 a4): unreadable passes through, absent is the empty text, and the owner's own finder answers `ok` or `absent`. */
+export async function readItem<T>(file: Pick<ConfigFileOwner, 'read'>, path: string, find: (text: string) => T | null): Promise<{ code: 'ok', item: T } | { code: 'absent' } | Unreadable> {
+  const read = await file.read(path)
+  if (read.code === 'unreadable')
+    return read
+  const item = find(read.code === 'ok' ? read.text : '')
+  return item === null ? { code: 'absent' } : { code: 'ok', item }
+}
+
+/** ONE derived answer from one read (own.14 a4): unreadable passes through, absent is a state of its own, and the owner derives its facts from the text alone. */
+export async function readDerived<T>(file: Pick<ConfigFileOwner, 'read'>, path: string, derive: (text: string) => T): Promise<{ code: 'ok' } & T | { code: 'absent' } | Unreadable> {
+  const read = await file.read(path)
+  if (read.code === 'unreadable')
+    return read
+  return read.code === 'absent' ? { code: 'absent' } : { code: 'ok', ...derive(read.text) }
+}
+
+/** ONE list from one read (own.14 a4): unreadable passes through; over the file's own text the owner's names and finder answer what is listed (a null item is not). */
+export async function listItems<T>(file: Pick<ConfigFileOwner, 'read'>, path: string, names: (text: string) => string[], find: (text: string, name: string) => T | null): Promise<{ code: 'ok', items: T[] } | Unreadable> {
+  const read = await file.read(path)
+  if (read.code === 'unreadable')
+    return read
+  const text = read.code === 'ok' ? read.text : ''
+  const items: T[] = []
+  for (const name of names(text)) {
+    const item = find(text, name)
+    if (item !== null)
+      items.push(item)
+  }
+  return { code: 'ok', items }
+}
+
 /**
  * An owner of one config file: the path it lives at (an explicit path, else
  * the env override, else a mock copy, else the node's default) and the

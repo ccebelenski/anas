@@ -69,6 +69,7 @@ const WRITER_FREE = ['ConfigConflictError', 'ConfigBackupError', 'ConfigLinkUnre
 /** The classes that own a resource and may reach it. */
 const OWNERS: readonly string[] = [
   'services/config-writer.ts', // the config writer: the one place a config file is written
+  'services/config-change.ts', // the owners' one lock-held change sequence (own.14 a): it holds the writer call the four owners share
   'services/file-lock.ts', // the per-file lock
   'services/config-file-owner.ts', // the standard config-file owner
   'services/exports-owner.ts', // the /etc/exports owner: its one writer and its reload

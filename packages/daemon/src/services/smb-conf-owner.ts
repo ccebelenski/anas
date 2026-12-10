@@ -2,7 +2,10 @@ import type { SmbGlobalConfig, SmbShare } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import type { SmbSection } from '../parsers/smb-conf.js'
 import { addMissingGrantParams, addShare, customVfsRefusal, findIdentityReferences, getShare, hasCustomVfsObjects, parseSmbConf, quotedValidUsersEditRefused, quotedValidUsersMessage, recyclePurgeTargets, removeShare, serviceLineRanges, smbOtherConfiguration, smbSection, smbSectionKey, smbSectionNameTakenMessage, smbSectionNoPathMessage, updateGlobal, updateShare } from '../parsers/smb-conf.js'
-import { ConfigBackupError, ConfigConflictError, editConfig, sha256 } from './config-writer.js'
+import { applyConfigChange } from './config-change.js'
+import { listItems, readDerived, readItem } from './config-file-owner.js'
+import { sha256 } from './config-writer.js'
+import { why } from './error-word.js'
 import { smbConfCandidateLoads, smbConfFile } from './smb-conf-file.js'
 
 /** Types a consumer's answers and inputs carry, re-exported so no consumer imports the parser for a type (own.12 b). */
@@ -166,11 +169,6 @@ export interface ChangeOptions {
   onStep?: (step: 'writing' | 'reloading') => void
 }
 
-/** A message from an error value, the way the sequence always reported one. */
-function why(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
-}
-
 /** One `systemctl reload smbd`: what it said. A command that cannot run is answered, never raised. */
 async function reload(executor: CommandExecutor): Promise<ReloadReport> {
   try {
@@ -293,56 +291,33 @@ async function writeAndReload<R, A>(
   settle: (fact: Fact<R>) => A | Promise<A>,
 ): Promise<A> {
   opts.onStep?.('writing')
-  let before: ShareItem | null = null
-  let fact: Fact<R> | null = null
-  let answer: A | null = null
-  let wrote = false
-  try {
-    wrote = await editConfig(path, async (current) => {
-      const step = decide(current)
-      if ('answer' in step) {
-        answer = step.answer
-        return current
-      }
-      if ('fact' in step) {
-        fact = step.fact
-        return current
-      }
-      const gate = await smbConfCandidateLoads(executor, path, step.text)
-      if (!gate.ok) {
-        fact = { code: 'invalid', reason: gate.reason }
-        return current
-      }
-      before = step.before
-      return step.text
-    })
+  const applied = await applyConfigChange<ShareItem | null, A>(path, async (current) => {
+    const step = decide(current)
+    if ('answer' in step)
+      return step
+    if ('fact' in step)
+      return { answer: await settle(step.fact) }
+    const gate = await smbConfCandidateLoads(executor, path, step.text)
+    if (!gate.ok)
+      return { answer: await settle({ code: 'invalid', reason: gate.reason }) }
+    return { text: step.text, carry: step.before }
+  })
+  // Any failure of the writer or of the gate's own workings (the file turned
+  // into a directory, the parent went away, testparm could not be started, its
+  // temp copy could not be written) answers itself through the shared catch:
+  // nothing was written by an attempt that could not reach the rename, and
+  // Samba never saw the text — so this is `write-failed`, never `invalid`.
+  if (applied.code === 'answered')
+    return applied.answer
+  if (applied.code === 'same')
+    return await settle({ code: 'unchanged', before: applied.carry })
+  if (applied.code === 'wrote') {
+    opts.onStep?.('reloading')
+    // The text STAYS whether or not smbd took it (the ruling at the top): the
+    // route says what survived from `written` with a not-ok reload.
+    return await settle({ code: 'written', before: applied.carry, reload: await reload(executor) })
   }
-  catch (err) {
-    if (err instanceof ConfigConflictError)
-      return await settle({ code: 'conflict' })
-    if (err instanceof ConfigBackupError)
-      return await settle({ code: 'backup-failed', backup: err.backup, reason: err.reason })
-    // Any other failure of the writer or of the gate's own workings (the file
-    // turned into a directory, the parent went away, testparm could not be
-    // started, its temp copy could not be written) answers itself; nothing
-    // was written by an attempt that could not reach the rename, and Samba
-    // never saw the text — so this is `write-failed`, never `invalid`.
-    return await settle({ code: 'write-failed', reason: why(err) })
-  }
-  if (answer !== null)
-    return answer
-  if (fact !== null)
-    return await settle(fact)
-  // The transform ran and answered nothing, so the candidate differed from
-  // the file's text; a `false` here means the writer still wrote nothing.
-  if (!wrote)
-    return await settle({ code: 'unchanged', before })
-
-  opts.onStep?.('reloading')
-  const report = await reload(executor)
-  // The text STAYS whether or not smbd took it (the ruling at the top): the
-  // route says what survived from `written` with a not-ok reload.
-  return await settle({ code: 'written', before, reload: report })
+  return await settle(applied)
 }
 
 /** The share verbs' settle: the fact dressed as a {@link ShareChange}, `written` carrying the owner's own read-back of the name. */
@@ -371,12 +346,7 @@ const global = (text: string): SmbGlobalConfig => parseSmbConf(text).global
 
 /** The shares the file holds, from ONE read (the exports `pathsOf` shape); ask this rather than {@link list}, whose items carry revisions. */
 async function sharesOf(path: string): Promise<SharesRead> {
-  const read = await smbConfFile.read(path)
-  if (read.code === 'unreadable')
-    return read
-  if (read.code === 'absent')
-    return { code: 'absent' }
-  return { code: 'ok', shares: sharesIn(read.text) }
+  return readDerived(smbConfFile, path, text => ({ shares: sharesIn(text) }))
 }
 
 /**
@@ -387,17 +357,7 @@ async function sharesOf(path: string): Promise<SharesRead> {
  * which answers its section).
  */
 async function list(path: string): Promise<SharesList> {
-  const read = await smbConfFile.read(path)
-  if (read.code === 'unreadable')
-    return read
-  const text = read.code === 'ok' ? read.text : ''
-  const items: ShareItem[] = []
-  for (const share of sharesIn(text)) {
-    const item = itemFor(text, share.name)
-    if (item !== null)
-      items.push(item)
-  }
-  return { code: 'ok', items }
+  return listItems(smbConfFile, path, text => sharesIn(text).map(share => share.name), itemFor)
 }
 
 /**
@@ -407,11 +367,7 @@ async function list(path: string): Promise<SharesList> {
  * with the revision a change binds to.
  */
 async function get(path: string, name: string): Promise<ShareGet> {
-  const read = await smbConfFile.read(path)
-  if (read.code === 'unreadable')
-    return read
-  const item = itemFor(read.code === 'ok' ? read.text : '', name)
-  return item === null ? { code: 'absent' } : { code: 'ok', item }
+  return readItem(smbConfFile, path, text => itemFor(text, name))
 }
 
 /** Add a share: `exists` when the name slot (a share OR a pathless section) is taken. */

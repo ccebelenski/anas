@@ -177,7 +177,7 @@ const OWNERS: OwnerCase[] = [
       { name: 'read', re: /(readFile|readFileSync|readConfig|readConfigOr)\([^)]*(?:\b(?:exportsPath|exportsFile)\b|["'`]\/etc\/exports["'`])/, home: 'services/exports-file.ts', message: 'reads the exports file itself: use exportsFile.read (three answers) or exportsFile.readAbsentAsEmpty (services/exports-file.ts)' },
     ],
     allows: [
-      { rule: 'literal', file: 'services/exports-owner.ts', pattern: /const EXPORTS_FILE = '\/etc\/exports'/, max: 1, reason: 'the file `exportfs -ra` itself re-reads, so its own name can be dropped from exportfs error lines — a different fact from the path ANAS was configured with' },
+      { rule: 'literal', file: 'services/exportfs-reload.ts', pattern: /const EXPORTS_FILE = '\/etc\/exports'/, max: 1, reason: 'the file `exportfs -ra` itself re-reads, so its own name can be dropped from exportfs error lines — a different fact from the path ANAS was configured with (the constant moved out of the owner with the scanner, own.14 a3)' },
     ],
     planted: [
       { file: 'breaks-literal-qq.ts', text: 'const fallback = opts.path ?? \'/etc/exports\'\n' },
@@ -336,3 +336,71 @@ for (const boundary of PARSER_BOUNDARIES) {
     })
   })
 }
+
+/**
+ * The shared change sequence (own.14 a): the lock-held config edit that carries
+ * a decision, and the one catch for the writer's failures, live in
+ * services/config-change.ts. `editConfig` is called there and DEFINED by its
+ * own writer, plus the sites that have no decision to make, each named with its
+ * reason below. services/fstab-owner.ts's backup scrub is NOT such a site: it
+ * edits the `.bak` itself with `writeFileAtomic` under the file's lock, never
+ * through `editConfig`. The failure classes are caught only in the shared catch,
+ * with one named survivor: rclone.conf is a separate tree whose own writer
+ * throws `ConfigConflictError` (cr.16), and routes/cloud.ts turns that error
+ * into its reload-and-retry sentence — the shared sequence never produces it.
+ */
+const CHANGE_RULES: OwnerRule[] = [
+  { name: 'sequence-edit', re: /editConfig\(/, home: 'services/config-change.ts', message: 'calls the config writer outside services/config-change.ts: run the change through applyConfigChange (the decision and the one catch live there, own.14 a)' },
+  { name: 'sequence-catch', re: /instanceof Config(?:Conflict|Backup)Error/, home: 'services/config-change.ts', message: 'catches a config-writer failure outside services/config-change.ts: the shared catch there maps them (applyConfigChange, own.14 a)' },
+]
+
+const CHANGE_ALLOWS: AllowEntry[] = [
+  { rule: 'sequence-edit', file: 'services/config-writer.ts', pattern: /export async function editConfig\(/, max: 1, reason: 'the writer DEFINES editConfig; the shared sequence is the one call site that hands it a decision' },
+  { rule: 'sequence-edit', file: 'services/exports-owner.ts', pattern: /await editConfig\(path, current => \(current === writtenText \? previous : current\), \{ backup: false \}\)/, max: 1, reason: 'the restore of a rejected write: puts the previous bytes back, no decision to make and no fresh backup (own.12d b) — the one decision-less editConfig left' },
+  { rule: 'sequence-catch', file: 'routes/cloud.ts', pattern: /if \(err instanceof ConfigConflictError\)/, max: 1, reason: 'rclone.conf is a separate tree: its own writer throws ConfigConflictError (cr.16) and this catch turns it into the reload-and-retry sentence — it never comes from the shared sequence' },
+]
+
+describe('the shared change sequence: one lock-held edit with a decision, one catch', () => {
+  const scan = scanOwners(SRC, CHANGE_RULES, CHANGE_ALLOWS)
+
+  it('no production file calls editConfig or catches its failures outside the shared sequence', () => {
+    assert.deepEqual(scan.hits.map(scan.describeHit), [])
+  })
+
+  it('every allow entry still allows something real', () => {
+    assert.deepEqual(scan.gone.map(scan.describeGone), [])
+  })
+})
+
+describe('the change-sequence scan proves each rule (and the comment fence) on planted files', () => {
+  const planted: Planted[] = [
+    { file: 'breaks-edit.ts', text: 'wrote = await editConfig(path, transform)\n' },
+    { file: 'breaks-catch-conflict.ts', text: 'if (err instanceof ConfigConflictError)\n' },
+    { file: 'breaks-catch-backup.ts', text: 'if (err instanceof ConfigBackupError)\n' },
+    { file: 'commented.ts', text: [
+      '// wrote = await editConfig(path, transform)',
+      '/* if (err instanceof ConfigConflictError) */',
+      'if (err instanceof ConfigBackupError)',
+      '',
+    ].join('\n') },
+  ]
+  const root = mkdtempSync(join(tmpdir(), 'change-sequence-'))
+  for (const p of planted)
+    writeFileSync(join(root, p.file), p.text)
+  const scan = scanOwners(root, CHANGE_RULES, [])
+
+  it('each planted file is reported once, under its own rule; the commented lines are not reported', () => {
+    assert.deepEqual(scan.hits.map(h => `${h.file} ${h.rule}`).sort(), [
+      'breaks-catch-backup.ts sequence-catch',
+      'breaks-catch-conflict.ts sequence-catch',
+      'breaks-edit.ts sequence-edit',
+      'commented.ts sequence-catch',
+    ])
+  })
+
+  it('a hit names the file and line and says where to go instead', () => {
+    const hit = scan.hits.find(h => h.file === 'breaks-edit.ts')!
+    assert.equal(hit.line, 1)
+    assert.match(scan.describeHit(hit), /^breaks-edit\.ts:1: .*run the change through applyConfigChange \(the decision and the one catch live there, own\.14 a\)$/)
+  })
+})

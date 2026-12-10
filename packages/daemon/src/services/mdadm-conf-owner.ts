@@ -3,7 +3,8 @@ import type { MdadmArrayPin, MdadmConfDoc } from '../parsers/mdadm-conf.js'
 import type { ReloadReport } from './service-reload.js'
 import { getArrays, getProgram, MdadmConfValueError, parseMdadmConfDoc, removeArray, removeProgram, serializeMdadmConfDoc, upsertArray, upsertProgram } from '../parsers/mdadm-conf.js'
 import { matchAhrArrayName } from '../parsers/mdadm-detail.js'
-import { ConfigBackupError, ConfigConflictError, editConfig, writableConfPath } from './config-writer.js'
+import { applyConfigChange } from './config-change.js'
+import { writableConfPath } from './config-writer.js'
 import { mdadmFile } from './mdadm-conf-file.js'
 import { runReload, SYSTEMCTL, UPDATE_INITRAMFS_BUDGET_MS } from './service-reload.js'
 
@@ -126,11 +127,6 @@ export type CanTakePool
     | { code: 'unreadable', path: string, reason: string }
     | { code: 'link-unresolved', path: string, reason: string }
 
-/** A message from an error value, the way a change has always reported one. */
-function why(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
-}
-
 /** How many times each ARRAY line's raw text occurs in a document, in file order. */
 function arrayLineCounts(doc: MdadmConfDoc): Map<string, number> {
   const out = new Map<string, number>()
@@ -217,6 +213,14 @@ async function runReloads(executor: CommandExecutor, outcome: { arrays: number, 
   return { initramfs, monitor }
 }
 
+/** The transform's write branch: the candidate and the facts a landed write reports. */
+type WriteOutcome = Extract<Outcome, { code: 'write' }>
+
+/** ANAS's own value error answers `invalid`; every other error is the shared mapping's. */
+function mdadmFailure(err: unknown): MdadmChange | null {
+  return err instanceof MdadmConfValueError ? { code: 'invalid', reason: err.message } : null
+}
+
 /**
  * The one change sequence every verb runs: the symlink rule, the pre-read, the
  * transform under the writer's lock, then the reloads the movement earns. The
@@ -229,39 +233,25 @@ async function change(executor: CommandExecutor, path: string, opts: ChangeOptio
   const read = await mdadmFile.read(target.path)
   if (read.code === 'unreadable')
     return read
-  let decided: Outcome | null = null
-  let wrote = false
-  try {
-    wrote = await editConfig(target.path, (current) => {
-      const outcome = transform(current)
-      decided = outcome
-      if (outcome.code !== 'write')
-        return current
-      // Told as the write starts, INSIDE the lock: an edit that changes no
-      // byte (an empty unpin, a pin already there) tells no step — a job
-      // never reads "writing" for a file it did not touch (own.12d a).
-      opts.onStep?.('writing')
-      return outcome.text
-    })
-  }
-  catch (err) {
-    if (err instanceof ConfigConflictError)
-      return { code: 'conflict' }
-    if (err instanceof ConfigBackupError)
-      return { code: 'backup-failed', backup: err.backup, reason: err.reason }
-    if (err instanceof MdadmConfValueError)
-      return { code: 'invalid', reason: err.message }
-    return { code: 'write-failed', reason: why(err) }
-  }
-  const outcome = decided as Outcome | null
-  if (outcome === null)
-    return { code: 'write-failed', reason: `the edit of ${target.path} ran no transform` }
-  if (outcome.code !== 'write')
-    return outcome
-  if (!wrote)
+  const applied = await applyConfigChange<WriteOutcome, MdadmChange>(target.path, (current) => {
+    const outcome = transform(current)
+    if (outcome.code !== 'write')
+      return { answer: outcome }
+    // Told as the write starts, INSIDE the lock: an edit that changes no
+    // byte (an empty unpin, a pin already there) tells no step — a job
+    // never reads "writing" for a file it did not touch (own.12d a).
+    opts.onStep?.('writing')
+    return { text: outcome.text, carry: outcome }
+  }, { failure: mdadmFailure })
+  if (applied.code === 'answered')
+    return applied.answer
+  if (applied.code === 'same')
     return { code: 'unchanged' }
-  const { initramfs, monitor } = await runReloads(executor, outcome, opts.onStep)
-  return { code: 'written', arrays: outcome.arrays, program: outcome.program, initramfs, monitor }
+  if (applied.code === 'wrote') {
+    const { initramfs, monitor } = await runReloads(executor, applied.carry, opts.onStep)
+    return { code: 'written', arrays: applied.carry.arrays, program: applied.carry.program, initramfs, monitor }
+  }
+  return applied
 }
 
 /** Read `path` once and parse it: its text, pins and PROGRAM line; absent; or there and unreadable. Never throws. */

@@ -1,10 +1,17 @@
 import type { NfsClient, NfsExport } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import type { ExportOnLine } from '../parsers/exports.js'
-import { sameConfigPath } from '@anas/shared'
+import type { ChangeDecision } from './config-change.js'
+import type { ReloadReport } from './exportfs-reload.js'
 import { addExport, exportsOnLines, parseExports, parseExportsByPath, removeExport, replaceExport, serializeClients } from '../parsers/exports.js'
-import { ConfigBackupError, ConfigConflictError, editConfig, sha256 } from './config-writer.js'
+import { applyConfigChange } from './config-change.js'
+import { listItems, readDerived, readItem } from './config-file-owner.js'
+import { editConfig, sha256 } from './config-writer.js'
+import { why } from './error-word.js'
+import { reload, standsAgainstChange, withAgainst } from './exportfs-reload.js'
 import { exportsFile } from './exports-file.js'
+
+export type { ReloadReport } from './exportfs-reload.js'
 
 /**
  * The /etc/exports OWNER's operations (own.8 pilot: the owner contract applied
@@ -28,15 +35,6 @@ import { exportsFile } from './exports-file.js'
  * written, and a write that failed for any other reason (the file turned into
  * a directory, the parent went away) each answer themselves.
  */
-
-/** `exportfs -ra` re-reads /etc/exports and syncs the kernel export table. */
-const EXPORTFS = '/usr/sbin/exportfs'
-
-/** The file `exportfs -ra` itself re-reads; it is not an export it can name. */
-const EXPORTS_FILE = '/etc/exports'
-
-/** What ends a path token in an exportfs error line: blanks, a colon, a quote. */
-const EXPORT_ERROR_BOUNDS = /[\s:,"']/
 
 /** One line an export is on: its 1-based line in the file and that line's clients. */
 export interface ExportEntry {
@@ -87,31 +85,7 @@ export type ExportPathsRead
     | { code: 'unreadable', path: string, reason: string }
 
 async function pathsOf(path: string): Promise<ExportPathsRead> {
-  const read = await exportsFile.read(path)
-  if (read.code === 'unreadable')
-    return read
-  if (read.code === 'absent')
-    return { code: 'absent' }
-  return { code: 'ok', paths: pathsIn(read.text) }
-}
-
-/** What a reload of the kernel's export table said. */
-export interface ReloadReport {
-  /** False when the command could not run at all; `message` carries why. */
-  ran: boolean
-  /** The command's exit code was 0. */
-  ok: boolean
-  /** Its stderr, one trimmed non-blank line each. */
-  errors: string[]
-  /**
-   * The error lines that do NOT predate the change being reloaded (main's
-   * waiver, cr4.conf D-3a): a line predates it only when the baseline printed
-   * it verbatim, it names an export, and it does not name the changed path.
-   * Empty for the baseline itself.
-   */
-  against: string[]
-  /** stderr trimmed, or the exit code's own note when stderr was blank. */
-  message: string
+  return readDerived(exportsFile, path, text => ({ paths: pathsIn(text) }))
 }
 
 /** What happened to the file after `exportfs` refused the change. */
@@ -166,69 +140,6 @@ export interface ChangeOptions {
   onStep?: (step: ChangeStep) => void
 }
 
-/** A message from an error value, the way the sequence always reported one. */
-function why(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
-}
-
-/**
- * The paths an `exportfs -ra` error line NAMES, read as whole tokens. An
- * exportfs error quotes the export it choked on as a path (`exportfs: Failed
- * to stat /testpool/share1: No such file or directory` — node pass capture),
- * so a path begins at a `/` that starts the line or follows a blank, a colon
- * or a quote, and ends at the next one. `/etc/exports` is the file being
- * reloaded, never an export (`exportfs: /etc/exports:3: unknown keyword`). A
- * line with no path in it (`exportfs: duplicated export entries`) names no
- * export (cr4.conf D-3a).
- */
-function pathsInExportError(line: string): string[] {
-  const out: string[] = []
-  for (let i = 0; i < line.length; i++) {
-    if (line[i] === '"') {
-      // A quoted path is one token, blanks inside it included.
-      const end = line.indexOf('"', i + 1)
-      const text = end === -1 ? line.slice(i + 1) : line.slice(i + 1, end)
-      if (text.startsWith('/'))
-        out.push(text)
-      i = end === -1 ? line.length : end
-      continue
-    }
-    if (line[i] !== '/')
-      continue
-    const before = i === 0 ? '' : line[i - 1]
-    if (before !== '' && !EXPORT_ERROR_BOUNDS.test(before))
-      continue // a slash inside a word does not begin a path
-    let end = i + 1
-    while (end < line.length && !EXPORT_ERROR_BOUNDS.test(line[end]))
-      end++
-    out.push(line.slice(i, end))
-    i = end - 1
-  }
-  return out.filter(path => !sameConfigPath(path, EXPORTS_FILE))
-}
-
-/** One `exportfs -ra`: what it said. A command that cannot run is answered, never raised. */
-async function reload(executor: CommandExecutor): Promise<ReloadReport> {
-  try {
-    const r = await executor.exec(EXPORTFS, ['-ra'])
-    const errors = r.stderr.split('\n').map(line => line.trim()).filter(line => line !== '')
-    return { ran: true, ok: r.exitCode === 0, errors, against: [], message: r.stderr.trim() || `exportfs -ra exited with code ${r.exitCode}` }
-  }
-  catch (err) {
-    return { ran: false, ok: false, errors: [], against: [], message: why(err) }
-  }
-}
-
-/** One reload's report with the error lines that do not predate the change. */
-function withAgainst(report: ReloadReport, baseline: ReloadReport, exportPath: string): ReloadReport {
-  const known = new Set(baseline.ok ? [] : baseline.errors)
-  const against = report.errors.filter((line) => {
-    const named = pathsInExportError(line)
-    return !(known.has(line) && named.length > 0 && !named.some(path => sameConfigPath(path, exportPath)))
-  })
-  return { ...report, against }
-}
-
 /** The export `entries` (all found by the shared path key) describe; null when there is none. */
 function itemFrom(entries: ExportOnLine[]): ExportItem | null {
   const first = entries[0]
@@ -274,8 +185,35 @@ function notRestored(now: string, written: string, exportPath: string): RestoreR
   }
 }
 
-/** What the transform decided on the file it was handed: the new text, or an answer with nothing written. */
-type Decision = { text: string } | { answer: ExportChange }
+/**
+ * Put the previous bytes back after `exportfs` refused the change, prove it,
+ * and reload the restored file — the rejected change's `RestoreReport`.
+ */
+async function restorePrevious(
+  executor: CommandExecutor,
+  path: string,
+  exportPath: string,
+  previous: string,
+  writtenText: string,
+  baseline: ReloadReport,
+): Promise<RestoreReport> {
+  try {
+    // The previous bytes go back ONLY when the file is still what this job
+    // wrote (a hand edit that landed meanwhile is left alone). The restore
+    // writes WITHOUT a fresh backup (own.12d b): the copy the rejected write
+    // made already holds the accepted bytes, and copying the rejected text
+    // over it would destroy the one recovery copy worth keeping.
+    await editConfig(path, current => (current === writtenText ? previous : current), { backup: false })
+    // cr4.conf D-3b: believe the bytes, not the call.
+    const now = await exportsFile.readAbsentAsEmpty(path)
+    return now === previous
+      ? { code: 'restored', reload: withAgainst(await reload(executor), baseline, exportPath) }
+      : notRestored(now, writtenText, exportPath)
+  }
+  catch (err) {
+    return { code: 'restore-failed', reason: why(err) }
+  }
+}
 
 /**
  * The change sequence. `decide` runs on the text the config writer read under
@@ -288,7 +226,7 @@ async function writeAndReload(
   path: string,
   exportPath: string,
   opts: ChangeOptions,
-  decide: (current: string) => Decision,
+  decide: (current: string) => ChangeDecision<null, ExportChange>,
 ): Promise<ExportChange> {
   opts.onStep?.('baseline')
   const baseline = await reload(executor)
@@ -298,97 +236,42 @@ async function writeAndReload(
     return { code: 'reload-unavailable', reload: baseline }
 
   opts.onStep?.('writing')
-  let before: string | null = null
-  let written: string | null = null
-  let answer: ExportChange | null = null
-  let wrote = false
-  try {
-    wrote = await editConfig(path, (current) => {
-      const decision = decide(current)
-      if ('answer' in decision) {
-        answer = decision.answer
-        return current
-      }
-      before = current
-      written = decision.text
-      return decision.text
-    })
-  }
-  catch (err) {
-    if (err instanceof ConfigConflictError)
-      return { code: 'conflict' }
-    if (err instanceof ConfigBackupError)
-      return { code: 'backup-failed', backup: err.backup, reason: err.reason }
-    // Any other failure of the writer (the file turned into a directory, the
-    // parent went away or is not a directory) answers itself; nothing was
-    // written by an attempt that could not reach the rename.
-    return { code: 'write-failed', reason: why(err) }
-  }
-  if (answer !== null)
-    return answer
-  // The transform ran, so `written` is the text the writer compared; it wrote
-  // only when that text was not the file's. The item is that text's own — a
-  // path the text does not export is answered absent, never invented.
-  if (!wrote) {
-    const item = itemFor(written!, exportPath)
+  const applied = await applyConfigChange(path, decide)
+  if (applied.code === 'answered')
+    return applied.answer
+  if (applied.code === 'same') {
+    // The transform ran, so its text is the text the writer compared; it wrote
+    // only when that text was not the file's. The item is that text's own — a
+    // path the text does not export is answered absent, never invented.
+    const item = itemFor(applied.to, exportPath)
     return item === null ? { code: 'absent' } : { code: 'unchanged', item }
   }
+  if (applied.code !== 'wrote')
+    return applied
 
-  const writtenText = written!
+  const previous = applied.from
+  const writtenText = applied.to
   opts.onStep?.('reloading')
   // A reload that could not run is no different from one that exited non-zero:
   // the bytes are in the file and unproven, so the change counts as rejected
   // and the restore branch below puts the previous bytes back.
   const reloaded = withAgainst(await reload(executor), baseline, exportPath)
-  // A reload that still fails only on errors the baseline already printed is
-  // not this change's failure: the change stands and the caller says so.
-  if (reloaded.ok || (!baseline.ok && reloaded.errors.length > 0 && reloaded.against.length === 0))
+  if (standsAgainstChange(reloaded, baseline))
     return { code: 'written', after: await get(path, exportPath), reload: reloaded, removedLines: 0 }
 
   opts.onStep?.('restoring')
-  let restore: RestoreReport
-  try {
-    // The previous bytes go back ONLY when the file is still what this job
-    // wrote (a hand edit that landed meanwhile is left alone). The restore
-    // writes WITHOUT a fresh backup (own.12d b): the copy the rejected write
-    // made already holds the accepted bytes, and copying the rejected text
-    // over it would destroy the one recovery copy worth keeping.
-    const previous = before!
-    await editConfig(path, current => (current === writtenText ? previous : current), { backup: false })
-    // cr4.conf D-3b: believe the bytes, not the call.
-    const now = await exportsFile.readAbsentAsEmpty(path)
-    restore = now === previous
-      ? { code: 'restored', reload: withAgainst(await reload(executor), baseline, exportPath) }
-      : notRestored(now, writtenText, exportPath)
-  }
-  catch (err) {
-    restore = { code: 'restore-failed', reason: why(err) }
-  }
+  const restore = await restorePrevious(executor, path, exportPath, previous, writtenText, baseline)
   return { code: 'rejected', reload: reloaded, against: reloaded.against, restore }
 }
 
 /** Every export in the file, one item per path, in file order. */
-async function list(path: string): Promise<ExportsList> {
-  const read = await exportsFile.read(path)
-  if (read.code === 'unreadable')
-    return read
-  const text = read.code === 'ok' ? read.text : ''
-  const items: ExportItem[] = []
-  for (const row of parseExportsByPath(text)) {
-    const item = itemFor(text, row.path)
-    if (item !== null)
-      items.push(item)
-  }
-  return { code: 'ok', items }
+function list(path: string): Promise<ExportsList> {
+  return listItems(exportsFile, path, text => parseExportsByPath(text).map(row => row.path), itemFor)
 }
 
 /** One export by path, every line the path is on, and the revision a change binds to. */
-async function get(path: string, exportPath: string): Promise<ExportGet> {
-  const read = await exportsFile.read(path)
-  if (read.code === 'unreadable')
-    return read
-  const item = itemFor(read.code === 'ok' ? read.text : '', exportPath)
-  return item === null ? { code: 'absent' } : { code: 'ok', item }
+function get(path: string, exportPath: string): Promise<ExportGet> {
+  return readItem(exportsFile, path, text => itemFor(text, exportPath))
 }
 
 /** Add an export: `exists` when the path is already exported. */
@@ -406,7 +289,7 @@ async function create(executor: CommandExecutor, path: string, exp: NfsExport, o
     const present = itemFor(current, exp.path)
     if (present !== null)
       return { answer: { code: 'exists', item: present } }
-    return { text: addExport(current, exp) }
+    return { text: addExport(current, exp), carry: null }
   })
 }
 
@@ -451,7 +334,7 @@ async function replace(executor: CommandExecutor, path: string, exportPath: stri
     const next = replaceExport(current, exportPath, { path: currentItem.export.path, clients: exp.clients })
     if (next === current)
       return { answer: { code: 'unchanged', item: currentItem } }
-    return { text: next }
+    return { text: next, carry: null }
   })
 }
 
@@ -481,7 +364,7 @@ async function remove(executor: CommandExecutor, path: string, exportPath: strin
     if (moved !== null)
       return { answer: moved }
     removedLines = lines.length
-    return { text: removeExport(current, exportPath) }
+    return { text: removeExport(current, exportPath), carry: null }
   })
   return result.code === 'written' ? { ...result, removedLines } : result
 }

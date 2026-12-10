@@ -21,7 +21,10 @@ import { join, relative } from 'node:path'
  *    parenthesis (the scan is line by line);
  *  - a dynamic import whose path is computed at runtime
  *    (`import('../parsers/' + name)`): only a string literal inside the
- *    parentheses is named.
+ *    parentheses is named;
+ *  - a rule matching a called or caught NAME does not see that name imported
+ *    under another (`import { editConfig as e }`), a call with type arguments,
+ *    or an opening parenthesis on the next line.
  */
 
 /** One owned fact: what re-derives it, the file allowed to, and what to do instead. */

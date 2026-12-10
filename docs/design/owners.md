@@ -58,7 +58,7 @@ Rules for everything else in the daemon:
 
 Enforced by the fstab row of `config-file-owners.test.ts`, which fails the suite when code outside an owner reads the file, picks its path, scans it for a line, or rewrites it. It also fails on a write that does not go through the config writer. It cannot see a question composed on the parser's result outside the parser, or the file reached through a variable whose name does not say fstab; those are found by review.
 
-The config writer, for every file it writes: `editConfig` backs the existing file up to `backupPath(path)` before it replaces it, and refuses the edit with `ConfigBackupError` when that copy cannot be written (only a file that does not exist yet is written without one). It answers whether it wrote; a caller that reloads a service does so only on a write.
+The config writer, for every file it writes: `editConfig` backs the existing file up to `backupPath(path)` before it replaces it, and refuses the edit with `ConfigBackupError` when that copy cannot be written (only a file that does not exist yet is written without one). It answers whether it wrote; a caller that reloads a service does so only on a write. The four owners do not call `editConfig` for a change themselves: each hands its decision to `applyConfigChange` in `services/config-change.ts`, which runs it once on the text the writer holds under its lock and is the one place the writer's failures (`conflict`, `backup-failed`, `write-failed`) are caught. Baselines, gates, reloads and restores stay in each owner, around that call; the `exportfs` reload and its error-line reading live in `services/exportfs-reload.ts`. A tripwire test names the only other caller (the exports restore).
 
 ### /etc/samba/smb.conf
 
