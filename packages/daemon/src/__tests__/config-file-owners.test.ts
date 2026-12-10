@@ -5,8 +5,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { backupTasks } from '../services/backup-units.js'
+import { cloudTasks } from '../services/cloud-units.js'
 import { fstabMounts } from '../services/fstab-owner.js'
+import { replicationTasks } from '../services/replication-units.js'
 import { smbShares } from '../services/smb-conf-owner.js'
+import { snapshotSchedules } from '../services/snapshot-schedule-units.js'
 import { scanOwners } from './owner-scan.js'
 
 /**
@@ -547,5 +551,76 @@ describe('the change-sequence scan proves each rule (and the comment fence) on p
     const hit = scan.hits.find(h => h.file === 'breaks-edit.ts')!
     assert.equal(hit.line, 1)
     assert.match(scan.describeHit(hit), /^breaks-edit\.ts:1: .*run the change through applyConfigChange \(the decision and the one catch live there, own\.14 a\)$/)
+  })
+})
+
+/**
+ * The four unit-store surfaces (own.14 b): each kind's store is the factory's
+ * ONE face — the units group, one list read, one single-unit read, one pair
+ * read, the write and the remove, and the kind's sentences — with that kind's
+ * own extras on top. The snapshot store takes only the factory members a
+ * schedule can use (its docblock says why it does not spread the factory) and
+ * adds its own. A new name here is a deliberate edit to this list: the surface
+ * is the contract, not the file.
+ */
+describe('the unit-store surfaces: one face per kind, one units group, one says group', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'unit-store-surface-'))
+  const FACTORY = [
+    'units',
+    'list',
+    'warnSkippedUnits',
+    'readAllTasks',
+    'get',
+    'entry',
+    'put',
+    'remove',
+    'says',
+    'deriveTaskStatus',
+    'readRecentJournal',
+    'gateRun',
+    'readRunActive',
+    'startService',
+    'taskRunInFlight',
+    'runningDirectJobFields',
+    'clearCancelledRunFailedState',
+  ]
+
+  it('backupTasks is the factory face plus its supervisor and warnings', () => {
+    assert.deepEqual(Object.keys(backupTasks(dir)), [...FACTORY, 'superviseRun', 'collectWarnings'])
+  })
+
+  it('cloudTasks is the factory face plus its supervisor, remote-reference read and warnings', () => {
+    assert.deepEqual(Object.keys(cloudTasks(dir)), [...FACTORY, 'superviseRun', 'tasksReferencingRemote', 'collectWarnings'])
+  })
+
+  it('replicationTasks is the factory face plus its ZFS status', () => {
+    assert.deepEqual(Object.keys(replicationTasks(dir)), [...FACTORY, 'deriveStatus', 'collectStatuses'])
+  })
+
+  it('snapshotSchedules takes only the factory members a schedule can use, plus its own', () => {
+    assert.deepEqual(Object.keys(snapshotSchedules(dir)), [
+      'list',
+      'warnSkippedUnits',
+      'readAllTasks',
+      'get',
+      'entry',
+      'readRecentJournal',
+      'put',
+      'remove',
+      'says',
+      'readScheduleList',
+      'deriveStatus',
+      'deriveDetail',
+      'collectStatuses',
+      'collectWarnings',
+    ])
+  })
+
+  it('the units group is the directory and the service unit name and path', () => {
+    assert.deepEqual(Object.keys(backupTasks(dir).units), ['dir', 'name', 'path'])
+  })
+
+  it('the says group is the three sentences', () => {
+    assert.deepEqual(Object.keys(backupTasks(dir).says), ['unreadableRefusal', 'unreadableMessage', 'runConflict'])
   })
 })

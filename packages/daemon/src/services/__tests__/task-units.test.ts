@@ -483,7 +483,7 @@ describe('task units — the store binds kind and directory once (own.13 0a)', (
       const store = cloudTasks(dir)
       const writes = new MockExecutor()
       writes.addFixture({ command: SYSTEMCTL, result: ok('') })
-      await store.writeTaskUnits(writes, stored)
+      await store.put(writes, stored)
       // The bound is when the UNIT was created, carried in the marked JSON
       // (own.13 0b) and read from THIS dir's file — what is new here is that
       // the store, not the caller, supplies the directory.
@@ -548,7 +548,7 @@ describe('task units — own.13 0b: one list answer', () => {
     }
   })
 
-  it('the fail-open reader skips a mismatched unit with a warning naming both names', async () => {
+  it('the list names a mismatched unit unreadable and its skip line names both names', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'anas-list-'))
     const warnings: string[] = []
     const original = console.warn
@@ -558,7 +558,10 @@ describe('task units — own.13 0b: one list answer', () => {
       console.warn = (msg?: unknown) => {
         warnings.push(String(msg))
       }
-      assert.deepEqual((await cloudTasks(dir).readAllTasks()).map(t => t.name), ['good'])
+      const store = cloudTasks(dir)
+      const listed = await store.list()
+      store.warnSkippedUnits(listed.code === 'ok' ? listed.unreadable : [])
+      assert.deepEqual(listed.code === 'ok' ? listed.items.map(t => t.name) : [], ['good'])
     }
     finally {
       console.warn = original
@@ -571,7 +574,7 @@ describe('task units — own.13 0b: one list answer', () => {
     const dir = await mkdtemp(join(tmpdir(), 'anas-list-'))
     try {
       await writeFile(join(dir, 'anas-cloud-renamed.service'), renderServiceUnit(cloudSyncTask('original')), 'utf-8')
-      const read = await cloudTasks(dir).readTaskChecked('renamed')
+      const read = await cloudTasks(dir).get('renamed')
       assert.ok(read.state === 'unreadable')
       assert.equal(read.path, join(dir, 'anas-cloud-renamed.service'))
       assert.equal(read.reason, 'its unit file anas-cloud-renamed.service names the task \'original\', not \'renamed\'')
@@ -585,8 +588,8 @@ describe('task units — own.13 0b: one list answer', () => {
     const dir = await mkdtemp(join(tmpdir(), 'anas-list-'))
     try {
       await writeFile(join(dir, 'anas-cloud-renamed.service'), renderServiceUnit(cloudSyncTask('original')), 'utf-8')
-      const entry = await cloudTasks(dir).readUnitStoreEntry('renamed')
-      assert.ok(entry)
+      const entry = await cloudTasks(dir).entry('renamed')
+      assert.equal(entry.state, 'present')
       assert.match(entry.unit, /X-ANAS-Task=/)
       assert.match(entry.unit, /"name":"original"/)
     }
@@ -611,7 +614,7 @@ describe('task units — own.13 0b: a task\'s history survives an edit', () => {
       assert.deepEqual(before.calls[0].args, argv)
       // The edit rewrites the files (atomic rename: a NEW file birth) but must
       // keep the task's own birthday.
-      await cloudTasks(dir).writeTaskUnits(systemctlOk(), { ...cloudSyncTask(TASK), path: 'pve1/moved' })
+      await cloudTasks(dir).put(systemctlOk(), { ...cloudSyncTask(TASK), path: 'pve1/moved' })
       assert.equal(markedJson(await readFile(join(dir, SERVICE), 'utf-8')).createdAt, OLD)
       const after = boundedJournalMock(SERVICE, OLD_MS)
       await cloudTasks(dir).readRecentJournal(after, TASK)
@@ -634,7 +637,7 @@ describe('task units — own.13 0b: a task\'s history survives an edit', () => {
       assert.deepEqual(born.calls[0].args, argv)
       // The next save records the instant the unit was born — the history it
       // already had does not move.
-      await cloudTasks(dir).writeTaskUnits(systemctlOk(), cloudSyncTask(TASK))
+      await cloudTasks(dir).put(systemctlOk(), cloudSyncTask(TASK))
       const saved = markedJson(await readFile(join(dir, SERVICE), 'utf-8')).createdAt as string
       assert.equal(Math.floor(Date.parse(saved) / 1000), Math.floor(birth / 1000))
       const next = boundedJournalMock(SERVICE, Date.parse(saved))
@@ -663,7 +666,7 @@ describe('task units — own.13 0b: a task\'s history survives an edit', () => {
       assert.deepEqual(bounded.calls[0].args, argv, 'the read falls back to the file birth, not the future instant')
       // The next save records the birth it fell back to — a future field is
       // replaced, exactly as a missing or unparseable one is.
-      await cloudTasks(dir).writeTaskUnits(systemctlOk(), cloudSyncTask(TASK))
+      await cloudTasks(dir).put(systemctlOk(), cloudSyncTask(TASK))
       const saved = markedJson(await readFile(join(dir, SERVICE), 'utf-8')).createdAt as string
       assert.equal(Math.floor(Date.parse(saved) / 1000), Math.floor(birth / 1000))
     }
@@ -678,10 +681,10 @@ describe('task units — own.13 0b: a task\'s history survives an edit', () => {
       try {
         await writeFile(join(dir, SERVICE), renderServiceUnit(cloudSyncTask(TASK), OLD), 'utf-8')
         const store = cloudTasks(dir)
-        await store.removeTaskUnits(systemctlOk(), TASK)
+        await store.remove(systemctlOk(), TASK)
         assert.deepEqual(await readdir(dir), [])
         await new Promise(r => setTimeout(r, 10))
-        await store.writeTaskUnits(systemctlOk(), cloudSyncTask(TASK))
+        await store.put(systemctlOk(), cloudSyncTask(TASK))
         const ms = Date.parse(markedJson(await readFile(join(dir, SERVICE), 'utf-8')).createdAt as string)
         assert.ok(ms > OLD_MS)
         const argv = ['-u', SERVICE, '--since', `@${Math.floor(ms / 1000)}`, '-n', '200', '-o', 'short-iso', '--no-pager']
@@ -704,7 +707,7 @@ describe('task units — own.13 0b: a task\'s history survives an edit', () => {
       const failing = new MockExecutor()
       failing.addFixture({ command: SYSTEMCTL, args: ['daemon-reload'], result: { stdout: '', stderr: 'boom', exitCode: 1 } })
       failing.addFixture({ command: SYSTEMCTL, result: ok('') })
-      await assert.rejects(cloudTasks(dir).writeTaskUnits(failing, { ...cloudSyncTask(TASK), path: 'pve1/moved' }), /boom/)
+      await assert.rejects(cloudTasks(dir).put(failing, { ...cloudSyncTask(TASK), path: 'pve1/moved' }), /boom/)
       assert.equal(await readFile(join(dir, SERVICE), 'utf-8'), original)
     }
     finally {

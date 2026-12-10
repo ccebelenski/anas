@@ -1,7 +1,7 @@
 import type { DashboardWarning, SnapshotCadence, SnapshotFireShape, SnapshotSchedule, SnapshotScheduleDetail, SnapshotScheduleStatus } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import type { KeepsSiblings } from './snapshot-retention.js'
-import type { TaskUnitKind, TaskUnitList, TaskUnitUnreadableFacts } from './task-units.js'
+import type { TaskUnitEntry, TaskUnitKind, TaskUnitList, TaskUnitUnreadableFacts } from './task-units.js'
 import { SNAPSHOT_FIRE_DEFAULTS, SnapshotDayOfMonth, snapshotFireShapeIssues, SnapshotMonth, SnapshotSchedule as SnapshotScheduleSchema, TaskTimeOfDay, TaskWeekday } from '@anas/shared'
 import { scheduleKeeps } from './snapshot-retention.js'
 import { DISABLED_HISTORY_NOTE } from './systemd-status.js'
@@ -472,17 +472,14 @@ export type SnapshotScheduleStore = ReturnType<typeof snapshotSchedules>
 export function snapshotSchedules(dir: string) {
   const {
     list,
+    warnSkippedUnits,
     readAllTasks,
-    readTask,
-    readTaskChecked,
-    readUnitTexts,
-    readUnitTaskObject,
-    readUnitStoreEntry,
+    get,
+    entry,
     readRecentJournal,
-    writeTaskUnits,
-    removeTaskUnits,
-    unreadableTaskUnitRefusal,
-    unreadableTaskUnitMessage,
+    put,
+    remove,
+    says,
   } = taskStore<SnapshotSchedule>({
     kind: SNAPSHOT_UNIT_KIND,
     parse: parseServiceUnit,
@@ -501,22 +498,19 @@ export function snapshotSchedules(dir: string) {
     // schedule units it could not read from `unreadable` here, the same rows
     // the dashboard cards are built from (`readScheduleList`).
     list,
+    warnSkippedUnits,
     readAllTasks,
-    readTask,
-    readTaskChecked,
-    readUnitTexts,
-    readUnitTaskObject,
-    readUnitStoreEntry,
+    get,
+    entry,
     readRecentJournal,
-    writeTaskUnits,
-    removeTaskUnits,
-    unreadableTaskUnitRefusal,
-    unreadableTaskUnitMessage,
+    put,
+    remove,
+    says,
     readScheduleList,
     deriveStatus: (executor: CommandExecutor, schedule: SnapshotSchedule, siblings?: KeepsSiblings) =>
       deriveScheduleStatus(statusReads, executor, schedule, siblings),
     deriveDetail: (executor: CommandExecutor, schedule: SnapshotSchedule) =>
-      deriveScheduleDetail({ readScheduleList, readUnitTexts, readRecentJournal }, executor, schedule),
+      deriveScheduleDetail({ readScheduleList, entry, readRecentJournal }, executor, schedule),
     /**
      * Every schedule's status over a list answer the caller already read (the
      * list door reads the store ONCE for its own rows, own.13 fold), with the
@@ -651,7 +645,7 @@ export async function deriveScheduleStatus(
  */
 export interface SnapshotScheduleReads {
   readScheduleList: () => Promise<ScheduleListRead>
-  readUnitTexts: (id: string) => Promise<{ unit: string, timer: string }>
+  entry: (id: string) => Promise<TaskUnitEntry<SnapshotSchedule>>
   readRecentJournal: (executor: CommandExecutor, id: string) => Promise<string>
 }
 
@@ -675,7 +669,7 @@ export async function deriveScheduleDetail(
   const siblings = schedule.target.kind === 'ahr' ? await store.readScheduleList() : undefined
   const [{ status, lastRunExitCode }, units, journal] = await Promise.all([
     computeStatus(executor, schedule, () => journalRead, siblings),
-    store.readUnitTexts(schedule.id),
+    store.entry(schedule.id),
     journalRead,
   ])
   return {

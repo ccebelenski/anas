@@ -180,7 +180,7 @@ describe('cr.64b1 (A) / cr.64b1r — the job door\'s lock recompute: dominance, 
   const snapshotArgv = (op: string) => calls.filter(c => c.op === op && c.command === ZFS && c.args[0] === 'snapshot')
 
   async function schedule(id: string, target: SnapshotSchedule['target']): Promise<void> {
-    await snapshotSchedules(systemdDir).writeTaskUnits(QUIET, SnapshotSchedule.parse({
+    await snapshotSchedules(systemdDir).put(QUIET, SnapshotSchedule.parse({
       id,
       name: id,
       target,

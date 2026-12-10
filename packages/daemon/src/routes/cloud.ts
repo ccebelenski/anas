@@ -15,7 +15,7 @@ import type { JobQueue } from '../jobs/queue.js'
 import type { GuardPass, GuardReads, GuardSpec, ObjectView, Refusal } from '../safety/guard.js'
 import type { CloudTaskStore } from '../services/cloud-units.js'
 import type { RcloneConfigPaths, RcloneConfigRead } from '../services/rclone-config.js'
-import type { TaskUnitRead, UnitTaskObject } from '../services/task-units.js'
+import type { TaskUnitEntryTask, TaskUnitRead } from '../services/task-units.js'
 import { access, constants } from 'node:fs/promises'
 import {
   BACKUP_SKIPPED_OFF_WEEK,
@@ -55,7 +55,7 @@ import { carriesViewMarker, normalizeOAuthToken, OAUTH_TOKEN_ERROR, RCLONE, rclo
 import { testRemote } from '../services/rclone-probe.js'
 import { pathSourceClaims, unlockedSourcesLine } from '../services/source-claims.js'
 import { readSourceGuardFacts } from '../services/source-guard.js'
-import { activeRunDeleteRefusal, effectiveSchedule, runStateUnreadableRefusal, serviceUnitRevision, TaskUnitUnreadableError, unreadableUnitRows } from '../services/task-units.js'
+import { activeRunDeleteRefusal, effectiveSchedule, runStateUnreadableRefusal, taskEntryOrThrow, taskOrThrow, TaskUnitUnreadableError, unreadableUnitRows } from '../services/task-units.js'
 import { zodIssue } from '../validation.js'
 import { requireIdentity } from './identity.js'
 
@@ -1065,9 +1065,9 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
   // waits for the run and re-gates, and a create cannot race a delete or an
   // earlier create of the same name.
 
-  const cloudTaskView = (name: string): ObjectView<UnitTaskObject<CloudSyncTask>> => ({
+  const cloudTaskView = (name: string): ObjectView<TaskUnitEntryTask<CloudSyncTask>> => ({
     what: `Cloud sync task '${name}'`,
-    read: () => store.readUnitTaskObject(name),
+    read: async () => taskEntryOrThrow(await store.entry(name), r => store.says.unreadableMessage(name, r)),
     id: async o => ({ task: o.task.name }),
     notFound: () => ({ status: 404, code: 'NOT_FOUND', message: `Cloud sync task '${name}' not found` }),
     unbound: () => `Could not read cloud sync task '${name}' — refusing`,
@@ -1101,13 +1101,13 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
       operation: 'cloud.task.create',
       object: {
         what: `Cloud sync task '${name}'`,
-        read: async () => ({ existing: await store.readTaskChecked(name) }),
+        read: async () => ({ existing: await store.get(name) }),
         id: async () => ({ task: name }),
         unbound: () => `Could not read cloud sync tasks — refusing`,
       },
       gates: [async (o) => {
         if (o.existing.state === 'unreadable')
-          return store.unreadableTaskUnitRefusal(name, o.existing)
+          return store.says.unreadableRefusal(name, o.existing)
         return o.existing.state === 'task'
           ? { status: 409, code: 'CONFLICT', message: `Cloud sync task '${name}' already exists` }
           : null
@@ -1116,10 +1116,10 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
     }
   }
 
-  function cloudTaskUpdateSpec(name: string): GuardSpec<UnitTaskObject<CloudSyncTask>> {
+  function cloudTaskUpdateSpec(name: string): GuardSpec<TaskUnitEntryTask<CloudSyncTask>> {
     return {
       operation: 'cloud.task.update',
-      object: { ...cloudTaskView(name), revision: async o => serviceUnitRevision(o.unit) },
+      object: { ...cloudTaskView(name), revision: async o => o.revision },
       gates: [],
       locks: async () => [taskClaim('cloud', name, 'exclusive')],
     }
@@ -1138,7 +1138,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
       // read answers 503 naming the file, never a 404 saying it is not there.
       object: {
         what: `Cloud sync task '${name}'`,
-        read: () => store.readUnitStoreEntry(name),
+        read: () => store.entry(name).then(e => e.state === 'present' ? e : null),
         id: async () => ({ task: name }),
         notFound: () => ({ status: 404, code: 'NOT_FOUND', message: `Cloud sync task '${name}' not found` }),
         unbound: () => `Could not read cloud sync task '${name}' — refusing`,
@@ -1175,7 +1175,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
       'cloud.task.create',
       { ...identity, params: { task: task.name, remote: task.remote } },
       guarded(spec, pre, async () => {
-        await store.writeTaskUnits(executor, task)
+        await store.put(executor, task)
         return { created: task.name }
       }),
       { locks: pre.locks },
@@ -1220,7 +1220,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
         reply.code(400)
         return { error: { code: 'VALIDATION_ERROR', message: `Invalid preview request: name — ${zodIssue(nameParsed.error)}` } }
       }
-      const stored = await store.readTask(nameParsed.data)
+      const stored = taskOrThrow(await store.get(nameParsed.data), r => store.says.unreadableMessage(nameParsed.data, r))
       if (!stored) {
         reply.code(404)
         return { error: { code: 'NOT_FOUND', message: `Cloud sync task '${nameParsed.data}' not found` } }
@@ -1298,15 +1298,20 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
     if (name === null)
       return reply
 
-    const task = await store.readTask(name)
+    // The pair read ONCE: the task, the texts the detail shows and the
+    // revision, from the same read. An unreadable unit answers the 503 the old
+    // single read threw; absent answers 404.
+    const entry = await store.entry(name)
+    if (entry.unreadable)
+      throw new TaskUnitUnreadableError(store.says.unreadableMessage(name, entry.unreadable))
+    const task = entry.task
     if (!task) {
       reply.code(404)
       return { error: { code: 'NOT_FOUND', message: `Cloud sync task '${name}' not found` } }
     }
 
-    const [st, units, journal, view] = await Promise.all([
+    const [st, journal, view] = await Promise.all([
       store.deriveTaskStatus(executor, task),
-      store.readUnitTexts(name),
       store.readRecentJournal(executor, name),
       // The DERIVED consistency and what a snapshot will NOT contain, from the
       // same reads the run makes — on the source's REAL path (cr3 CLOUD-M4:
@@ -1331,8 +1336,8 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
       },
       ...(consistency ? { consistency } : {}),
       ...(nested.length ? { nested } : {}),
-      unit: units.unit,
-      timer: units.timer,
+      unit: entry.unit,
+      timer: entry.timer,
       ...(journal ? { journal } : {}),
       // A disabled task's run history is garbage-collected by systemd; say so
       // on the one screen with room for the sentence.
@@ -1392,7 +1397,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
       'cloud.task.update',
       { ...identity, params: { task: name, remote: task.remote } },
       guarded(spec, pre, async () => {
-        await store.writeTaskUnits(executor, task)
+        await store.put(executor, task)
         return { updated: name }
       }),
       { locks: pre.locks },
@@ -1424,7 +1429,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
       'cloud.task.remove',
       { ...identity, params: { task: name } },
       guarded(spec, pre, async () => {
-        await store.removeTaskUnits(executor, name)
+        await store.remove(executor, name)
         return { removed: name }
       }),
       { locks: pre.locks },
@@ -1468,13 +1473,13 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
     // still answers 404; a unit that is present and cannot be read, does not
     // parse or names another task answers the edit door's 503 naming the file
     // (TaskUnitUnreadableError), so a task ANAS cannot read never starts.
-    const read = await store.readTaskChecked(name)
+    const read = await store.get(name)
     if (read.state === 'absent') {
       reply.code(404)
       return { error: { code: 'NOT_FOUND', message: `Cloud sync task '${name}' not found` } }
     }
     if (read.state === 'unreadable')
-      throw new TaskUnitUnreadableError(store.unreadableTaskUnitMessage(name, read))
+      throw new TaskUnitUnreadableError(store.says.unreadableMessage(name, read))
 
     // rclone.3 human-pass finding 1: a run already in flight refuses the door
     // with the run named — the supervising job a second click would submit
@@ -1489,7 +1494,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
         return {
           error: {
             code: 'CONFLICT',
-            message: store.runningRunConflictMessage(name, run, store.runningDirectJobProgress(jobQueue, name)),
+            message: store.says.runConflict(name, run, store.runningDirectJobFields(jobQueue, name).runningProgress ?? null),
           },
         }
       }
@@ -1507,7 +1512,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
     // body reads it again and — cr.56 (review M2) — recomputes the claims from
     // ITS read and refuses STATE_CHANGED when it needs one the job does not
     // hold (the source edited onto another filesystem while the run waited).
-    const sourceTask = direct ? await store.readTask(name) : null
+    const sourceTask = direct ? taskOrThrow(await store.get(name), r => store.says.unreadableMessage(name, r)) : null
     const source = sourceTask
       ? await pathSourceClaims(executor, [sourceTask.source], readAhrTopology, mdadmConfPath)
       : { claims: [], unlocked: [], unread: [], resolved: new Map() }
@@ -1538,7 +1543,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
         // pre-flight boundary, not after it — the guard, the transient
         // snapshot and the exec each get one (the service takes them through
         // `checkCancel`; `assertRunNotCancelled` is the one shared check).
-        const task = await store.readTask(name)
+        const task = taskOrThrow(await store.get(name), r => store.says.unreadableMessage(name, r))
         if (!task)
           throw new Error(`Cloud sync task '${name}' not found`)
 
@@ -1655,7 +1660,7 @@ export async function cloudRoutes(server: FastifyInstance, opts: CloudRouteOptio
     void store.clearCancelledRunFailedState(executor, name)
       .then((reset) => {
         if (reset)
-          server.log.info(`cloud sync task '${name}': ${store.serviceUnitName(name)} left systemd's failed list after its cancelled run`)
+          server.log.info(`cloud sync task '${name}': ${store.units.name(name)} left systemd's failed list after its cancelled run`)
       })
       .catch(() => undefined)
     return null

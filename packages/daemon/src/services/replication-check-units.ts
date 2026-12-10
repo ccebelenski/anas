@@ -92,7 +92,7 @@ async function syncDriftCheckUnitsNow(executor: CommandExecutor, store: Replicat
   // longer hand a directory that agrees with a different store only by
   // convention. The server passes its store from the task routes; the
   // daemon-start sync (index.ts) builds one on the unit directory.
-  const dir = store.unitDir
+  const dir = store.units.dir
   const list = await store.list()
   const tasks = list.code === 'ok' ? list.items : []
   const complete = listIsComplete(list)

@@ -20,6 +20,7 @@ import {
   validateSchedule,
 } from '../backup-units.js'
 import {
+  buildTaskWarnings,
   classifyTrigger,
   deriveTaskRunResult as deriveRunResult,
   deriveTriggerSource,
@@ -411,17 +412,17 @@ describe('backup units — CRUD lifecycle (temp dir + mocked systemctl)', () => 
 
   it('writeTaskUnits writes both files, reloads, enables the timer', async () => {
     const task = makeTask({ enabled: true })
-    await units.writeTaskUnits(mock, task)
+    await units.put(mock, task)
     const files = (await readdir(dir)).sort()
-    assert.deepEqual(files, [store.serviceUnitName(task.name), timerUnitName(BACKUP_UNIT_KIND, task.name)].sort())
-    assert.deepEqual(parseServiceUnit(await readFile(join(dir, store.serviceUnitName(task.name)), 'utf-8')), task)
+    assert.deepEqual(files, [store.units.name(task.name), timerUnitName(BACKUP_UNIT_KIND, task.name)].sort())
+    assert.deepEqual(parseServiceUnit(await readFile(join(dir, store.units.name(task.name)), 'utf-8')), task)
     const cmds = mock.calls.map(c => c.args.join(' '))
     assert.ok(cmds.includes('daemon-reload'))
     assert.ok(cmds.includes(`enable --now ${timerUnitName(BACKUP_UNIT_KIND, task.name)}`))
   })
 
   it('writeTaskUnits with enabled=false disables the timer', async () => {
-    await units.writeTaskUnits(mock, makeTask({ enabled: false }))
+    await units.put(mock, makeTask({ enabled: false }))
     const cmds = mock.calls.map(c => c.args.join(' '))
     assert.ok(cmds.includes(`disable --now ${timerUnitName(BACKUP_UNIT_KIND, 'nightly-etc')}`))
     assert.ok(!cmds.some(c => c.startsWith('enable ')))
@@ -431,28 +432,28 @@ describe('backup units — CRUD lifecycle (temp dir + mocked systemctl)', () => 
     // SCHEDULES-GT-17/18: the stamp and the failed-state ghost go with the
     // units, so a re-created task cannot inherit a stale last-trigger.
     await withStampDir(async (stampDir) => {
-      await units.writeTaskUnits(mock, makeTask())
+      await units.put(mock, makeTask())
       await writeFile(join(stampDir, `stamp-${timerUnitName(BACKUP_UNIT_KIND, 'nightly-etc')}`), '')
       await writeFile(join(stampDir, 'stamp-anas-backup-untouched.timer'), '')
       await writeFile(join(dir, 'keep.txt'), 'x')
-      await units.removeTaskUnits(mock, 'nightly-etc')
+      await units.remove(mock, 'nightly-etc')
       assert.deepEqual(await readdir(dir), ['keep.txt'])
       assert.deepEqual(await readdir(stampDir), ['stamp-anas-backup-untouched.timer'])
       const cmds = mock.calls.map(c => c.args.join(' '))
       // ONE unit per reset-failed call (review R2) — service, then timer.
-      assert.ok(cmds.includes(`reset-failed ${store.serviceUnitName('nightly-etc')}`))
+      assert.ok(cmds.includes(`reset-failed ${store.units.name('nightly-etc')}`))
       assert.ok(cmds.includes(`reset-failed ${timerUnitName(BACKUP_UNIT_KIND, 'nightly-etc')}`))
       assert.ok(cmds.includes(`disable --now ${timerUnitName(BACKUP_UNIT_KIND, 'nightly-etc')}`))
       assert.ok(cmds.includes('daemon-reload'))
     })
   })
 
-  it('readAllTasks parses valid units and skips invalid ones (fail-open)', async () => {
-    await units.writeTaskUnits(mock, makeTask({ name: 'one' }))
-    await units.writeTaskUnits(mock, makeTask({ name: 'two' }))
-    await writeFile(join(dir, store.serviceUnitName('broken')), '[Unit]\nDescription=broken\n')
-    const names = (await units.readAllTasks()).map(t => t.name).sort()
-    assert.deepEqual(names, ['one', 'two'])
+  it('the list parses valid units and leaves invalid ones out of items', async () => {
+    await units.put(mock, makeTask({ name: 'one' }))
+    await units.put(mock, makeTask({ name: 'two' }))
+    await writeFile(join(dir, store.units.name('broken')), '[Unit]\nDescription=broken\n')
+    const listed = await units.list()
+    assert.deepEqual(listed.code === 'ok' ? listed.items.map(t => t.name).sort() : [], ['one', 'two'])
   })
 
   // cr.51r (review possible 1): backup had NO writer-side refusal — the cr.51
@@ -463,7 +464,7 @@ describe('backup units — CRUD lifecycle (temp dir + mocked systemctl)', () => 
     const evil = makeTask({ name: 'x\n[Service]\nExecStartPre=/bin/touch /root/pwned' })
     assert.throws(() => renderServiceUnit(evil), /control characters/)
     assert.throws(() => renderTimerUnit(evil), /control characters/)
-    await assert.rejects(() => units.writeTaskUnits(mock, evil), /control characters/)
+    await assert.rejects(() => units.put(mock, evil), /control characters/)
     assert.deepEqual(await readdir(dir), [])
     // Not one systemctl call either — the refusal precedes every side effect.
     assert.deepEqual(mock.calls, [])
@@ -476,7 +477,7 @@ describe('backup units — CRUD lifecycle (temp dir + mocked systemctl)', () => 
     const evil = makeTask({ schedule: 'daily\n[Install]\nWantedBy=multi-user.target' })
     assert.doesNotThrow(() => renderServiceUnit(evil))
     assert.throws(() => renderTimerUnit(evil), /control characters/)
-    await assert.rejects(() => units.writeTaskUnits(mock, evil), /control characters/)
+    await assert.rejects(() => units.put(mock, evil), /control characters/)
     assert.deepEqual(await readdir(dir), [])
     assert.deepEqual(mock.calls, [])
   })
@@ -496,7 +497,7 @@ describe('backup units — LOCAL-ONLY status derivation', () => {
     const mock = new MockExecutor()
     mock.addFixture({
       command: SYSTEMCTL,
-      args: ['show', store.serviceUnitName('nightly-etc'), '-p', 'ActiveState,Result,ExecMainStatus,ExecMainExitTimestamp,InactiveEnterTimestamp'],
+      args: ['show', store.units.name('nightly-etc'), '-p', 'ActiveState,Result,ExecMainStatus,ExecMainExitTimestamp,InactiveEnterTimestamp'],
       result: { stdout: `ActiveState=${opts.active ?? 'inactive'}\nResult=${opts.result ?? 'success'}\nExecMainStatus=0\nExecMainExitTimestamp=${opts.exitTs ?? ''}\nInactiveEnterTimestamp=\n`, stderr: '', exitCode: 0 },
     })
     mock.addFixture({
@@ -631,7 +632,7 @@ describe('backup units — a DISABLED task has no run history to report (F9)', (
     const mock = new MockExecutor()
     mock.addFixture({
       command: SYSTEMCTL,
-      args: ['show', store.serviceUnitName('nightly-etc'), '-p', 'ActiveState,Result,ExecMainStatus,ExecMainExitTimestamp,InactiveEnterTimestamp'],
+      args: ['show', store.units.name('nightly-etc'), '-p', 'ActiveState,Result,ExecMainStatus,ExecMainExitTimestamp,InactiveEnterTimestamp'],
       result: { stdout: 'ActiveState=inactive\nResult=success\nExecMainStatus=0\nExecMainExitTimestamp=\nInactiveEnterTimestamp=\n', stderr: '', exitCode: 0 },
     })
     mock.addFixture({
@@ -672,7 +673,7 @@ function journalMock(journal: string): MockExecutor {
   const mock = new MockExecutor()
   mock.addFixture({
     command: JOURNALCTL,
-    args: ['-u', store.serviceUnitName('nightly-etc'), '-n', '200', '-o', 'short-iso', '--no-pager'],
+    args: ['-u', store.units.name('nightly-etc'), '-n', '200', '-o', 'short-iso', '--no-pager'],
     result: { stdout: journal, stderr: '', exitCode: 0 },
   })
   return mock
@@ -704,7 +705,7 @@ describe('backup cadence at run time — skip status, trigger, last success', ()
     const mock = new MockExecutor()
     const stamp = 'Tue 2026-08-18 02:00:00 UTC'
     mock.addFixture({ command: SYSTEMCTL, args: ['show', timerUnitName(BACKUP_UNIT_KIND, 'nightly-etc'), '-p', 'LastTriggerUSec'], result: { stdout: `LastTriggerUSec=${stamp}\n`, stderr: '', exitCode: 0 } })
-    mock.addFixture({ command: SYSTEMCTL, args: ['show', store.serviceUnitName('nightly-etc'), '-p', 'InactiveExitTimestamp'], result: { stdout: `InactiveExitTimestamp=${stamp}\n`, stderr: '', exitCode: 0 } })
+    mock.addFixture({ command: SYSTEMCTL, args: ['show', store.units.name('nightly-etc'), '-p', 'InactiveExitTimestamp'], result: { stdout: `InactiveExitTimestamp=${stamp}\n`, stderr: '', exitCode: 0 } })
     assert.equal(await deriveTriggerSource(BACKUP_UNIT_KIND, mock, 'nightly-etc'), 'scheduled')
     assert.equal(await deriveTriggerSource(BACKUP_UNIT_KIND, new MockExecutor(), 'nightly-etc'), 'manual')
   })
@@ -724,7 +725,7 @@ describe('backup cadence at run time — skip status, trigger, last success', ()
     const mock = journalMock(successJournal('2026-08-04T02:00:07+0000'))
     const stamp = 'Tue 2026-08-18 02:00:00 UTC'
     mock.addFixture({ command: SYSTEMCTL, args: ['show', timerUnitName(BACKUP_UNIT_KIND, 'nightly-etc'), '-p', 'LastTriggerUSec'], result: { stdout: `LastTriggerUSec=${stamp}\n`, stderr: '', exitCode: 0 } })
-    mock.addFixture({ command: SYSTEMCTL, args: ['show', store.serviceUnitName('nightly-etc'), '-p', 'InactiveExitTimestamp'], result: { stdout: `InactiveExitTimestamp=${stamp}\n`, stderr: '', exitCode: 0 } })
+    mock.addFixture({ command: SYSTEMCTL, args: ['show', store.units.name('nightly-etc'), '-p', 'InactiveExitTimestamp'], result: { stdout: `InactiveExitTimestamp=${stamp}\n`, stderr: '', exitCode: 0 } })
     const task = makeTask({ schedule: 'Tue 02:00', cadence: BIWEEKLY })
     const d = await store.gateRun(mock, task, new Date(2026, 7, 18, 2, 0)) // ISO week 34 (even)
     assert.equal(d.run, true)
@@ -736,7 +737,7 @@ describe('backup cadence at run time — skip status, trigger, last success', ()
     const mock = journalMock(successJournal('2026-08-18T02:00:07+0000'))
     const stamp = 'Tue 2026-08-25 02:00:00 UTC'
     mock.addFixture({ command: SYSTEMCTL, args: ['show', timerUnitName(BACKUP_UNIT_KIND, 'nightly-etc'), '-p', 'LastTriggerUSec'], result: { stdout: `LastTriggerUSec=${stamp}\n`, stderr: '', exitCode: 0 } })
-    mock.addFixture({ command: SYSTEMCTL, args: ['show', store.serviceUnitName('nightly-etc'), '-p', 'InactiveExitTimestamp'], result: { stdout: `InactiveExitTimestamp=${stamp}\n`, stderr: '', exitCode: 0 } })
+    mock.addFixture({ command: SYSTEMCTL, args: ['show', store.units.name('nightly-etc'), '-p', 'InactiveExitTimestamp'], result: { stdout: `InactiveExitTimestamp=${stamp}\n`, stderr: '', exitCode: 0 } })
     const task = makeTask({ schedule: 'Tue 02:00', cadence: BIWEEKLY })
     const d = await store.gateRun(mock, task, new Date(2026, 7, 25, 2, 0)) // ISO week 35 (odd)
     assert.equal(d.run, false)
@@ -759,7 +760,7 @@ describe('backup cadence — overdue measured against the cadence, not the timer
     const mock = journalMock(journal)
     mock.addFixture({
       command: SYSTEMCTL,
-      args: ['show', store.serviceUnitName('nightly-etc'), '-p', 'ActiveState,Result,ExecMainStatus,ExecMainExitTimestamp,InactiveEnterTimestamp'],
+      args: ['show', store.units.name('nightly-etc'), '-p', 'ActiveState,Result,ExecMainStatus,ExecMainExitTimestamp,InactiveEnterTimestamp'],
       result: { stdout: `ActiveState=inactive\nResult=success\nExecMainStatus=${BACKUP_SKIP_EXIT_CODE}\nExecMainExitTimestamp=Sun 2026-07-19 02:00:12 UTC\nInactiveEnterTimestamp=\n`, stderr: '', exitCode: 0 },
     })
     mock.addFixture({
@@ -802,7 +803,7 @@ describe('backup units — journald + dashboard warnings', () => {
     const mock = new MockExecutor()
     mock.addFixture({
       command: JOURNALCTL,
-      args: ['-u', store.serviceUnitName('nightly-etc'), '-n', '200', '-o', 'short-iso', '--no-pager'],
+      args: ['-u', store.units.name('nightly-etc'), '-n', '200', '-o', 'short-iso', '--no-pager'],
       result: { stdout: '2026-07-19T02:00:00 anas-pve backup-task[1]: {"task":"nightly-etc"}\n', stderr: '', exitCode: 0 },
     })
     assert.match(await store.readRecentJournal(mock, 'nightly-etc'), /nightly-etc/)
@@ -812,7 +813,7 @@ describe('backup units — journald + dashboard warnings', () => {
   })
 
   it('buildBackupWarnings: failures + silently-overdue only; disabled never warns', () => {
-    const warnings = store.buildWarnings([
+    const warnings = buildTaskWarnings(BACKUP_UNIT_KIND, [
       { name: 'ok', enabled: true, lastRunResult: 'success', overdue: false },
       { name: 'failing', enabled: true, lastRunResult: 'failure', overdue: false },
       { name: 'overdue', enabled: true, lastRunResult: 'success', overdue: true },
@@ -829,7 +830,7 @@ describe('backup units — journald + dashboard warnings', () => {
     try {
       const mock = new MockExecutor()
       mock.addFixture({ command: SYSTEMCTL, result: { stdout: '', stderr: '', exitCode: 0 } })
-      await backupTasks(dir).writeTaskUnits(mock, makeTask({ name: 'a' }))
+      await backupTasks(dir).put(mock, makeTask({ name: 'a' }))
       // Default systemctl show fixture returns empty → unknown result, no next
       // elapse → no warnings. Just prove it reads the store without throwing.
       const warnings = await backupTasks(dir).collectWarnings(mock)

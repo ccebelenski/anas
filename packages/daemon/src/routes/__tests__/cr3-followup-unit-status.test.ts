@@ -60,8 +60,8 @@ async function store(): Promise<{ root: string, dir: string }> {
   await mkdir(dir, { recursive: true })
   const writer = new MockExecutor()
   writer.addFixture({ command: SYSTEMCTL, result: OK })
-  await snapshotSchedules(dir).writeTaskUnits(writer, SCHEDULE)
-  await replicationTasks(dir).writeTaskUnits(writer, TASK)
+  await snapshotSchedules(dir).put(writer, SCHEDULE)
+  await replicationTasks(dir).put(writer, TASK)
   return { root, dir }
 }
 
@@ -107,7 +107,7 @@ describe('cr3.followup — a unit status systemd could not answer is never "all 
       const failing = { ...SCHEDULE, id: 'hourly-tank', name: 'Hourly tank' } as SnapshotSchedule
       const writer = new MockExecutor()
       writer.addFixture({ command: SYSTEMCTL, result: OK })
-      await snapshotSchedules(dir).writeTaskUnits(writer, failing)
+      await snapshotSchedules(dir).put(writer, failing)
       const mock = new MockExecutor()
       mock.addFixture({ command: SYSTEMCTL, argsMatch: a => a[0] === 'show' && a[1] === 'anas-snap-hourly-tank.service', result: BUS_DOWN })
       mock.addFixture({ command: SYSTEMCTL, argsMatch: a => a[0] === 'show' && a[1] === 'anas-snap-nightly-tank-media.service', result: { stdout: 'ActiveState=failed\nResult=exit-code\nExecMainStatus=1\n', stderr: '', exitCode: 0 } })

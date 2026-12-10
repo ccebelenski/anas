@@ -297,10 +297,10 @@ describe('snapshot schedule units — CRUD lifecycle (temp dir + mocked systemct
 
   it('store.writeTaskUnits writes both files, reloads, enables the timer', async () => {
     const schedule = makeSchedule({ enabled: true })
-    await snapshotSchedules(dir).writeTaskUnits(mock, schedule)
+    await snapshotSchedules(dir).put(mock, schedule)
     const files = (await readdir(dir)).sort()
     assert.deepEqual(files, [serviceUnitName(schedule.id), timerUnitName(schedule.id)].sort())
-    assert.deepEqual(await snapshotSchedules(dir).readTask(schedule.id), schedule)
+    assert.deepEqual(await snapshotSchedules(dir).get(schedule.id), { state: 'task', task: schedule })
     const cmds = mock.calls.map(c => c.args.join(' '))
     assert.ok(cmds.includes('daemon-reload'))
     assert.ok(cmds.includes(`enable --now ${timerUnitName(schedule.id)}`))
@@ -312,7 +312,7 @@ describe('snapshot schedule units — CRUD lifecycle (temp dir + mocked systemct
   // elapse, while a RESTART would fire a past-due time at once. Pinned on argv.
   it('snaptime.1: an edit of `time` on an enabled schedule reloads and enables — never restarts or stops', async () => {
     const edited = makeSchedule({ cadence: 'daily', time: '01:30' })
-    await snapshotSchedules(dir).writeTaskUnits(mock, edited)
+    await snapshotSchedules(dir).put(mock, edited)
     assert.deepEqual(mock.calls.map(c => c.args.join(' ')), [
       'daemon-reload',
       `enable --now ${timerUnitName(edited.id)}`,
@@ -322,7 +322,7 @@ describe('snapshot schedule units — CRUD lifecycle (temp dir + mocked systemct
   })
 
   it('store.writeTaskUnits with enabled=false disables the timer', async () => {
-    await snapshotSchedules(dir).writeTaskUnits(mock, makeSchedule({ enabled: false }))
+    await snapshotSchedules(dir).put(mock, makeSchedule({ enabled: false }))
     const cmds = mock.calls.map(c => c.args.join(' '))
     assert.ok(cmds.includes(`disable --now ${timerUnitName('nightly-tank-media')}`))
     assert.ok(!cmds.some(c => c.startsWith('enable ')))
@@ -334,13 +334,13 @@ describe('snapshot schedule units — CRUD lifecycle (temp dir + mocked systemct
     // and the failed-state ghost go down with the units, exactly like the task
     // stores' removal.
     await withStampDir(async (stampDir) => {
-      await snapshotSchedules(dir).writeTaskUnits(mock, makeSchedule())
+      await snapshotSchedules(dir).put(mock, makeSchedule())
       await writeFile(join(stampDir, `stamp-${timerUnitName('nightly-tank-media')}`), '')
       // Another schedule's stamp — one removal must not reach past its own id.
       await writeFile(join(stampDir, 'stamp-anas-snap-other.timer'), '')
       await writeFile(join(dir, 'keep.txt'), 'x')
-      assert.equal((await snapshotSchedules(dir).readTaskChecked('nightly-tank-media')).state, 'task')
-      await snapshotSchedules(dir).removeTaskUnits(mock, 'nightly-tank-media')
+      assert.equal((await snapshotSchedules(dir).get('nightly-tank-media')).state, 'task')
+      await snapshotSchedules(dir).remove(mock, 'nightly-tank-media')
       assert.deepEqual(await readdir(dir), ['keep.txt'])
       assert.deepEqual(await readdir(stampDir), ['stamp-anas-snap-other.timer'])
       const cmds = mock.calls.map(c => c.args.join(' '))
@@ -349,7 +349,7 @@ describe('snapshot schedule units — CRUD lifecycle (temp dir + mocked systemct
       assert.ok(cmds.includes(`reset-failed ${serviceUnitName('nightly-tank-media')}`))
       assert.ok(cmds.includes(`reset-failed ${timerUnitName('nightly-tank-media')}`))
       assert.ok(cmds.includes('daemon-reload'))
-      assert.deepEqual(await snapshotSchedules(dir).readTaskChecked('nightly-tank-media'), { state: 'absent' })
+      assert.deepEqual(await snapshotSchedules(dir).get('nightly-tank-media'), { state: 'absent' })
     })
   })
 
@@ -360,7 +360,7 @@ describe('snapshot schedule units — CRUD lifecycle (temp dir + mocked systemct
   it('store.removeTaskUnits FAILS and names the file when a directory stands at the service path', async () => {
     await withStampDir(async () => {
       const store = snapshotSchedules(dir)
-      await store.writeTaskUnits(mock, makeSchedule())
+      await store.put(mock, makeSchedule())
       const servicePath = join(dir, serviceUnitName('nightly-tank-media'))
       await rm(servicePath)
       await mkdir(servicePath)
@@ -368,7 +368,7 @@ describe('snapshot schedule units — CRUD lifecycle (temp dir + mocked systemct
       exec.addFixture({ command: SYSTEMCTL, result: { stdout: '', stderr: '', exitCode: 0 } })
 
       await assert.rejects(
-        store.removeTaskUnits(exec, 'nightly-tank-media'),
+        store.remove(exec, 'nightly-tank-media'),
         /ANAS could not remove .*anas-snap-nightly-tank-media\.service \(EISDIR\)\. Remove it by hand to finish deleting the schedule\./,
       )
       assert.equal((await stat(servicePath)).isDirectory(), true, 'the directory is still there')
@@ -388,7 +388,7 @@ describe('snapshot schedule units — CRUD lifecycle (temp dir + mocked systemct
     const evil = makeSchedule({ name: 'x\n[Service]\nExecStartPre=/bin/touch /root/pwned' })
     assert.throws(() => renderServiceUnit(evil), /control characters/)
     assert.throws(() => renderTimerUnit(evil), /control characters/)
-    await assert.rejects(() => snapshotSchedules(dir).writeTaskUnits(mock, evil), /control characters/)
+    await assert.rejects(() => snapshotSchedules(dir).put(mock, evil), /control characters/)
     assert.deepEqual(await readdir(dir), [])
     // Not one systemctl call either — the refusal precedes every side effect.
     assert.deepEqual(mock.calls, [])
@@ -411,17 +411,18 @@ describe('snapshot schedule units — CRUD lifecycle (temp dir + mocked systemct
     const evil = makeSchedule({ cadence: 'bogus' as SnapshotCadence })
     assert.doesNotThrow(() => renderServiceUnit(evil))
     assert.throws(() => renderTimerUnit(evil), /Unknown snapshot cadence/)
-    await assert.rejects(() => snapshotSchedules(dir).writeTaskUnits(mock, evil), /Unknown snapshot cadence/)
+    await assert.rejects(() => snapshotSchedules(dir).put(mock, evil), /Unknown snapshot cadence/)
     assert.deepEqual(await readdir(dir), [])
     assert.deepEqual(mock.calls, [])
   })
 
-  it('store.readAllTasks parses valid units and skips invalid ones (fail-open)', async () => {
-    await snapshotSchedules(dir).writeTaskUnits(mock, makeSchedule({ id: 'one' }))
-    await snapshotSchedules(dir).writeTaskUnits(mock, makeSchedule({ id: 'two' }))
+  it('store.list parses valid units and leaves invalid ones out of items', async () => {
+    await snapshotSchedules(dir).put(mock, makeSchedule({ id: 'one' }))
+    await snapshotSchedules(dir).put(mock, makeSchedule({ id: 'two' }))
     await writeFile(join(dir, serviceUnitName('broken')), '[Unit]\nDescription=broken\n')
-    const ids = (await snapshotSchedules(dir).readAllTasks()).map(s => s.id).sort()
-    assert.deepEqual(ids, ['one', 'two'])
+    const listed = await snapshotSchedules(dir).list()
+    assert.deepEqual(listed.code === 'ok' ? listed.items.map(s => s.id).sort() : [], ['one', 'two'])
+    assert.deepEqual((await snapshotSchedules(dir).readAllTasks()).map(s => s.id).sort(), ['one', 'two'])
   })
 
   it('store.readAllTasks on a missing dir yields [] (fail-open)', async () => {
@@ -429,7 +430,7 @@ describe('snapshot schedule units — CRUD lifecycle (temp dir + mocked systemct
   })
 
   it('store.readScheduleList says whether the list is COMPLETE (snapprune.1 review)', async () => {
-    await snapshotSchedules(dir).writeTaskUnits(mock, makeSchedule({ id: 'one' }))
+    await snapshotSchedules(dir).put(mock, makeSchedule({ id: 'one' }))
     const whole = await snapshotSchedules(dir).readScheduleList()
     assert.equal(whole.complete, true)
     assert.deepEqual(whole.schedules.map(s => s.id), ['one'])
@@ -448,7 +449,7 @@ describe('snapshot schedule units — CRUD lifecycle (temp dir + mocked systemct
   // INVISIBLE: the list 404'd it, only a stderr line said so, and its timer
   // kept firing ExecStartPre as root. It must now be collected and named.
   it('cr.51r: the poisoned unit from the C1 proof is surfaced, not silently skipped', async () => {
-    await snapshotSchedules(dir).writeTaskUnits(mock, makeSchedule({ id: 'one' }))
+    await snapshotSchedules(dir).put(mock, makeSchedule({ id: 'one' }))
     const evil = makeSchedule({ id: 'evil', name: 'x\n[Service]\nExecStartPre=/bin/touch /root/pwned' })
     // Byte-for-byte what the vulnerable build's renderServiceUnit produced
     // (the cr.51 review probe, cr51-probe.test.ts Q2-migration): the raw
@@ -497,21 +498,21 @@ describe('snapshot schedule units — CRUD lifecycle (temp dir + mocked systemct
   // single read must say the same words over the same states, so a door that
   // maps the store's precision back to today's answer still has a sentence.
   it('the single read names absent, no-marker, invalid JSON and an id mismatch with the list\'s sentences', async () => {
-    await snapshotSchedules(dir).writeTaskUnits(mock, makeSchedule({ id: 'one' }))
+    await snapshotSchedules(dir).put(mock, makeSchedule({ id: 'one' }))
     const store = snapshotSchedules(dir)
-    const ok = await store.readTaskChecked('one')
+    const ok = await store.get('one')
     assert.equal(ok.state, 'task')
-    assert.deepEqual(await store.readTaskChecked('missing'), { state: 'absent' })
+    assert.deepEqual(await store.get('missing'), { state: 'absent' })
     await writeFile(join(dir, serviceUnitName('nomarker')), '[Unit]\nDescription=broken\n')
-    const nomarker = await store.readTaskChecked('nomarker')
+    const nomarker = await store.get('nomarker')
     assert.equal(nomarker.state, 'unreadable')
     assert.equal(nomarker.reason, 'no X-ANAS-Schedule marker')
     await writeFile(join(dir, serviceUnitName('invalid')), '# X-ANAS-Schedule={not json\n')
-    const invalid = await store.readTaskChecked('invalid')
+    const invalid = await store.get('invalid')
     assert.equal(invalid.state, 'unreadable')
     assert.equal(invalid.reason, 'its X-ANAS-Schedule JSON does not parse or validate')
     await writeFile(join(dir, serviceUnitName('mismatch')), `# X-ANAS-Schedule=${JSON.stringify(makeSchedule({ id: 'other' }))}\n`)
-    const mismatch = await store.readTaskChecked('mismatch')
+    const mismatch = await store.get('mismatch')
     assert.equal(mismatch.state, 'unreadable')
     assert.equal(mismatch.reason, 'its X-ANAS-Schedule id \'other\' does not match the file name')
   })
@@ -595,7 +596,7 @@ describe('snapshot schedule units — the created instant (own.13 2b)', () => {
   it('an edit keeps the created instant, so the detail\'s journal --since does not move', async () => {
     const store = snapshotSchedules(dir)
     const schedule = makeSchedule({ id: 'kept' })
-    await store.writeTaskUnits(mock, schedule)
+    await store.put(mock, schedule)
     const created = await markedCreatedAt('kept')
     assert.ok(created, 'the first write stores the created instant')
     assert.ok(!Number.isNaN(Date.parse(created)))
@@ -610,7 +611,7 @@ describe('snapshot schedule units — the created instant (own.13 2b)', () => {
     const editMock = new MockExecutor()
     editMock.addFixture({ command: SYSTEMCTL, result: { stdout: '', stderr: '', exitCode: 0 } })
     const edited = { ...schedule, name: 'Kept, now edited' }
-    await store.writeTaskUnits(editMock, edited)
+    await store.put(editMock, edited)
     assert.equal(await markedCreatedAt('kept'), created, 'the edit keeps the created instant')
 
     const after = detailMock()
@@ -636,7 +637,7 @@ describe('snapshot schedule units — the created instant (own.13 2b)', () => {
 
     const writeMock = new MockExecutor()
     writeMock.addFixture({ command: SYSTEMCTL, result: { stdout: '', stderr: '', exitCode: 0 } })
-    await store.writeTaskUnits(writeMock, schedule)
+    await store.put(writeMock, schedule)
 
     const created = await markedCreatedAt('legacy')
     assert.ok(created, 'the next save stores the created instant')
@@ -653,11 +654,11 @@ describe('snapshot schedule units — the created instant (own.13 2b)', () => {
   it('an edit keeps the LIST\'s journal bound equal to the DETAIL\'s', async () => {
     const store = snapshotSchedules(dir)
     const schedule = makeSchedule({ id: 'listed' })
-    await store.writeTaskUnits(mock, schedule)
+    await store.put(mock, schedule)
     const created = await markedCreatedAt('listed')
     assert.ok(created, 'the first write stores the created instant')
     const edited = { ...schedule, name: 'Listed, edited' }
-    await store.writeTaskUnits(mock, edited)
+    await store.put(mock, edited)
 
     const listExec = anyJournalMock()
     const listed = await store.list()
@@ -677,13 +678,13 @@ describe('snapshot schedule units — the created instant (own.13 2b)', () => {
   it('a deleted and re-created schedule bounds the LIST at its new created instant', async () => {
     const store = snapshotSchedules(dir)
     const schedule = makeSchedule({ id: 'again' })
-    await store.writeTaskUnits(mock, schedule)
+    await store.put(mock, schedule)
     const first = await markedCreatedAt('again')
     assert.ok(first)
     await rm(join(dir, serviceUnitName('again')))
     await rm(join(dir, timerUnitName('again')))
     await new Promise(resolve => setTimeout(resolve, 1100))
-    await store.writeTaskUnits(mock, schedule)
+    await store.put(mock, schedule)
     const created = await markedCreatedAt('again')
     assert.ok(created)
     assert.notEqual(Math.floor(Date.parse(created) / 1000), Math.floor(Date.parse(first) / 1000), 'a later second')

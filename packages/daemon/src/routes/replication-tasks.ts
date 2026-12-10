@@ -4,7 +4,7 @@ import type { JobQueue } from '../jobs/queue.js'
 import type { GuardSpec, ObjectView, Refusal } from '../safety/guard.js'
 import type { PoolExistence, Transport } from '../services/replication-transport.js'
 import type { ReplicationTaskStore } from '../services/replication-units.js'
-import type { TaskUnitRead, UnitTaskObject } from '../services/task-units.js'
+import type { TaskUnitEntryTask, TaskUnitRead } from '../services/task-units.js'
 import { ReplicationTask, ReplicationTaskFields, ReplicationTaskName } from '@anas/shared'
 import { currentLane } from '../executor/deadline.js'
 import { parseTreeList } from '../parsers/zfs-tree.js'
@@ -19,7 +19,7 @@ import {
   resolveTaskDatasets,
   serviceUnitName,
 } from '../services/replication-units.js'
-import { activeRunDeleteRefusal, runStateUnreadableRefusal, serviceUnitRevision, TaskUnitUnreadableError, unreadableUnitRows, validateSchedule } from '../services/task-units.js'
+import { activeRunDeleteRefusal, runStateUnreadableRefusal, taskEntryOrThrow, TaskUnitUnreadableError, unreadableUnitRows, validateSchedule } from '../services/task-units.js'
 import { isRunActive, showUnitPropsStrict } from '../services/unit-run-status.js'
 import { isAtOrUnder, sweepSet, zfsTreeListArgs } from '../services/zfs-snapshot.js'
 import { requireIdentity } from './identity.js'
@@ -346,14 +346,14 @@ export async function replicationTaskRoutes(
    * doors; locks are `task:replication:<name>` — exclusive for create, update
    * and delete, shared for a run trigger (§4.2).
    */
-  const replicationTaskView = (name: string): ObjectView<UnitTaskObject<ReplicationTask>> => ({
+  const replicationTaskView = (name: string): ObjectView<TaskUnitEntryTask<ReplicationTask>> => ({
     what: `Replication task '${name}'`,
     // own.13 2a (C4): an edit is bound to the parsed task. A unit that is THERE
     // and cannot be read, does not parse, or names another task throws
     // TaskUnitUnreadableError, which the server answers 503 naming the file
     // (services/task-units.ts) — the same answer backup's update door gives,
     // never the 404 "not found" a failed read would fake.
-    read: () => store.readUnitTaskObject(name),
+    read: async () => taskEntryOrThrow(await store.entry(name), r => store.says.unreadableMessage(name, r)),
     id: async o => ({ task: o.task.name }),
     notFound: () => ({ status: 404, code: 'NOT_FOUND', message: `Replication task '${name}' not found` }),
     unbound: () => `Could not read replication task '${name}' — refusing`,
@@ -398,13 +398,13 @@ export async function replicationTaskRoutes(
         // the create (409, naming the file) instead of passing as absent and
         // being overwritten. The way out is the delete door, which reads the
         // raw text and works.
-        read: async () => ({ existing: await store.readTaskChecked(name) }),
+        read: async () => ({ existing: await store.get(name) }),
         id: async () => ({ task: name }),
         unbound: () => `Could not read replication tasks — refusing`,
       },
       gates: [async (o) => {
         if (o.existing.state === 'unreadable')
-          return store.unreadableTaskUnitRefusal(name, o.existing)
+          return store.says.unreadableRefusal(name, o.existing)
         return o.existing.state === 'task'
           ? { status: 409, code: 'CONFLICT', message: `Replication task '${name}' already exists` }
           : null
@@ -413,10 +413,10 @@ export async function replicationTaskRoutes(
     }
   }
 
-  function replicationTaskUpdateSpec(name: string): GuardSpec<UnitTaskObject<ReplicationTask>> {
+  function replicationTaskUpdateSpec(name: string): GuardSpec<TaskUnitEntryTask<ReplicationTask>> {
     return {
       operation: 'replication.task.update',
-      object: { ...replicationTaskView(name), revision: async o => serviceUnitRevision(o.unit) },
+      object: { ...replicationTaskView(name), revision: async o => o.revision },
       gates: [],
       locks: async () => [taskClaim('replication', name, 'exclusive')],
     }
@@ -437,7 +437,7 @@ export async function replicationTaskRoutes(
    */
   const replicationTaskStoreView = (name: string): ObjectView<{ unit: string, timer: string }> => ({
     what: `Replication task '${name}'`,
-    read: () => store.readUnitStoreEntry(name),
+    read: () => store.entry(name).then(e => e.state === 'present' ? e : null),
     id: async () => ({ task: name }),
     notFound: () => ({ status: 404, code: 'NOT_FOUND', message: `Replication task '${name}' not found` }),
     unbound: () => `Could not read replication task '${name}' — refusing`,
@@ -511,7 +511,7 @@ export async function replicationTaskRoutes(
       'replication.task.create',
       { ...identity, params: { task: task.name } },
       guarded(spec, pre, async () => {
-        await store.writeTaskUnits(executor, task)
+        await store.put(executor, task)
         return { created: task.name, ...(await syncDailyCheck()) }
       }),
       { locks: pre.locks },
@@ -643,7 +643,7 @@ export async function replicationTaskRoutes(
       { ...identity, params: { task: name } },
       guarded(spec, pre, async () => {
         // Rewrite both units and re-sync the timer to `enabled` (toggle support).
-        await store.writeTaskUnits(executor, merged)
+        await store.put(executor, merged)
         return { updated: name, ...(await syncDailyCheck()) }
       }),
       { locks: pre.locks },
@@ -680,7 +680,7 @@ export async function replicationTaskRoutes(
       'replication.task.remove',
       { ...identity, params: { task: name } },
       guarded(spec, pre, async () => {
-        await store.removeTaskUnits(executor, name)
+        await store.remove(executor, name)
         return { removed: name, ...(await syncDailyCheck()) }
       }),
       { locks: pre.locks },
@@ -710,9 +710,9 @@ export async function replicationTaskRoutes(
     // absent falls through to the guard, which answers the delete door's 404.
     // Replication's LENIENT parse keeps a task whose record is `invalid`
     // runnable — that record is a task, and it fires on its timer today.
-    const read = await store.readTaskChecked(name)
+    const read = await store.get(name)
     if (read.state === 'unreadable')
-      throw new TaskUnitUnreadableError(store.unreadableTaskUnitMessage(name, read))
+      throw new TaskUnitUnreadableError(store.says.unreadableMessage(name, read))
 
     // Fire-and-return: `--no-block` starts the oneshot without waiting for it to
     // finish, so the trigger is instant and systemd owns the run. cr.41: the
