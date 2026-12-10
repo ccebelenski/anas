@@ -332,7 +332,7 @@ export async function runRecyclePurge(opts: RecyclePurgeOptions = {}): Promise<R
   }
   const text = read.text
 
-  for (const target of smbShares.recycleTargets(text)) {
+  for (const target of smbShares.text.recycleTargets(text)) {
     if (target.days === null) {
       log(`anas-recycle: share=${target.share} skipped (no purge age — marker absent, \`never\`, or not a policy value)`)
       result.skipped++

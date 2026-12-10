@@ -67,14 +67,26 @@ const CONF = [
 /** `CONF` with a `[scanner]` section that has no path. */
 const CONF_SCANNER = `${CONF}[scanner]\n   comment = an operator keeps this\n`
 
-/** The caller's create-edit: append a stanza (the content is the route's own business). */
-const addPhotos = (current: string) => ({ text: `${current}\n[photos]\n   path = /tank/photos\n` })
+/** A create the owner is asked to compose: a plain share. */
+const PHOTOS = { fields: { name: 'photos', path: '/tank/photos' } }
 
-/** The caller's replace-edit: flip the one flag. */
-const setReadOnly = (current: string) => ({ text: current.replace('read only = no', 'read only = yes') })
+/** The stanza create composes for PHOTOS: tab indent, the near-zero-typing defaults and the three grant parameters every ANAS-written stanza carries. */
+const PHOTOS_STANZA = [
+  '[photos]',
+  '\tpath = /tank/photos',
+  '\tbrowseable = yes',
+  '\tread only = no',
+  '\tguest ok = no',
+  '\tinherit acls = yes',
+  '\tcreate mask = 0664',
+  '\tdirectory mask = 0775',
+].join('\n')
 
-/** The caller's global-edit: add a comment key to the existing [global]. */
-const addGlobalComment = (current: string) => ({ text: current.replace('   workgroup = WORKGROUP', '   workgroup = WORKGROUP\n   comment = anas') })
+/** A patch that flips the one flag. */
+const READ_ONLY = { fields: { readOnly: true } }
+
+/** A `[global]` patch that names another workgroup. */
+const WORKGROUP = { workgroup: 'ANASDOM' }
 
 /** The names the writer or the gate may leave beside the config: none may survive. */
 async function tmpFiles(dir: string): Promise<string[]> {
@@ -123,81 +135,29 @@ describe('the smb.conf owner', () => {
       '   path = /tank/media',
     ].join('\n')
 
-    it('is the stanza\'s own text: pinned for a one-span share, and the item carries the same value', async () => {
-      assert.equal(smbShares.revision(CONF, 'media'), '3fd6937a4fe09922e412fe7e9b7e29e2d5806c7a20b921e2ce0455ac12384774')
+    it('is the stanza\'s own text: pinned for a one-span share, and the unchanged item carries the same value', async () => {
+      assert.equal(smbShares.text.revision(CONF, 'media'), '3fd6937a4fe09922e412fe7e9b7e29e2d5806c7a20b921e2ce0455ac12384774')
       await writeFile(confPath, CONF)
-      const got = await smbShares.get(confPath, 'media')
-      assert.equal(got.code, 'ok')
-      if (got.code === 'ok')
-        assert.equal(got.item.revision, '3fd6937a4fe09922e412fe7e9b7e29e2d5806c7a20b921e2ce0455ac12384774')
+      const kept = await smbShares.patch(recorder().executor, confPath, 'media', { fields: {} })
+      assert.equal(kept.code, 'unchanged')
+      if (kept.code !== 'unchanged' || kept.item === null)
+        throw new Error(`expected the unchanged item, got ${JSON.stringify(kept)}`)
+      assert.equal(kept.item.revision, '3fd6937a4fe09922e412fe7e9b7e29e2d5806c7a20b921e2ce0455ac12384774')
     })
 
     it('covers EVERY merged section Samba reads under the name, in file order', async () => {
-      assert.equal(smbShares.revision(MERGED, 'media'), '0695216e517103c01dccbc60fe12cfb211b56bfe232d6e53ce14fd7622698a7c')
+      assert.equal(smbShares.text.revision(MERGED, 'media'), '0695216e517103c01dccbc60fe12cfb211b56bfe232d6e53ce14fd7622698a7c')
     })
 
     it('answers null for a gone stanza and for [global] (not a share slot)', async () => {
-      assert.equal(smbShares.revision(CONF, 'photos'), null)
-      assert.equal(smbShares.revision(CONF, 'global'), null)
-      assert.equal(smbShares.revision(CONF, 'GLOBAL'), null)
+      assert.equal(smbShares.text.revision(CONF, 'photos'), null)
+      assert.equal(smbShares.text.revision(CONF, 'global'), null)
+      assert.equal(smbShares.text.revision(CONF, 'GLOBAL'), null)
     })
 
     it('pins the [global] hash with the section present and absent (the route\'s own fallback, moved)', async () => {
-      assert.equal(smbShares.globalRevision(WITH_GLOBAL), '1f31e4865243787329d28520f7c5c9397ad474fd19f6bdc4397a5f2d590778db')
-      assert.equal(smbShares.globalRevision(NO_GLOBAL), '67a21744b44bd577e44ce1c0898732d12f7bd6078e98e38e8d5f8dcac40a9146')
-    })
-  })
-
-  describe('list and get', () => {
-    it('list on an absent file is ok with no items', async () => {
-      assert.deepEqual(await smbShares.list(confPath), { code: 'ok', items: [] })
-    })
-
-    it('lists every share with its revision, from the parser\'s own lister; a pathless section is not a share', async () => {
-      await writeFile(confPath, CONF_SCANNER)
-      const listed = await smbShares.list(confPath)
-      assert.equal(listed.code, 'ok')
-      if (listed.code !== 'ok')
-        return
-      assert.deepEqual(listed.items.map(item => item.section.code === 'share' ? item.section.share.name : '?'), ['media'])
-      assert.match(listed.items[0].revision, /^[0-9a-f]{64}$/)
-    })
-
-    it('an unreadable file is a code on list and get, never an empty one', async () => {
-      await mkdir(confPath)
-      const listed = await smbShares.list(confPath)
-      assert.equal(listed.code, 'unreadable')
-      const got = await smbShares.get(confPath, 'media')
-      assert.equal(got.code, 'unreadable')
-      if (got.code === 'unreadable') {
-        assert.equal(got.path, confPath)
-        assert.match(got.reason, /EISDIR/)
-      }
-    })
-
-    it('get answers absent for a name the file holds no section under', async () => {
-      await writeFile(confPath, CONF)
-      assert.deepEqual(await smbShares.get(confPath, 'photos'), { code: 'absent' })
-    })
-
-    it('get answers a managed share with its section', async () => {
-      await writeFile(confPath, CONF)
-      const got = await smbShares.get(confPath, 'media')
-      assert.equal(got.code, 'ok')
-      if (got.code === 'ok' && got.item.section.code === 'share')
-        assert.equal(got.item.section.share.path, '/tank/media')
-      else
-        throw new Error(`expected a share, got ${JSON.stringify(got)}`)
-    })
-
-    it('get answers a pathless section as the section it is — never as gone', async () => {
-      await writeFile(confPath, CONF_SCANNER)
-      const got = await smbShares.get(confPath, 'scanner')
-      assert.equal(got.code, 'ok')
-      if (got.code !== 'ok')
-        throw new Error(`expected ok, got ${JSON.stringify(got)}`)
-      assert.deepEqual(got.item.section, { code: 'no-path', name: 'scanner' })
-      assert.match(got.item.revision, /^[0-9a-f]{64}$/)
+      assert.equal(smbShares.text.globalRevision(WITH_GLOBAL), '1f31e4865243787329d28520f7c5c9397ad474fd19f6bdc4397a5f2d590778db')
+      assert.equal(smbShares.text.globalRevision(NO_GLOBAL), '67a21744b44bd577e44ce1c0898732d12f7bd6078e98e38e8d5f8dcac40a9146')
     })
   })
 
@@ -205,7 +165,7 @@ describe('the smb.conf owner', () => {
     it('writes the stanza, runs the gate then the reload, and answers the share it wrote', async () => {
       await writeFile(confPath, CONF)
       const run = recorder()
-      const result = await smbShares.create(run.executor, confPath, 'photos', addPhotos)
+      const result = await smbShares.create(run.executor, confPath, PHOTOS)
       assert.equal(result.code, 'written')
       if (result.code !== 'written')
         return
@@ -218,13 +178,13 @@ describe('the smb.conf owner', () => {
         assert.equal(result.after.item.section.share.path, '/tank/photos')
       else
         throw new Error(`expected the new share back, got ${JSON.stringify(result.after)}`)
-      assert.equal(await readFile(confPath, 'utf8'), `${CONF}\n[photos]\n   path = /tank/photos\n`)
+      assert.equal(await readFile(confPath, 'utf8'), `${CONF}\n${PHOTOS_STANZA}\n`)
     })
 
     it('answers exists for a name the file already shares, and writes nothing', async () => {
       await writeFile(confPath, CONF)
       const run = recorder()
-      const result = await smbShares.create(run.executor, confPath, 'media', addPhotos)
+      const result = await smbShares.create(run.executor, confPath, { fields: { name: 'media', path: '/tank/photos' } })
       assert.equal(result.code, 'exists')
       if (result.code === 'exists')
         assert.equal(result.item.section.code, 'share')
@@ -235,7 +195,7 @@ describe('the smb.conf owner', () => {
     it('answers exists for a name a pathless section holds, and the item says which', async () => {
       await writeFile(confPath, CONF_SCANNER)
       const run = recorder()
-      const result = await smbShares.create(run.executor, confPath, 'scanner', addPhotos)
+      const result = await smbShares.create(run.executor, confPath, { fields: { name: 'scanner', path: '/tank/photos' } })
       assert.equal(result.code, 'exists')
       if (result.code === 'exists')
         assert.deepEqual(result.item.section, { code: 'no-path', name: 'scanner' })
@@ -243,29 +203,10 @@ describe('the smb.conf owner', () => {
       assert.equal(await readFile(confPath, 'utf8'), CONF_SCANNER)
     })
 
-    it('answers unchanged, running nothing, when the caller\'s edit produces the file\'s own text', async () => {
-      await writeFile(confPath, CONF)
-      const run = recorder()
-      const result = await smbShares.create(run.executor, confPath, 'photos', current => ({ text: current }))
-      assert.deepEqual(result, { code: 'unchanged', item: null })
-      assert.deepEqual(run.calls, [])
-      assert.equal(await readFile(confPath, 'utf8'), CONF)
-    })
-
-    it('answers refused with the caller\'s own value and writes nothing', async () => {
-      await writeFile(confPath, CONF)
-      const refusal = { status: 400, message: 'the account list is quoted' }
-      const run = recorder()
-      const result = await smbShares.create(run.executor, confPath, 'photos', () => ({ refuse: refusal }))
-      assert.deepEqual(result, { code: 'refused', refusal })
-      assert.deepEqual(run.calls, [])
-      assert.equal(await readFile(confPath, 'utf8'), CONF)
-    })
-
     it('testparm rejecting the candidate answers invalid, leaves the bytes, runs no reload and leaves no temp file', async () => {
       await writeFile(confPath, CONF)
       const run = recorder([fails('Unknown parameter encountered: "vfs objects"\n')])
-      const result = await smbShares.create(run.executor, confPath, 'photos', addPhotos)
+      const result = await smbShares.create(run.executor, confPath, PHOTOS)
       assert.equal(result.code, 'invalid')
       if (result.code === 'invalid')
         assert.equal(result.reason, 'Unknown parameter encountered: "vfs objects"')
@@ -277,14 +218,14 @@ describe('the smb.conf owner', () => {
 
     it('an empty testparm stderr names the exit code', async () => {
       await writeFile(confPath, CONF)
-      const result = await smbShares.create(recorder([fails('')]).executor, confPath, 'photos', addPhotos)
+      const result = await smbShares.create(recorder([fails('')]).executor, confPath, PHOTOS)
       assert.deepEqual(result, { code: 'invalid', reason: 'testparm exited with code 1' })
     })
 
     it('a reload that exits 1 leaves the written text in the file and carries the reason', async () => {
       await writeFile(confPath, CONF)
       const run = recorder([OK, fails('Job for smbd.service failed.\n')])
-      const result = await smbShares.create(run.executor, confPath, 'photos', addPhotos)
+      const result = await smbShares.create(run.executor, confPath, PHOTOS)
       assert.equal(result.code, 'written')
       if (result.code !== 'written')
         return
@@ -294,7 +235,7 @@ describe('the smb.conf owner', () => {
 
     it('a reload that exits 1 with no stderr names the exit code', async () => {
       await writeFile(confPath, CONF)
-      const result = await smbShares.create(recorder([OK, fails('')]).executor, confPath, 'photos', addPhotos)
+      const result = await smbShares.create(recorder([OK, fails('')]).executor, confPath, PHOTOS)
       assert.equal(result.code, 'written')
       if (result.code === 'written')
         assert.equal(result.reload.message, 'systemctl reload smbd exited with code 1')
@@ -305,7 +246,7 @@ describe('the smb.conf owner', () => {
       const run = recorder([OK, async () => {
         throw new Error('spawn /usr/bin/systemctl EAGAIN')
       }])
-      const result = await smbShares.create(run.executor, confPath, 'photos', addPhotos)
+      const result = await smbShares.create(run.executor, confPath, PHOTOS)
       assert.equal(result.code, 'written')
       if (result.code !== 'written')
         return
@@ -318,7 +259,7 @@ describe('the smb.conf owner', () => {
       const run = recorder([async () => {
         throw new Error('spawn /usr/bin/testparm ENOENT')
       }])
-      const result = await smbShares.create(run.executor, confPath, 'photos', addPhotos)
+      const result = await smbShares.create(run.executor, confPath, PHOTOS)
       assert.equal(result.code, 'write-failed')
       if (result.code === 'write-failed')
         assert.equal(result.reason, 'spawn /usr/bin/testparm ENOENT')
@@ -331,7 +272,7 @@ describe('the smb.conf owner', () => {
     it('answers write-failed when the gate\'s temp copy cannot be written (parent a regular file), leaving nothing', async () => {
       const plain = join(dir, 'plainfile')
       await writeFile(plain, 'x')
-      const result = await smbShares.create(recorder().executor, join(plain, 'smb.conf'), 'photos', addPhotos)
+      const result = await smbShares.create(recorder().executor, join(plain, 'smb.conf'), PHOTOS)
       assert.equal(result.code, 'write-failed')
       if (result.code === 'write-failed')
         assert.match(result.reason, /ENOTDIR/)
@@ -341,7 +282,7 @@ describe('the smb.conf owner', () => {
 
     it('answers write-failed when the parent directory is missing, and does not create it', async () => {
       const parent = join(dir, 'gone')
-      const result = await smbShares.create(recorder().executor, join(parent, 'smb.conf'), 'photos', addPhotos)
+      const result = await smbShares.create(recorder().executor, join(parent, 'smb.conf'), PHOTOS)
       assert.equal(result.code, 'write-failed')
       if (result.code === 'write-failed')
         assert.match(result.reason, /ENOENT/)
@@ -351,7 +292,7 @@ describe('the smb.conf owner', () => {
     it('answers backup-failed and refuses the edit when the recovery copy cannot be written', async () => {
       await writeFile(confPath, CONF)
       await mkdir(`${confPath}.bak`)
-      const result = await smbShares.create(recorder().executor, confPath, 'photos', addPhotos)
+      const result = await smbShares.create(recorder().executor, confPath, PHOTOS)
       assert.equal(result.code, 'backup-failed')
       if (result.code === 'backup-failed') {
         assert.equal(result.backup, `${confPath}.bak`)
@@ -365,7 +306,7 @@ describe('the smb.conf owner', () => {
     // every read makes that second look at the file differ by construction.
     it('answers conflict when the file changes under the writer, and writes nothing', async () => {
       await symlink('/proc/sys/kernel/random/uuid', confPath)
-      const result = await smbShares.create(recorder().executor, confPath, 'photos', addPhotos)
+      const result = await smbShares.create(recorder().executor, confPath, PHOTOS)
       assert.equal(result.code, 'conflict')
       assert.equal(await readlink(confPath), '/proc/sys/kernel/random/uuid', 'the file was not written over')
       assert.equal(existsSync(`${confPath}.bak`), false)
@@ -374,30 +315,28 @@ describe('the smb.conf owner', () => {
 
     it('answers unreadable for a file that is there and cannot be read', async () => {
       await mkdir(confPath)
-      const result = await smbShares.create(recorder().executor, confPath, 'photos', addPhotos)
+      const result = await smbShares.create(recorder().executor, confPath, PHOTOS)
       assert.equal(result.code, 'unreadable')
       if (result.code === 'unreadable')
         assert.equal(result.path, confPath)
     })
   })
 
-  describe('replace', () => {
-    it('applies the caller\'s edit between the gate and the reload, and answers before and after', async () => {
+  describe('patch', () => {
+    it('composes the change between the gate and the reload, and answers before and after', async () => {
       await writeFile(confPath, CONF)
-      const first = await smbShares.get(confPath, 'media')
-      if (first.code !== 'ok')
-        throw new Error('the fixture must share media')
+      const first = smbShares.text.revision(CONF, 'media')!
       const run = recorder()
-      const result = await smbShares.replace(run.executor, confPath, 'media', setReadOnly)
+      const result = await smbShares.patch(run.executor, confPath, 'media', READ_ONLY)
       assert.equal(result.code, 'written')
       if (result.code !== 'written')
         return
       assert.deepEqual(run.calls.map(call => call.command), [TESTPARM, SYSTEMCTL])
-      assert.equal(result.before?.revision, first.item.revision, 'before is the stanza the edit replaced')
+      assert.equal(result.before?.revision, first, 'before is the stanza the change replaced')
       assert.equal(result.after.code, 'ok')
       if (result.after.code === 'ok' && result.after.item.section.code === 'share') {
         assert.equal(result.after.item.section.share.readOnly, true)
-        assert.notEqual(result.after.item.revision, first.item.revision)
+        assert.notEqual(result.after.item.revision, first)
       }
       else {
         throw new Error(`expected the share back, got ${JSON.stringify(result.after)}`)
@@ -405,10 +344,10 @@ describe('the smb.conf owner', () => {
       assert.equal(await readFile(confPath, 'utf8'), CONF.replace('read only = no', 'read only = yes'))
     })
 
-    it('answers unchanged, running the executor ZERO times, when the edit moves nothing', async () => {
+    it('answers unchanged, running the executor ZERO times, when the change moves nothing', async () => {
       await writeFile(confPath, CONF)
       const run = recorder()
-      const result = await smbShares.replace(run.executor, confPath, 'media', current => ({ text: current }))
+      const result = await smbShares.patch(run.executor, confPath, 'media', { fields: {} })
       assert.equal(result.code, 'unchanged')
       if (result.code === 'unchanged' && result.item?.section.code !== 'share')
         throw new Error('the unchanged item must be the share')
@@ -418,14 +357,14 @@ describe('the smb.conf owner', () => {
 
     it('answers absent for a name the file holds no section under', async () => {
       await writeFile(confPath, CONF)
-      const result = await smbShares.replace(recorder().executor, confPath, 'photos', setReadOnly)
+      const result = await smbShares.patch(recorder().executor, confPath, 'photos', READ_ONLY)
       assert.deepEqual(result, { code: 'absent', section: { code: 'absent' } })
     })
 
     it('answers absent WITH the pathless section for a section ANAS does not manage', async () => {
       await writeFile(confPath, CONF_SCANNER)
       const run = recorder()
-      const result = await smbShares.replace(run.executor, confPath, 'scanner', setReadOnly)
+      const result = await smbShares.patch(run.executor, confPath, 'scanner', READ_ONLY)
       assert.deepEqual(result, { code: 'absent', section: { code: 'no-path', name: 'scanner' } })
       assert.deepEqual(run.calls, [])
       assert.equal(await readFile(confPath, 'utf8'), CONF_SCANNER)
@@ -433,17 +372,15 @@ describe('the smb.conf owner', () => {
 
     it('answers changed with the current item, and writes nothing, when the revision is not the file\'s', async () => {
       await writeFile(confPath, CONF)
-      const first = await smbShares.get(confPath, 'media')
-      if (first.code !== 'ok')
-        throw new Error('the fixture must share media')
+      const first = smbShares.text.revision(CONF, 'media')!
       const now = CONF.replace('read only = no', 'browseable = yes')
       await writeFile(confPath, now)
       const run = recorder()
-      const result = await smbShares.replace(run.executor, confPath, 'media', setReadOnly, { ifRevision: first.item.revision })
+      const result = await smbShares.patch(run.executor, confPath, 'media', READ_ONLY, { ifRevision: first })
       assert.equal(result.code, 'changed')
       if (result.code === 'changed') {
-        assert.notEqual(result.item?.revision, first.item.revision)
-        assert.equal(result.item?.revision, smbShares.revision(now, 'media'))
+        assert.notEqual(result.item?.revision, first)
+        assert.equal(result.item?.revision, smbShares.text.revision(now, 'media'))
       }
       assert.deepEqual(run.calls, [])
       assert.equal(await readFile(confPath, 'utf8'), now)
@@ -452,15 +389,13 @@ describe('the smb.conf owner', () => {
     // The first read is a snapshot; the WRITE happens later, under the config
     // writer's lock. A change that lands between them is checked against the
     // file the writer actually holds.
-    it('a replace whose stanza moves while the write waits answers changed with the item now in the file', async () => {
+    it('a patch whose stanza moves while the write waits answers changed with the item now in the file', async () => {
       await writeFile(confPath, CONF)
-      const first = await smbShares.get(confPath, 'media')
-      if (first.code !== 'ok')
-        throw new Error('the fixture must share media')
+      const first = smbShares.text.revision(CONF, 'media')!
       const moved = CONF.replace('   path = /tank/media', '   path = /tank/media\n   comment = hand edit')
       const run = recorder()
-      const result = await smbShares.replace(run.executor, confPath, 'media', setReadOnly, {
-        ifRevision: first.item.revision,
+      const result = await smbShares.patch(run.executor, confPath, 'media', READ_ONLY, {
+        ifRevision: first,
         onStep: (step) => {
           if (step === 'writing')
             writeFileSync(confPath, moved)
@@ -468,25 +403,53 @@ describe('the smb.conf owner', () => {
       })
       assert.equal(result.code, 'changed')
       if (result.code === 'changed')
-        assert.notEqual(result.item?.revision, first.item.revision)
+        assert.notEqual(result.item?.revision, first)
       assert.deepEqual(run.calls, [], 'nothing ran: the gate never saw a candidate')
       assert.equal(await readFile(confPath, 'utf8'), moved, 'the bytes the test left are the bytes on disk')
     })
 
-    it('answers refused with the caller\'s value — the quoted-list twin of the route gate', async () => {
-      await writeFile(confPath, CONF)
-      const refusal = { status: 400, message: 'ANAS does not edit a quoted valid users line' }
+    // The quoted-list gate's last-moment twin (own.5 c): the owner answers on
+    // the text about to be rewritten; the door says the sentence.
+    it('answers quoted-list for a change that edits a quoted account list, and writes nothing', async () => {
+      const quoted = '[media]\n   path = /tank/media\n   valid users = "@DOMAIN\\Domain Users", "vuser"\n'
+      await writeFile(confPath, quoted)
       const run = recorder()
-      const result = await smbShares.replace(run.executor, confPath, 'media', () => ({ refuse: refusal }))
-      assert.deepEqual(result, { code: 'refused', refusal })
+      const result = await smbShares.patch(run.executor, confPath, 'media', { fields: { validUsers: ['someone'] } })
+      assert.deepEqual(result, { code: 'quoted-list' })
       assert.deepEqual(run.calls, [])
-      assert.equal(await readFile(confPath, 'utf8'), CONF)
+      assert.equal(await readFile(confPath, 'utf8'), quoted)
+    })
+
+    it('an untouched quoted list edits the other keys, as the gate waves it through', async () => {
+      const quoted = '[media]\n   path = /tank/media\n   valid users = "@DOMAIN\\Domain Users", "vuser"\n'
+      await writeFile(confPath, quoted)
+      const run = recorder()
+      // The list SENT is the list the read model shows: the unchanged-list path.
+      const shown = smbShares.text.share(quoted, 'media')!.validUsers
+      const result = await smbShares.patch(run.executor, confPath, 'media', { fields: { comment: 'hello', validUsers: shown } })
+      assert.equal(result.code, 'written')
+      assert.ok((await readFile(confPath, 'utf8')).includes('comment = hello'))
+    })
+
+    it('an edit whose grant predicate runs gains the companion lines the stanza lacks', async () => {
+      await writeFile(confPath, CONF)
+      const run = recorder()
+      const result = await smbShares.patch(run.executor, confPath, 'media', {
+        fields: { validUsers: ['alice'] },
+        grantParams: (before, after) => before?.validUsers.join() !== after?.validUsers.join(),
+      })
+      assert.equal(result.code, 'written')
+      const text = await readFile(confPath, 'utf8')
+      assert.ok(text.includes('valid users = alice'))
+      assert.ok(text.includes('inherit acls = yes'), 'the companion lines the grant needs')
+      assert.ok(text.includes('create mask = 0664'))
+      assert.ok(text.includes('directory mask = 0775'))
     })
 
     it('testparm rejecting the candidate leaves the bytes and runs no reload', async () => {
       await writeFile(confPath, CONF)
       const run = recorder([fails('Load failed!\n')])
-      const result = await smbShares.replace(run.executor, confPath, 'media', setReadOnly)
+      const result = await smbShares.patch(run.executor, confPath, 'media', READ_ONLY)
       assert.deepEqual(result, { code: 'invalid', reason: 'Load failed!' })
       assert.deepEqual(run.calls.map(call => call.command), [TESTPARM])
       assert.equal(await readFile(confPath, 'utf8'), CONF)
@@ -496,7 +459,7 @@ describe('the smb.conf owner', () => {
     it('a reload that fails after the write leaves the written text in the file', async () => {
       await writeFile(confPath, CONF)
       const run = recorder([OK, fails('Job for smbd.service failed.\n')])
-      const result = await smbShares.replace(run.executor, confPath, 'media', setReadOnly)
+      const result = await smbShares.patch(run.executor, confPath, 'media', READ_ONLY)
       assert.equal(result.code, 'written')
       if (result.code !== 'written')
         return
@@ -508,16 +471,14 @@ describe('the smb.conf owner', () => {
   describe('remove', () => {
     it('removes the stanza, reloads, and answers the gone slot with the removed item as before', async () => {
       await writeFile(confPath, CONF)
-      const first = await smbShares.get(confPath, 'media')
-      if (first.code !== 'ok')
-        throw new Error('the fixture must share media')
+      const first = smbShares.text.revision(CONF, 'media')!
       const run = recorder()
       const result = await smbShares.remove(run.executor, confPath, 'media')
       assert.equal(result.code, 'written')
       if (result.code !== 'written')
         return
       assert.deepEqual(run.calls.map(call => call.command), [TESTPARM, SYSTEMCTL])
-      assert.equal(result.before?.revision, first.item.revision)
+      assert.equal(result.before?.revision, first)
       assert.deepEqual(result.after, { code: 'absent' })
       const left = await readFile(confPath, 'utf8')
       assert.ok(!left.includes('[media]'), 'the stanza is gone')
@@ -540,13 +501,11 @@ describe('the smb.conf owner', () => {
 
     it('answers changed, and removes nothing, when the revision is not the file\'s', async () => {
       await writeFile(confPath, CONF)
-      const first = await smbShares.get(confPath, 'media')
-      if (first.code !== 'ok')
-        throw new Error('the fixture must share media')
+      const first = smbShares.text.revision(CONF, 'media')!
       const edited = CONF.replace('   read only = no', '   read only = no\n   comment = hand edit')
       await writeFile(confPath, edited)
       const run = recorder()
-      const result = await smbShares.remove(run.executor, confPath, 'media', { ifRevision: first.item.revision })
+      const result = await smbShares.remove(run.executor, confPath, 'media', { ifRevision: first })
       assert.equal(result.code, 'changed')
       assert.deepEqual(run.calls, [], 'nothing ran')
       assert.equal(await readFile(confPath, 'utf8'), edited, 'the stanza survives as the operator left it')
@@ -554,13 +513,11 @@ describe('the smb.conf owner', () => {
 
     it('a remove whose stanza moves while the write waits answers changed with the item now in the file', async () => {
       await writeFile(confPath, CONF)
-      const first = await smbShares.get(confPath, 'media')
-      if (first.code !== 'ok')
-        throw new Error('the fixture must share media')
+      const first = smbShares.text.revision(CONF, 'media')!
       const moved = CONF.replace('   path = /tank/media', '   path = /tank/moved')
       const run = recorder()
       const result = await smbShares.remove(run.executor, confPath, 'media', {
-        ifRevision: first.item.revision,
+        ifRevision: first,
         onStep: (step) => {
           if (step === 'writing')
             writeFileSync(confPath, moved)
@@ -582,46 +539,45 @@ describe('the smb.conf owner', () => {
     })
   })
 
-  describe('replaceGlobal', () => {
-    it('applies the caller\'s edit to [global], gated and reloaded', async () => {
+  describe('patchGlobal', () => {
+    it('composes the [global] fields, gated and reloaded', async () => {
       await writeFile(confPath, CONF)
       const run = recorder()
-      const result = await smbShares.replaceGlobal(run.executor, confPath, addGlobalComment)
+      const result = await smbShares.patchGlobal(run.executor, confPath, WORKGROUP)
       // `written` carries only the reload: no ShareItem spells `[global]`, so
       // no answer carries one, and a write of the stanza is reported by its
       // reload alone — the global facts read back through `globalRevision`
-      // on the text, never as a share slot (`get` answers `absent` for
-      // `[global]` even though the stanza is there).
+      // on the text, never as a share slot.
       assert.deepEqual(result, { code: 'written', reload: { ran: true, ok: true, message: '' } })
       assert.deepEqual(run.calls.map(call => call.command), [TESTPARM, SYSTEMCTL])
-      assert.equal(await readFile(confPath, 'utf8'), CONF.replace('   workgroup = WORKGROUP', '   workgroup = WORKGROUP\n   comment = anas'))
+      assert.equal(await readFile(confPath, 'utf8'), CONF.replace('   workgroup = WORKGROUP', '   workgroup = ANASDOM'))
     })
 
-    it('answers unchanged, running nothing, when the edit moves nothing', async () => {
+    it('answers unchanged, running nothing, when the fields move nothing', async () => {
       await writeFile(confPath, CONF)
       const run = recorder()
-      assert.deepEqual(await smbShares.replaceGlobal(run.executor, confPath, current => ({ text: current })), { code: 'unchanged' })
+      assert.deepEqual(await smbShares.patchGlobal(run.executor, confPath, {}), { code: 'unchanged' })
       assert.deepEqual(run.calls, [])
       assert.equal(await readFile(confPath, 'utf8'), CONF)
     })
 
-    it('answers unchanged for a file that holds no [global] section', async () => {
+    it('answers unchanged for a file that holds no [global] section and blank fields', async () => {
       const NO_GLOBAL = '[media]\n   path = /tank/media\n'
       await writeFile(confPath, NO_GLOBAL)
       const run = recorder()
-      assert.deepEqual(await smbShares.replaceGlobal(run.executor, confPath, current => ({ text: current })), { code: 'unchanged' })
+      assert.deepEqual(await smbShares.patchGlobal(run.executor, confPath, { workgroup: '' }), { code: 'unchanged' })
       assert.deepEqual(run.calls, [])
       assert.equal(await readFile(confPath, 'utf8'), NO_GLOBAL)
     })
 
     it('answers changed with the [global] revision the file holds now when the bound revision moved', async () => {
       await writeFile(confPath, CONF)
-      const bound = smbShares.globalRevision(CONF)
+      const bound = smbShares.text.globalRevision(CONF)
       const now = CONF.replace('   workgroup = WORKGROUP', '   workgroup = OTHER')
       await writeFile(confPath, now)
       const run = recorder()
-      const result = await smbShares.replaceGlobal(run.executor, confPath, addGlobalComment, { ifRevision: bound })
-      assert.deepEqual(result, { code: 'changed', revision: smbShares.globalRevision(now) })
+      const result = await smbShares.patchGlobal(run.executor, confPath, WORKGROUP, { ifRevision: bound })
+      assert.deepEqual(result, { code: 'changed', revision: smbShares.text.globalRevision(now) })
       assert.deepEqual(run.calls, [])
       assert.equal(await readFile(confPath, 'utf8'), now)
     })
@@ -629,16 +585,16 @@ describe('the smb.conf owner', () => {
     it('a [global] section that appears while the write waits answers changed against a revision bound to its absence', async () => {
       const NO_GLOBAL = '[media]\n   path = /tank/media\n'
       await writeFile(confPath, NO_GLOBAL)
-      const bound = smbShares.globalRevision(NO_GLOBAL)
+      const bound = smbShares.text.globalRevision(NO_GLOBAL)
       const run = recorder()
-      const result = await smbShares.replaceGlobal(run.executor, confPath, current => ({ text: `${current}\n[global]\n   workgroup = late\n` }), {
+      const result = await smbShares.patchGlobal(run.executor, confPath, WORKGROUP, {
         ifRevision: bound,
         onStep: (step) => {
           if (step === 'writing')
             writeFileSync(confPath, `${NO_GLOBAL}\n[global]\n   workgroup = hand\n`)
         },
       })
-      assert.deepEqual(result, { code: 'changed', revision: smbShares.globalRevision(`${NO_GLOBAL}\n[global]\n   workgroup = hand\n`) })
+      assert.deepEqual(result, { code: 'changed', revision: smbShares.text.globalRevision(`${NO_GLOBAL}\n[global]\n   workgroup = hand\n`) })
       assert.deepEqual(run.calls, [])
       assert.ok((await readFile(confPath, 'utf8')).includes('workgroup = hand'))
     })
@@ -646,7 +602,7 @@ describe('the smb.conf owner', () => {
     it('testparm rejecting the candidate leaves the bytes and runs no reload', async () => {
       await writeFile(confPath, CONF)
       const run = recorder([fails('Load failed!\n')])
-      assert.deepEqual(await smbShares.replaceGlobal(run.executor, confPath, addGlobalComment), { code: 'invalid', reason: 'Load failed!' })
+      assert.deepEqual(await smbShares.patchGlobal(run.executor, confPath, WORKGROUP), { code: 'invalid', reason: 'Load failed!' })
       assert.deepEqual(run.calls.map(call => call.command), [TESTPARM])
       assert.equal(await readFile(confPath, 'utf8'), CONF)
       assert.deepEqual(await tmpFiles(dir), [])
@@ -655,11 +611,11 @@ describe('the smb.conf owner', () => {
     it('a reload that fails after the write leaves the written text in the file', async () => {
       await writeFile(confPath, CONF)
       const run = recorder([OK, fails('Job for smbd.service failed.\n')])
-      const result = await smbShares.replaceGlobal(run.executor, confPath, addGlobalComment)
+      const result = await smbShares.patchGlobal(run.executor, confPath, WORKGROUP)
       assert.equal(result.code, 'written')
       if (result.code === 'written')
         assert.equal(result.reload.ok, false)
-      assert.ok((await readFile(confPath, 'utf8')).includes('comment = anas'), 'the written text STAYS')
+      assert.ok((await readFile(confPath, 'utf8')).includes('workgroup = ANASDOM'), 'the written text STAYS')
     })
   })
 
@@ -671,7 +627,7 @@ describe('the smb.conf owner', () => {
       const target = join(real, 'smb.conf')
       await writeFile(target, CONF)
       await symlink(target, confPath)
-      const result = await smbShares.create(recorder().executor, confPath, 'photos', addPhotos)
+      const result = await smbShares.create(recorder().executor, confPath, PHOTOS)
       assert.equal(result.code, 'written')
       assert.equal((await lstat(confPath)).isSymbolicLink(), true, 'the link was not replaced by a regular file')
       assert.ok((await readFile(target, 'utf8')).includes('[photos]'), 'the target was edited')
@@ -685,7 +641,7 @@ describe('the smb.conf owner', () => {
       await mkdir(real)
       const target = join(real, 'missing')
       await symlink(target, confPath)
-      const result = await smbShares.create(recorder().executor, confPath, 'photos', addPhotos)
+      const result = await smbShares.create(recorder().executor, confPath, PHOTOS)
       assert.equal(result.code, 'write-failed')
       if (result.code === 'write-failed')
         assert.ok(result.reason.includes(confPath), `the reason names the link (got ${result.reason})`)

@@ -259,13 +259,13 @@ export async function readPoolReferences(ctx: PoolReferenceContext): Promise<Poo
       unreadableSources.push({ kind: 'smb', unreadable: true })
     }
     else {
-      for (const share of smbShares.sharesIn(smbRead.code === 'ok' ? smbRead.text : '')) {
+      for (const share of smbShares.text.shares(smbRead.code === 'ok' ? smbRead.text : '')) {
         if (onPoolPath(share.path))
           refs.push({ kind: 'smb', name: share.name, path: share.path })
       }
       // own.5: the file itself was read, but it loads other configuration;
       // disclosed IN ADDITION to the references found in the main file.
-      if (smbRead.code === 'ok' && smbShares.otherConfiguration(smbRead.text).length > 0)
+      if (smbRead.code === 'ok' && smbShares.text.otherConfiguration(smbRead.text).length > 0)
         unreadableSources.push({ kind: 'smb-other-config', unreadable: true })
     }
   }

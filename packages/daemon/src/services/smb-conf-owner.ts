@@ -1,9 +1,9 @@
-import type { SmbGlobalConfig, SmbShare } from '@anas/shared'
+import type { CreateSmbShareRequest, SmbGlobalConfig, SmbShare, UpdateSmbGlobalConfigRequest, UpdateSmbShareRequest } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
-import type { SmbSection } from '../parsers/smb-conf.js'
-import { addMissingGrantParams, addShare, customVfsRefusal, findIdentityReferences, getShare, hasCustomVfsObjects, parseSmbConf, quotedValidUsersEditRefused, quotedValidUsersMessage, recyclePurgeTargets, removeShare, serviceLineRanges, smbOtherConfiguration, smbSection, smbSectionKey, smbSectionNameTakenMessage, smbSectionNoPathMessage, updateGlobal, updateShare } from '../parsers/smb-conf.js'
+import type { SelfServiceKeys, SmbSection } from '../parsers/smb-conf.js'
+import { addMissingGrantParams, addShare, findIdentityReferences, getShare, parseSmbConf, quotedValidUsersEditRefused, recyclePurgeTargets, removeShare, serviceLineRanges, smbOtherConfiguration, smbSection, updateGlobal, updateShare } from '../parsers/smb-conf.js'
 import { applyConfigChange } from './config-change.js'
-import { listItems, readDerived, readItem } from './config-file-owner.js'
+import { readDerived, readItem } from './config-file-owner.js'
 import { sha256 } from './config-writer.js'
 import { why } from './error-word.js'
 import { smbConfCandidateLoads, smbConfFile } from './smb-conf-file.js'
@@ -21,13 +21,13 @@ export { SMB_OTHER_CONFIG_WARNING } from '../parsers/smb-conf.js'
  * transform, and `systemctl reload smbd` at four sites. The owner answers the
  * questions and performs the acts as one:
  *
- *  - ONE revision for a stanza (`revision`, `globalRevision`): the route's
- *    doors and the owner's own `changed` check hash the very same lines, so
- *    the value a confirm was minted on is the value the write is checked
- *    against — under the writer's lock, on the text the writer holds;
- *  - a read, list and get that answer a precise code: `absent` is a state,
- *    and a section Samba knows but ANAS does not manage answers with its own
- *    `section`, never as gone;
+ *  - ONE revision for a stanza (`text.revision`, `text.globalRevision`): the
+ *    route's doors and the owner's own `changed` check hash the very same
+ *    lines, so the value a confirm was minted on is the value the write is
+ *    checked against — under the writer's lock, on the text the writer holds;
+ *  - reads that answer a precise code: `absent` is a state, and a section
+ *    Samba knows but ANAS does not manage answers with its own `section`,
+ *    never as gone;
  *  - the whole change sequence: the surgical write through the config writer
  *    with the `testparm -s` gate on the candidate, the reload ONLY when the
  *    writer wrote, and `after` = the owner's own read of the stanza as the
@@ -39,9 +39,13 @@ export { SMB_OTHER_CONFIG_WARNING } from '../parsers/smb-conf.js'
  * can surface what survived and the command to run. A save that changes
  * nothing writes nothing and reloads nothing (own.5 d).
  *
- * What the CONTENT of a share is stays with the caller: `edit` is the
- * route's pure text edit built from the owner's text edits and questions,
- * run under the writer's lock AFTER the owner's own checks.
+ * What the change IS arrives as data (own.14 b): `create` takes the request
+ * fields with the self-service keys the route resolved, `patch` takes them
+ * with the route's grant predicate, `patchGlobal` the `[global]` fields. The
+ * owner composes the bytes under the writer's lock after its own checks —
+ * the quoted-list refusal answers `quoted-list` (the door says the sentence)
+ * and the grant's companion lines follow `grantParams`. WHICH edits run a
+ * grant stays the route's policy; how smb.conf says it is the owner's.
  *
  * Every operation answers a discriminated union on `code` and returns FACTS:
  * never an operator sentence (the route keeps those; the testparm text the
@@ -75,18 +79,13 @@ export interface ShareItem {
   revision: string
 }
 
-/** Every share in the file. An absent file is `ok` with no items. */
-export type SharesList
-  = | { code: 'ok', items: ShareItem[] }
-    | { code: 'unreadable', path: string, reason: string }
-
 /** One section by name. `ok` can carry a pathless section; `absent` is the file holding no such section. */
 export type ShareGet
   = | { code: 'ok', item: ShareItem }
     | { code: 'absent' }
     | { code: 'unreadable', path: string, reason: string }
 
-/** The shares a file holds, from ONE read: ok / absent / unreadable. Distinct from {@link SharesList}: no revisions. */
+/** The shares a file holds, from ONE read: ok / absent / unreadable. No revisions: a change binds to `text.revision`. */
 export type SharesRead
   = | { code: 'ok', shares: SmbShare[] }
     | { code: 'absent' }
@@ -102,33 +101,44 @@ export interface ReloadReport {
   message: string
 }
 
-/** What the caller's edit decided on the text the writer holds: the new text, or its own last-moment refusal. */
-export type Decision<R>
-  = | { text: string }
-    | { refuse: R }
+/**
+ * What a create is asked to land: the validated request fields and the
+ * self-service keys the route resolved (omitted or `null` per feature: not
+ * written). The owner renders the stanza.
+ */
+export interface ShareCreate { fields: CreateSmbShareRequest, selfService?: SelfServiceKeys }
 
-/** The caller's pure text edit, run under the writer's lock after the owner's checks. */
-export type ShareEdit<R> = (current: string, item: ShareItem | null) => Decision<R>
+/** Does this edit run the share-path grant? The route's policy, as a predicate over the share before and after the change (null: the text holds no managed share to compare). */
+export type GrantRuns = (before: SmbShare | null, after: SmbShare | null) => boolean
+
+/**
+ * What a patch is asked to land: the validated request fields, the
+ * self-service keys the route resolved, and the route's grant predicate —
+ * when it answers true the owner also writes the companion lines
+ * (`inherit acls`, `create mask`, `directory mask`) the stanza lacks
+ * (live proof 0.4.3 F2, re-proof RF1). Omitted predicate: no grant runs.
+ */
+export interface SharePatch { fields: UpdateSmbShareRequest, selfService?: SelfServiceKeys, grantParams?: GrantRuns }
 
 /**
  * What a share change answered: one precise code. `before` is the item the
- * file held when the edit applied (null for a create); `after` is the
+ * file held when the change applied (null for a create); `after` is the
  * owner's own read of the name after the write and reload — never the bytes
  * this job sent. The `[global]` verb answers its own union,
  * {@link GlobalChange}: nothing about `[global]` pretends to be a share item.
  */
-export type ShareChange<R>
+export type ShareChange
   = | { code: 'written', before: ShareItem | null, after: ShareGet, reload: ReloadReport }
-  /** The edit produced the file's own text: nothing was written, no gate ran, nothing reloaded (own.5 d). */
+  /** The change produced the file's own text: nothing was written, no gate ran, nothing reloaded (own.5 d). */
     | { code: 'unchanged', item: ShareItem | null }
   /** create: the name slot is taken — the item's section says whether it is a share or a pathless section. */
     | { code: 'exists', item: ShareItem }
-  /** replace/remove: no managed share under this name — `section` says which of absent or no-path the file holds, so the door can choose its sentence. */
+  /** patch/remove: no managed share under this name — `section` says which of absent or no-path the file holds, so the door can choose its sentence. */
     | { code: 'absent', section: Exclude<SmbSection, { code: 'share' }> }
   /** The revision the change was computed from is not the file's; nothing was written and the item is the file's own now. */
     | { code: 'changed', item: ShareItem }
-  /** The caller's own last-moment check said no; nothing was written. */
-    | { code: 'refused', refusal: R }
+  /** patch: the stanza's `valid users` is quoted and this change edits the list (own.5 c); nothing was written — the door says the sentence. */
+    | { code: 'quoted-list' }
   /** testparm rejected the candidate; nothing was written; `reason` is Samba's own output. */
     | { code: 'invalid', reason: string }
     | { code: 'conflict' }
@@ -146,14 +156,12 @@ export type ShareChange<R>
  * `written` carries only the reload and `unchanged` carries nothing. `absent`
  * and null must never stand for "not modelled".
  */
-export type GlobalChange<R>
+export type GlobalChange
   = | { code: 'written', reload: ReloadReport }
-  /** The edit produced the file's own text: nothing was written, no gate ran, nothing reloaded (own.5 d). */
+  /** The change produced the file's own text: nothing was written, no gate ran, nothing reloaded (own.5 d). */
     | { code: 'unchanged' }
   /** The revision the change was computed from is not the file's; nothing was written and `revision` is the `[global]` revision the file holds now. */
     | { code: 'changed', revision: string }
-  /** The caller's own last-moment check said no; nothing was written. */
-    | { code: 'refused', refusal: R }
   /** testparm rejected the candidate; nothing was written; `reason` is Samba's own output. */
     | { code: 'invalid', reason: string }
     | { code: 'conflict' }
@@ -244,16 +252,15 @@ function changedUnless(revision: string, item: ShareItem, ifRevision: string | u
 }
 
 /**
- * What the sequence itself can answer, as facts only: the caller's refusal
- * (identical in both change unions), testparm's rejection, the writer's own
- * failures, the no-write (`unchanged`, `before` is what the edit would have
- * replaced), and the landed write with what the reload said. Each verb dresses
- * these in its own shape — `written` and `unchanged` differ between the share
- * and the `[global]` union, everything else is the same.
+ * What the sequence itself can answer, as facts only: testparm's rejection,
+ * the writer's own failures, the no-write (`unchanged`, `before` is what the
+ * change would have replaced), and the landed write with what the reload
+ * said. Each verb dresses these in its own shape — `written` and `unchanged`
+ * differ between the share and the `[global]` union, everything else is the
+ * same.
  */
-type Fact<R>
-  = | { code: 'refused', refusal: R }
-    | { code: 'invalid', reason: string }
+type Fact
+  = | { code: 'invalid', reason: string }
     | { code: 'unchanged', before: ShareItem | null }
     | { code: 'written', before: ShareItem | null, reload: ReloadReport }
     | { code: 'conflict' }
@@ -262,19 +269,19 @@ type Fact<R>
 
 /**
  * What the transform decided on the text the writer handed it: the candidate
- * (with what it replaces), a {@link Fact} (refused / unchanged, with nothing
- * written), or the verb's own answer (the slot facts `exists` / `absent`, the
- * `[global]` verb's `changed`) with nothing written.
+ * (with what it replaces), a {@link Fact} (unchanged, with nothing written),
+ * or the verb's own answer (the slot facts `exists` / `absent`, `quoted-list`,
+ * the `[global]` verb's `changed`) with nothing written.
  */
-type Step<R, A>
+type Step<A>
   = | { text: string, before: ShareItem | null }
-    | { fact: Fact<R> }
+    | { fact: Fact }
     | { answer: A }
 
 /**
  * The change sequence. `decide` runs on the text the config writer read under
- * its lock, so the owner's last-moment checks (taken, gone, moved) and the
- * caller's edit apply to the real current file; the `testparm -s` gate reads
+ * its lock, so the owner's last-moment checks (taken, gone, moved) and its own
+ * composition apply to the real current file; the `testparm -s` gate reads
  * the candidate BEFORE the writer commits it, so a rejection leaves the file's
  * bytes untouched. A change whose bytes would not move is `unchanged`:
  * nothing written, no gate, no reload (own.5 d). The reload runs ONLY when
@@ -283,12 +290,12 @@ type Step<R, A>
  * {@link Fact}s; `settle` dresses the final fact in the verb's own union —
  * the share verbs read the name back, `[global]` has no slot to read back.
  */
-async function writeAndReload<R, A>(
+async function writeAndReload<A>(
   executor: CommandExecutor,
   path: string,
   opts: ChangeOptions,
-  decide: (current: string) => Step<R, A>,
-  settle: (fact: Fact<R>) => A | Promise<A>,
+  decide: (current: string) => Step<A>,
+  settle: (fact: Fact) => A | Promise<A>,
 ): Promise<A> {
   opts.onStep?.('writing')
   const applied = await applyConfigChange<ShareItem | null, A>(path, async (current) => {
@@ -321,7 +328,7 @@ async function writeAndReload<R, A>(
 }
 
 /** The share verbs' settle: the fact dressed as a {@link ShareChange}, `written` carrying the owner's own read-back of the name. */
-async function shareSettle<R>(path: string, name: string, fact: Fact<R>): Promise<ShareChange<R>> {
+async function shareSettle(path: string, name: string, fact: Fact): Promise<ShareChange> {
   if (fact.code === 'written')
     return { code: 'written', before: fact.before, after: await get(path, name), reload: fact.reload }
   if (fact.code === 'unchanged')
@@ -330,12 +337,21 @@ async function shareSettle<R>(path: string, name: string, fact: Fact<R>): Promis
 }
 
 /** `[global]`'s settle: the fact dressed as a {@link GlobalChange} — `written` carries only the reload, `unchanged` carries nothing. */
-function globalSettle<R>(fact: Fact<R>): GlobalChange<R> {
+function globalSettle(fact: Fact): GlobalChange {
   if (fact.code === 'written')
     return { code: 'written', reload: fact.reload }
   if (fact.code === 'unchanged')
     return { code: 'unchanged' }
   return fact
+}
+
+/**
+ * The managed share as this text would hold it once the fields are laid over
+ * it, read back without writing (own.14 b). One derivation: `preview` and
+ * `patch` both go through the same `updateShare` composition.
+ */
+function preview(text: string, name: string, fields: UpdateSmbShareRequest): SmbShare | null {
+  return getShare(updateShare(text, name, fields), name)
 }
 
 /** The shares this text holds — the same list GET /shares/smb answers from; a pathless section is not a share. */
@@ -344,20 +360,9 @@ const sharesIn = (text: string): SmbShare[] => parseSmbConf(text).shares
 /** The `[global]` read-model of this text. */
 const global = (text: string): SmbGlobalConfig => parseSmbConf(text).global
 
-/** The shares the file holds, from ONE read (the exports `pathsOf` shape); ask this rather than {@link list}, whose items carry revisions. */
+/** The shares the file holds, from ONE read (the exports `pathsOf` shape): ok / absent / unreadable, no revisions. */
 async function sharesOf(path: string): Promise<SharesRead> {
   return readDerived(smbConfFile, path, text => ({ shares: sharesIn(text) }))
-}
-
-/**
- * Every share in the file, one item per share, in file order. The lister is
- * the owner's own `sharesIn` — the very list GET /shares/smb answers from — so
- * the owner's list and the route's list can never disagree; a pathless section
- * is not a share and is not listed (doors that address it by name ask `get`,
- * which answers its section).
- */
-async function list(path: string): Promise<SharesList> {
-  return listItems(smbConfFile, path, text => sharesIn(text).map(share => share.name), itemFor)
 }
 
 /**
@@ -370,36 +375,35 @@ async function get(path: string, name: string): Promise<ShareGet> {
   return readItem(smbConfFile, path, text => itemFor(text, name))
 }
 
-/** Add a share: `exists` when the name slot (a share OR a pathless section) is taken. */
-async function create<R>(
+/** Add a share — the owner renders the stanza from the request fields and the resolved keys. `exists` when the name slot (a share OR a pathless section) is taken. */
+async function create(
   executor: CommandExecutor,
   path: string,
-  name: string,
-  edit: ShareEdit<R>,
+  share: ShareCreate,
   opts: ChangeOptions = {},
-): Promise<ShareChange<R>> {
+): Promise<ShareChange> {
+  const name = share.fields.name
   const found = await get(path, name)
   if (found.code === 'unreadable')
     return found
   if (found.code === 'ok')
     return { code: 'exists', item: found.item }
-  return writeAndReload<R, ShareChange<R>>(executor, path, opts, (current) => {
+  return writeAndReload<ShareChange>(executor, path, opts, (current) => {
     // The last-moment backstop: a section for the name appeared while the
     // change waited — the file keeps its bytes.
     const now = itemFor(current, name)
     if (now !== null)
       return { answer: { code: 'exists', item: now } }
-    const decision = edit(current, null)
-    if ('refuse' in decision)
-      return { fact: { code: 'refused', refusal: decision.refuse } }
-    if (decision.text === current)
-      return { fact: { code: 'unchanged', before: null } }
-    return { text: decision.text, before: null }
+    return { text: addShare(current, share.fields, share.selfService), before: null }
   }, fact => shareSettle(path, name, fact))
 }
 
 /**
- * Replace a managed share with the caller's edit. `ifRevision` is checked
+ * Change a managed share (own.14 b). Under the writer's lock and after the
+ * owner's own checks, the owner runs what the route's callback ran before: the
+ * quoted-list refusal on the current text (own.5 c — the door says the
+ * sentence), the field and self-service composition, and the grant's companion
+ * lines when `grantParams` says the edit runs a grant. `ifRevision` is checked
  * twice: on the first read and again under the config writer's lock, on the
  * text the writer actually holds — a stanza that moved while the change
  * waited answers `changed` with the item in the file now, and nothing is
@@ -407,13 +411,13 @@ async function create<R>(
  * `absent` with its section, the same fact the route's last-moment backstop
  * answered before this owner existed.
  */
-async function replace<R>(
+async function patch(
   executor: CommandExecutor,
   path: string,
   name: string,
-  edit: ShareEdit<R>,
+  change: SharePatch,
   opts: ChangeOptions = {},
-): Promise<ShareChange<R>> {
+): Promise<ShareChange> {
   const read = await smbConfFile.read(path)
   if (read.code === 'unreadable')
     return read
@@ -426,7 +430,7 @@ async function replace<R>(
   const moved = changedUnless(found.revision, found, opts.ifRevision)
   if (moved !== null)
     return moved
-  return writeAndReload<R, ShareChange<R>>(executor, path, opts, (current) => {
+  return writeAndReload<ShareChange>(executor, path, opts, (current) => {
     const now = itemFor(current, name)
     if (now === null)
       return { answer: { code: 'absent', section: { code: 'absent' } } }
@@ -435,26 +439,36 @@ async function replace<R>(
     const late = changedUnless(now.revision, now, opts.ifRevision)
     if (late !== null)
       return { answer: late }
-    const decision = edit(current, now)
-    if ('refuse' in decision)
-      return { fact: { code: 'refused', refusal: decision.refuse } }
-    if (decision.text === current)
+    // The quoted-list gate's last-moment twin: a list hand-quoted after the
+    // route's recheck is refused here, on the text about to be rewritten,
+    // never overwritten by the request's list.
+    if (quotedValidUsersEditRefused(current, name, change.fields.validUsers))
+      return { answer: { code: 'quoted-list' } }
+    const next = updateShare(current, name, change.fields, change.selfService)
+    // Which edits run a grant is the route's policy (`grantParams`); how
+    // smb.conf says it is here: `inherit acls`, `create mask` and
+    // `directory mask`, each only when the stanza does not set it under any
+    // spelling (an operator's value stands).
+    const composed = change.grantParams?.(getShare(current, name), getShare(next, name))
+      ? addMissingGrantParams(next, name)
+      : next
+    if (composed === current)
       return { fact: { code: 'unchanged', before: now } }
-    return { text: decision.text, before: now }
+    return { text: composed, before: now }
   }, fact => shareSettle(path, name, fact))
 }
 
 /**
  * Remove a managed share (`removeShare` — every section Samba merges into
  * the service). The same "there" and the same double revision check as
- * `replace`; no edit: the stanza goes as the parser removes it.
+ * `patch`; no edit: the stanza goes as the parser removes it.
  */
 async function remove(
   executor: CommandExecutor,
   path: string,
   name: string,
   opts: ChangeOptions = {},
-): Promise<ShareChange<never>> {
+): Promise<ShareChange> {
   const read = await smbConfFile.read(path)
   if (read.code === 'unreadable')
     return read
@@ -467,7 +481,7 @@ async function remove(
   const moved = changedUnless(found.revision, found, opts.ifRevision)
   if (moved !== null)
     return moved
-  return writeAndReload<never, ShareChange<never>>(executor, path, opts, (current) => {
+  return writeAndReload<ShareChange>(executor, path, opts, (current) => {
     const now = itemFor(current, name)
     if (now === null)
       return { answer: { code: 'absent', section: { code: 'absent' } } }
@@ -481,20 +495,20 @@ async function remove(
 }
 
 /**
- * Replace the `[global]` stanza with the caller's edit. Its object is the
- * stanza Samba merges under `[global]`, or its absence; `ifRevision` is
- * `globalRevision` of the text the confirm was bound to, checked again under
- * the writer's lock — a `changed` answer names the `[global]` revision the
- * file holds now. The verb answers {@link GlobalChange}: No ShareItem spells
- * `[global]`, so no answer carries one, and a write is reported by its reload
- * alone.
+ * Change the `[global]` stanza (own.14 b: the owner composes the fields).
+ * Its object is the stanza Samba merges under `[global]`, or its absence;
+ * `ifRevision` is `globalRevision` of the text the confirm was bound to,
+ * checked again under the writer's lock — a `changed` answer names the
+ * `[global]` revision the file holds now. The verb answers
+ * {@link GlobalChange}: No ShareItem spells `[global]`, so no answer carries
+ * one, and a write is reported by its reload alone.
  */
-async function replaceGlobal<R>(
+async function patchGlobal(
   executor: CommandExecutor,
   path: string,
-  edit: ShareEdit<R>,
+  fields: UpdateSmbGlobalConfigRequest,
   opts: ChangeOptions = {},
-): Promise<GlobalChange<R>> {
+): Promise<GlobalChange> {
   const read = await smbConfFile.read(path)
   if (read.code === 'unreadable')
     return read
@@ -502,35 +516,27 @@ async function replaceGlobal<R>(
   const revision = globalRevision(text)
   if (!revisionHolds(revision, opts.ifRevision))
     return { code: 'changed', revision }
-  return writeAndReload<R, GlobalChange<R>>(executor, path, opts, (current) => {
+  return writeAndReload<GlobalChange>(executor, path, opts, (current) => {
     const late = globalRevision(current)
     if (!revisionHolds(late, opts.ifRevision))
       return { answer: { code: 'changed', revision: late } }
-    const decision = edit(current, null)
-    if ('refuse' in decision)
-      return { fact: { code: 'refused', refusal: decision.refuse } }
-    if (decision.text === current)
+    const next = updateGlobal(current, fields)
+    if (next === current)
       return { fact: { code: 'unchanged', before: null } }
-    return { text: decision.text, before: null }
+    return { text: next, before: null }
   }, globalSettle)
 }
 
 /**
- * The smb.conf operations. `revision`/`globalRevision` are the ONE derivations
- * the route's doors bind through, so a confirm and the owner's `changed` check
- * never hash different lines. Text questions and edits are reached here, not
- * by importing the parser (own.12 b): a name that only forwards is the parser
- * function itself.
+ * PURE views over text the caller already holds (own.14 b): what a text means,
+ * answered on the text alone — no file, no lock, no side effect.
+ * `revision`/`globalRevision` are the ONE derivations the route's doors bind
+ * through, so a confirm and the owner's `changed` check never hash different
+ * lines. A name that only forwards is the parser function itself (own.12 b).
  */
-export const smbShares = {
-  revision: stanzaRevision,
-  globalRevision,
-  list,
-  get,
-  /** The shares the file holds, from one read: ok / absent / unreadable. */
-  sharesOf,
+const textViews = {
   /** The shares this text holds, one per service Samba serves. */
-  sharesIn,
+  shares: sharesIn,
   /** What this text holds under this name: a managed share, a pathless section, or nothing. */
   section: smbSection,
   /** The managed share this text holds under this name, or null. */
@@ -543,24 +549,34 @@ export const smbShares = {
   identityReferences: findIdentityReferences,
   /** Every recycle-purge candidate this text holds. */
   recycleTargets: recyclePurgeTargets,
-  sectionKey: smbSectionKey,
-  hasCustomVfsObjects,
-  /** The custom-`vfs objects` refusal sentence. */
-  customVfsRefusal,
+  /** The revision a share change binds to — the stanza's own lines, or null when the text holds no such share slot. */
+  revision: stanzaRevision,
+  /** The revision a `[global]` change binds to. */
+  globalRevision,
   /** Must this edit be refused because the stanza's `valid users` list is quoted? */
   quotedListRefused: quotedValidUsersEditRefused,
-  /** The quoted-account-list refusal sentence. */
-  quotedListMessage: quotedValidUsersMessage,
-  /** The sentence for a section of this name that has no path. */
-  noPathMessage: smbSectionNoPathMessage,
-  /** The sentence for a create onto a name a pathless section holds. */
-  nameTakenMessage: smbSectionNameTakenMessage,
-  addShare,
-  updateShare,
-  addMissingGrantParams,
-  updateGlobal,
+  /** The share as this text would hold it after the fields are laid over it — what the grant will answer to, without writing. */
+  preview,
+}
+
+/**
+ * The smb.conf operations: the one read (`sharesOf`) and the four changes.
+ * What a text MEANS is asked through {@link textViews}; what one share NAME or
+ * RECORD answers lives with the record (services/smb-share.ts). The changes
+ * take data, not callbacks: the owner composes the bytes under the writer's
+ * lock, after its own checks, in the one sequence.
+ */
+export const smbShares = {
+  /** The shares the file holds, from one read: ok / absent / unreadable. */
+  sharesOf,
+  /** Add a share: the request fields and the resolved self-service keys in, the owner renders the stanza. */
   create,
-  replace,
+  /** Change a managed share: the request fields, the resolved keys and the route's grant predicate. */
+  patch,
+  /** Remove a managed share: the stanza goes as the parser removes it. */
   remove,
-  replaceGlobal,
+  /** Change the `[global]` stanza. */
+  patchGlobal,
+  /** The PURE views over text the caller already holds. */
+  text: textViews,
 }

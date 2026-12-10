@@ -1,14 +1,16 @@
-import type { CreateSmbShareRequest } from '@anas/shared'
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import { smbShares } from '../smb-conf-owner.js'
+import { customVfsRefusal, hasCustomVfsObjects, nameTakenMessage, noPathMessage, quotedListMessage, sectionKey } from '../smb-share.js'
 
 /**
  * The smb.conf owner's text and file QUESTIONS (own.12 b): the one door a
- * consumer reaches instead of importing the parser. Each question is pinned
+ * consumer reaches instead of importing the parser — text views under
+ * `smbShares.text` (own.14 b), record questions from the record's home
+ * (services/smb-share.ts). Each question is pinned
  * over the four states that decide its answer — an absent file, an unreadable
  * file (a directory at the path), a file that loads other configuration (an
  * `include`), and a file with two sections of one name (Samba merges them into
@@ -77,105 +79,84 @@ const QUOTED = [
 describe('the smb.conf owner questions', () => {
   describe('over text', () => {
     it('sharesIn: one share per service, so two sections of one name are one share; empty text holds none', () => {
-      const shares = smbShares.sharesIn(MERGED)
+      const shares = smbShares.text.shares(MERGED)
       assert.equal(shares.length, 1)
       assert.equal(shares[0].name, 'media')
       assert.equal(shares[0].path, '/tank/media')
-      assert.deepEqual(smbShares.sharesIn(''), [])
+      assert.deepEqual(smbShares.text.shares(''), [])
     })
 
     it('section: a managed share, a pathless section, or absent', () => {
-      const found = smbShares.section(MERGED, 'media')
+      const found = smbShares.text.section(MERGED, 'media')
       assert.equal(found.code, 'share')
       if (found.code === 'share')
         assert.equal(found.share.path, '/tank/media')
-      assert.deepEqual(smbShares.section(PATHLESS, 'scanner'), { code: 'no-path', name: 'scanner' })
-      assert.deepEqual(smbShares.section(MERGED, 'photos'), { code: 'absent' })
-      assert.deepEqual(smbShares.section(MERGED, 'global'), { code: 'absent' })
+      assert.deepEqual(smbShares.text.section(PATHLESS, 'scanner'), { code: 'no-path', name: 'scanner' })
+      assert.deepEqual(smbShares.text.section(MERGED, 'photos'), { code: 'absent' })
+      assert.deepEqual(smbShares.text.section(MERGED, 'global'), { code: 'absent' })
     })
 
     it('share: the managed share or null, and a pathless section is not a share', () => {
-      assert.equal(smbShares.share(MERGED, 'media')?.path, '/tank/media')
-      assert.equal(smbShares.share(PATHLESS, 'scanner'), null)
-      assert.equal(smbShares.share(MERGED, 'photos'), null)
+      assert.equal(smbShares.text.share(MERGED, 'media')?.path, '/tank/media')
+      assert.equal(smbShares.text.share(PATHLESS, 'scanner'), null)
+      assert.equal(smbShares.text.share(MERGED, 'photos'), null)
     })
 
     it('global: the [global] read-model, and the default when the text holds no [global]', () => {
-      assert.equal(smbShares.global(INCLUDE).workgroup, 'WORKGROUP')
-      assert.equal(smbShares.global('').workgroup, '')
+      assert.equal(smbShares.text.global(INCLUDE).workgroup, 'WORKGROUP')
+      assert.equal(smbShares.text.global('').workgroup, '')
     })
 
     it('otherConfiguration: every directive that loads configuration ANAS does not read, with its file line', () => {
-      assert.deepEqual(smbShares.otherConfiguration(INCLUDE), [
+      assert.deepEqual(smbShares.text.otherConfiguration(INCLUDE), [
         { kind: 'include', value: '/etc/samba/extra.conf', line: 3 },
         { kind: 'registry', value: '', line: 4 },
         { kind: 'config-file', value: '/etc/samba/other.conf', line: 5 },
       ])
-      assert.deepEqual(smbShares.otherConfiguration(MERGED), [])
+      assert.deepEqual(smbShares.text.otherConfiguration(MERGED), [])
     })
 
     it('identityReferences: a merged section reports the account once per parameter', () => {
-      assert.deepEqual(smbShares.identityReferences(MERGED, 'alice', false), [{ share: 'media', parameter: 'valid users' }])
-      assert.deepEqual(smbShares.identityReferences(MERGED, 'bob', false), [])
+      assert.deepEqual(smbShares.text.identityReferences(MERGED, 'alice', false), [{ share: 'media', parameter: 'valid users' }])
+      assert.deepEqual(smbShares.text.identityReferences(MERGED, 'bob', false), [])
     })
 
     it('recycleTargets: the stanza with a repository and its purge marker', () => {
-      assert.deepEqual(smbShares.recycleTargets(RECYCLE), [{ share: 'bin', path: '/tank/bin', repository: '#recycle', days: 30 }])
-      assert.deepEqual(smbShares.recycleTargets(MERGED), [])
+      assert.deepEqual(smbShares.text.recycleTargets(RECYCLE), [{ share: 'bin', path: '/tank/bin', repository: '#recycle', days: 30 }])
+      assert.deepEqual(smbShares.text.recycleTargets(MERGED), [])
     })
 
     it('sectionKey: Samba\'s service identity folds to its class\'s lowest code point and collapses a whitespace run, and every [global] spelling', () => {
-      assert.equal(smbShares.sectionKey('PUB  LIC'), 'PUB LIC')
-      assert.equal(smbShares.sectionKey('Media'), 'MEDIA')
-      assert.equal(smbShares.sectionKey('GLOBAL'), 'global')
-      assert.equal(smbShares.sectionKey('Global'), 'global')
+      assert.equal(sectionKey('PUB  LIC'), 'PUB LIC')
+      assert.equal(sectionKey('Media'), 'MEDIA')
+      assert.equal(sectionKey('GLOBAL'), 'global')
+      assert.equal(sectionKey('Global'), 'global')
     })
 
     it('hasCustomVfsObjects and customVfsRefusal: a line outside the composer is custom', () => {
-      const custom = smbShares.sharesIn(CUSTOM_VFS)[0]
-      const plain = smbShares.sharesIn(NO_VFS)[0]
-      assert.equal(smbShares.hasCustomVfsObjects(custom), true)
-      assert.equal(smbShares.hasCustomVfsObjects(plain), false)
-      assert.match(smbShares.customVfsRefusal('media'), /custom vfs objects line/)
+      const custom = smbShares.text.shares(CUSTOM_VFS)[0]
+      const plain = smbShares.text.shares(NO_VFS)[0]
+      assert.equal(hasCustomVfsObjects(custom), true)
+      assert.equal(hasCustomVfsObjects(plain), false)
+      assert.match(customVfsRefusal('media'), /custom vfs objects line/)
     })
 
     it('quotedListRefused: a quoted list is refused for a changed list, never for an untouched one', () => {
-      assert.equal(smbShares.quotedListRefused(QUOTED, 'media', ['someone']), true)
-      assert.equal(smbShares.quotedListRefused(QUOTED, 'media', undefined), false)
-      assert.equal(smbShares.quotedListRefused(NO_VFS, 'media', ['someone']), false)
-      assert.match(smbShares.quotedListMessage('media'), /uses quoted names/)
+      assert.equal(smbShares.text.quotedListRefused(QUOTED, 'media', ['someone']), true)
+      assert.equal(smbShares.text.quotedListRefused(QUOTED, 'media', undefined), false)
+      assert.equal(smbShares.text.quotedListRefused(NO_VFS, 'media', ['someone']), false)
+      assert.match(quotedListMessage('media'), /uses quoted names/)
     })
 
     it('noPathMessage and nameTakenMessage describe the section they name', () => {
-      assert.match(smbShares.noPathMessage('scanner'), /section '\[scanner\]' without a path/)
-      assert.match(smbShares.nameTakenMessage('scanner'), /already has a section '\[scanner\]'/)
+      assert.match(noPathMessage('scanner'), /section '\[scanner\]' without a path/)
+      assert.match(nameTakenMessage('scanner'), /already has a section '\[scanner\]'/)
     })
 
-    it('addShare appends a stanza to the text', () => {
-      const req: CreateSmbShareRequest = { name: 'photos', path: '/tank/photos' }
-      const text = smbShares.addShare('', req)
-      assert.ok(text.startsWith('[photos]\n'))
-      assert.ok(text.includes('path = /tank/photos'))
-    })
-
-    it('updateShare writes the changed keys only, keeping the rest of the text', () => {
-      const text = smbShares.updateShare(MERGED, 'media', { comment: 'hello' })
-      assert.ok(text.includes('comment = hello'))
-      assert.ok(text.includes('valid users = alice'))
-      assert.ok(text.includes('workgroup = WORKGROUP'))
-    })
-
-    it('addMissingGrantParams adds the grant parameters a stanza lacks', () => {
-      const text = smbShares.addMissingGrantParams(MERGED, 'media')
-      assert.ok(text.includes('inherit acls = yes'))
-      assert.ok(text.includes('create mask = 0664'))
-      assert.ok(text.includes('directory mask = 0775'))
-    })
-
-    it('updateGlobal writes the changed [global] keys only', () => {
-      const text = smbShares.updateGlobal(MERGED, { workgroup: 'OTHER' })
-      assert.ok(text.includes('workgroup = OTHER'))
-      assert.ok(text.includes('valid users = alice'))
+    it('preview: the share as the text would hold it after the fields are laid over it', () => {
+      assert.equal(smbShares.text.preview(MERGED, 'media', { comment: 'hello' })?.comment, 'hello')
+      assert.equal(smbShares.text.preview(MERGED, 'media', {})?.path, '/tank/media')
+      assert.equal(smbShares.text.preview(MERGED, 'photos', { comment: 'x' }), null)
     })
   })
 

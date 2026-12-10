@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { smbShares } from '../services/smb-conf-owner.js'
 import { scanOwners } from './owner-scan.js'
 
 /**
@@ -293,7 +294,7 @@ for (const owner of OWNERS) {
  * entries: the owner file is the only importer. The scan skips `__tests__`
  * directories (a parser's own test may import it).
  */
-const PARSER_BOUNDARIES: { label: string, parser: string, home: string, planted: Planted[] }[] = [
+const PARSER_BOUNDARIES: { label: string, parser: string, home: string, planted: Planted[], allows?: AllowEntry[] }[] = [
   { label: 'fstab', parser: 'parsers/fstab.js', home: 'services/fstab-owner.ts', planted: [
     { file: 'breaks-import.ts', text: 'import { parseFstab } from \'../parsers/fstab.js\'\n' },
     { file: 'breaks-dynamic.ts', text: 'const late = () => import(\'../parsers/fstab.js\')\n' },
@@ -309,6 +310,8 @@ const PARSER_BOUNDARIES: { label: string, parser: string, home: string, planted:
   { label: 'smb.conf', parser: 'parsers/smb-conf.js', home: 'services/smb-conf-owner.ts', planted: [
     { file: 'breaks-import.ts', text: 'import { parseSmbConf } from \'../parsers/smb-conf.js\'\n' },
     { file: 'breaks-dynamic.ts', text: 'const late = () => import(\'../parsers/smb-conf.js\')\n' },
+  ], allows: [
+    { rule: 'parser-import', file: 'services/smb-share.ts', pattern: /from '\.\.\/parsers\/smb-conf\.js'/, max: 1, reason: 'services/smb-share.ts is the share record\'s home (own.14 b): sectionKey folds with the parser\'s Samba table, hasCustomVfsObjects with its composer, and the custom-vfs sentence is thrown by the parser\'s own in-job guard — the record holds direct references instead of moving the definitions' },
   ] },
 ]
 
@@ -321,8 +324,12 @@ for (const boundary of PARSER_BOUNDARIES) {
       message: `imports ${boundary.parser} outside its owner: ask ${boundary.home}`,
     }
 
-    it('no production file imports the parser outside its owner', () => {
-      assert.deepEqual(scanOwners(SRC, [rule], []).hits.map(h => `${h.file}:${h.line}`), [])
+    it('no production file imports the parser outside its owner and its allowed doors', () => {
+      assert.deepEqual(scanOwners(SRC, [rule], boundary.allows ?? []).hits.map(h => `${h.file}:${h.line}`), [])
+    })
+
+    it('every allow entry still allows something real', () => {
+      assert.deepEqual(scanOwners(SRC, [rule], boundary.allows ?? []).gone.map(e => `${e.rule} in ${e.file} — ${e.reason}`), [])
     })
 
     it('a planted static or dynamic import trips the rule, and a commented one does not', () => {
@@ -369,6 +376,89 @@ describe('the shared change sequence: one lock-held edit with a decision, one ca
 
   it('every allow entry still allows something real', () => {
     assert.deepEqual(scan.gone.map(scan.describeGone), [])
+  })
+})
+
+/**
+ * The owner's surface (own.14 b): ONE read, FOUR changes and ONE group of pure
+ * text views. A consumer asks the read, hands a change as data, reads a text
+ * through `text`, and asks the share RECORD (services/smb-share.ts) what a
+ * name or a record means. A new name here is a deliberate edit to this list —
+ * the surface is the contract, not the file.
+ */
+describe('the smb.conf owner surface: one read, four changes, one group of text views', () => {
+  it('the members of smbShares are exactly the read, the four changes and the text group', () => {
+    assert.deepEqual(Object.keys(smbShares), ['sharesOf', 'create', 'patch', 'remove', 'patchGlobal', 'text'])
+  })
+
+  it('the members of smbShares.text are exactly the pure views over text', () => {
+    assert.deepEqual(
+      Object.keys(smbShares.text),
+      ['shares', 'section', 'share', 'global', 'otherConfiguration', 'identityReferences', 'recycleTargets', 'revision', 'globalRevision', 'quotedListRefused', 'preview'],
+    )
+  })
+})
+
+/**
+ * The four composition functions (own.14 b): they write smb.conf bytes, so the
+ * owner composes inside its verbs and no other production file imports or calls
+ * them — `addShare` lives in `create`, `updateShare` in `patch` and
+ * `text.preview`, `addMissingGrantParams` in `patch`, `updateGlobal` in
+ * `patchGlobal`. The parser's own definitions are the single allow entry.
+ */
+const COMPOSITION_RULES: OwnerRule[] = [
+  { name: 'composition', re: /import\s*\{[^}]*\b(?:addShare|updateShare|addMissingGrantParams|updateGlobal)\b|\b(?:addShare|updateShare|addMissingGrantParams|updateGlobal)\s*\(/, home: 'services/smb-conf-owner.ts', message: 'composes smb.conf text outside the owner: ask smbShares.create / patch / patchGlobal (services/smb-conf-owner.ts, own.14 b)' },
+]
+
+const COMPOSITION_ALLOWS: AllowEntry[] = [
+  { rule: 'composition', file: 'parsers/smb-conf.ts', pattern: /export function (addShare|updateShare|addMissingGrantParams|updateGlobal)\(/, max: 4, reason: 'the parser DEFINES the four compositions; the owner holds the only calls (own.14 b)' },
+]
+
+describe('the smb.conf compositions: only the owner calls them', () => {
+  const scan = scanOwners(SRC, COMPOSITION_RULES, COMPOSITION_ALLOWS)
+
+  it('no production file imports or calls a composition outside the owner', () => {
+    assert.deepEqual(scan.hits.map(scan.describeHit), [])
+  })
+
+  it('every allow entry still allows something real', () => {
+    assert.deepEqual(scan.gone.map(scan.describeGone), [])
+  })
+})
+
+describe('the composition scan proves each rule (and the comment fence) on planted files', () => {
+  const planted: Planted[] = [
+    { file: 'breaks-import.ts', text: 'import { addShare } from \'../parsers/smb-conf.js\'\nconst next = addShare(text, req)\n' },
+    { file: 'breaks-call.ts', text: 'const next = updateShare(text, \'media\', req)\n' },
+    { file: 'breaks-grant-call.ts', text: 'const next = addMissingGrantParams(text, \'media\')\n' },
+    { file: 'breaks-global-call.ts', text: 'const next = updateGlobal(text, req)\n' },
+    { file: 'commented.ts', text: [
+      '// import { addShare } from \'../parsers/smb-conf.js\'',
+      '// const next = addShare(text, req)',
+      '/* const next = updateShare(text, \'media\', req) */',
+      'const nothing = 1',
+      '',
+    ].join('\n') },
+  ]
+  const root = mkdtempSync(join(tmpdir(), 'smb-compositions-'))
+  for (const p of planted)
+    writeFileSync(join(root, p.file), p.text)
+  const scan = scanOwners(root, COMPOSITION_RULES, [])
+
+  it('each planted file is reported once per matching line; the commented file is not reported', () => {
+    assert.deepEqual(scan.hits.map(h => `${h.file} ${h.rule}`).sort(), [
+      'breaks-call.ts composition',
+      'breaks-global-call.ts composition',
+      'breaks-grant-call.ts composition',
+      'breaks-import.ts composition',
+      'breaks-import.ts composition',
+    ])
+  })
+
+  it('a hit names the file and line and says which owner to ask', () => {
+    const hit = scan.hits.find(h => h.file === 'breaks-call.ts')!
+    assert.equal(hit.line, 1)
+    assert.match(scan.describeHit(hit), /^breaks-call\.ts:1: .*composes smb.conf text outside the owner: ask smbShares\.create \/ patch \/ patchGlobal \(services\/smb-conf-owner\.ts, own\.14 b\)$/)
   })
 })
 

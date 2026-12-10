@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { quotedListMessage } from '../../services/smb-share.js'
 import {
   addMissingGrantParams,
   addShare,
@@ -21,7 +22,6 @@ import {
   parseShadowFormatBucket,
   parseSmbConf,
   quotedValidUsersEditRefused,
-  quotedValidUsersMessage,
   recyclePurgeTargets,
   removeShare,
   serializeDoc,
@@ -1917,6 +1917,6 @@ describe('quoted valid users — an edit of a quoted account list is refused (ow
 
   it('the sentence names the share and points at smb.conf (one function holds it)', () => {
     const approved = 'The account list of share \'domain\' uses quoted names, which ANAS does not edit. Change `valid users` in smb.conf directly; the other settings of this share can still be changed here.'
-    assert.equal(quotedValidUsersMessage('domain'), approved)
+    assert.equal(quotedListMessage('domain'), approved)
   })
 })

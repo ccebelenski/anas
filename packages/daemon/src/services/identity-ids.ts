@@ -339,7 +339,7 @@ function readSharePaths(o: OwnershipReadOpts): Promise<string[] | { unreadable: 
       return { unreadable: '/etc/exports (the NFS export paths)' }
     // An absent file is an empty one: it names no path.
     return [
-      ...(smbConf.code === 'ok' ? smbShares.sharesIn(smbConf.text).map(s => s.path) : []),
+      ...(smbConf.code === 'ok' ? smbShares.text.shares(smbConf.text).map(s => s.path) : []),
       ...(exportsRead.code === 'ok' ? nfsExports.pathsIn(exportsRead.text) : []),
     ]
   })

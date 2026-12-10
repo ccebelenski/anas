@@ -931,11 +931,6 @@ export function quotedValidUsersEditRefused(text: string, name: string, wanted: 
   return shown.length !== wanted.length || shown.some((entry, i) => entry !== wanted[i])
 }
 
-/** The refusal's sentence (operator-approved; do not reword). */
-export function quotedValidUsersMessage(name: string): string {
-  return `The account list of share '${name}' uses quoted names, which ANAS does not edit. Change \`valid users\` in smb.conf directly; the other settings of this share can still be changed here.`
-}
-
 /**
  * Build an SmbShare from a section's definitions, or null if it has no path —
  * such sections (e.g. `[homes]`, `[printers]`) are not path-based file shares
@@ -1052,16 +1047,6 @@ export function getShare(text: string, name: string): SmbShare | null {
  */
 export function hasShare(text: string, name: string): boolean {
   return smbSection(text, name).code !== 'absent'
-}
-
-/** A door asked for a share by name and the file has a section of that name without a path. */
-export function smbSectionNoPathMessage(name: string): string {
-  return `smb.conf has a section '[${name}]' without a path; ANAS does not manage it. Edit the file to change it.`
-}
-
-/** A create asked for a name a pathless section already holds. */
-export function smbSectionNameTakenMessage(name: string): string {
-  return `smb.conf already has a section '[${name}]'. It has no path, so ANAS does not list it; choose another name.`
 }
 
 /**
