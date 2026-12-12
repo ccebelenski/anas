@@ -627,6 +627,10 @@ export async function ahrBootScan(executor: CommandExecutor, opts: BootScanOptio
               log(`ahr.boot pool=${target.name} rung=mount result=refused detail=${mount.message}`)
               await leftUnmounted(`${mount.message}.`)
               break
+            case 'unchecked':
+              log(`ahr.boot pool=${target.name} rung=mount result=unchecked detail=${mount.message}`)
+              await leftUnmounted(`${mount.message}.`)
+              break
             case 'mount-failed':
               log(`ahr.boot pool=${target.name} rung=mount result=failed detail=${mount.detail}`)
               await leftUnmounted(`mounting it at '${mount.mountpoint}' failed: ${mount.detail}.`)

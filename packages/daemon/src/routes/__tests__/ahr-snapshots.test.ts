@@ -18,6 +18,7 @@ import { writeIntent } from '../../services/ahr-intent.js'
 import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS } from '../../services/ahr-topology.js'
 import { AHR_SNAPSHOT_DELETE_PRESENTATION_ONLY, AHR_SNAPSHOT_ROLLBACK_PRESENTATION_ONLY, ahrSnapshotRoutes } from '../ahr-snapshots.js'
 import { jobRoutes } from '../jobs.js'
+import { answerLinkProbes } from './link-probes.js'
 import { settleJobs } from './settle-jobs.js'
 
 /**
@@ -159,6 +160,10 @@ function buildExecutor(opts: { subvol?: string, lvAttr?: string, mountpoint?: st
   executor.addFixture({ command: '/usr/bin/mount', result: { stdout: '', stderr: '', exitCode: 0 } })
   executor.addFixture({ command: '/usr/bin/umount', result: { stdout: '', stderr: '', exitCode: 0 } })
   executor.addFixture({ command: '/usr/bin/mv', result: { stdout: '', stderr: '', exitCode: 0 } })
+  // cr5.mt rule 1: the rollback door's bounded path walk reads the REAL tmpdir
+  // this pool's mountpoint stands on (link-probes.ts) — a P2 swap of the
+  // parent to a symlink must be seen, not answered 127 → 503.
+  answerLinkProbes(executor, 'real')
   return executor
 }
 

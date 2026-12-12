@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createServer } from '../../server.js'
 import { serveBlankInventoryDisks } from './inventory-stub.js'
+import { answerLinkProbes, STAT_TIMED_OUT, statFailure } from './link-probes.js'
 import { settleJobs } from './settle-jobs.js'
 
 /**
@@ -48,6 +49,19 @@ const IDENTITY_HEADERS = {
   'x-anas-request-id': randomUUID(),
 }
 const JSON_HEADERS = { ...IDENTITY_HEADERS, 'content-type': 'application/json' }
+
+/**
+ * Build a mock server whose mount-door link probes (`stat -c %F`, `realpath -e`)
+ * run against the REAL temp tree the test plants its symlinks in, not the mock
+ * (cr5.mt rule 1: the doors read through bounded children; a mock that answers
+ * them with the capacity fixture fails the walk open). Everything else — mount,
+ * zfs, findmnt — stays mocked. See link-probes.ts.
+ */
+function serve(): ReturnType<typeof createServer> {
+  const server = createServer({ mock: true, logger: false })
+  answerLinkProbes((server as unknown as { executor: MockExecutor }).executor, 'real')
+  return server
+}
 
 function refusalIs(res: Awaited<ReturnType<FastifyInstance['inject']>>): string {
   assert.equal(res.statusCode, 409, res.body)
@@ -168,7 +182,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('refuses /root/.ssh with the shared 409 — the credential tree cr.18 let pass', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       const message = refusalIs(await create('/root/.ssh'))
       assert.match(message, /protected/)
@@ -177,13 +191,13 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('refuses /var/spool/cron and /var/lib/pve with the shared 409', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       refusalIs(await create('/var/spool/cron'))
       refusalIs(await create('/var/lib/pve'))
     })
 
     it('a planted symlink in the PARENT chain is refused by realpath, not the lexical list', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       // A legal-looking mountpoint under a real directory that is actually a
       // symlink to /etc — the typed path trips nothing, the resolved one does.
       const mnt = join(dir, 'mnt')
@@ -201,7 +215,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
       // mounts door's legal-202 shapes use the tmpdir — never the host's /mnt.
       // The /mnt/anas-* and /srv legal shapes are proven through the pool door
       // below, whose `-m` argv the mock swallows.
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       const mp = join(dir, 'anas-legal')
       const res = await create(mp, true) // mountNow: the job runs the mount argv
@@ -218,7 +232,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('cr.52r D3 — the mountNow job mounts DIRECTLY through the daemon-opened dir: argv carries /proc/self/fd/3, fdPaths records the directory', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const mp = join(dir, 'anas-d3-legal')
       const res = await create(mp, true)
       assert.equal(res.statusCode, 202, res.body)
@@ -232,7 +246,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('a non-empty existing directory confirms exactly as before (L4: sentence names §2)', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const mp = join(dir, 'occupied')
       await mkdir(mp)
       await writeFile(join(mp, 'x.txt'), 'stay')
@@ -259,7 +273,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
       // over it hides it exactly like a visibly non-empty one — so it asks
       // for the same confirmation, and the sentence names the failed read
       // with its error code.
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const mp = join(dir, 'unlistable')
       await mkdir(mp)
       await writeFile(join(mp, 'x.txt'), 'stay')
@@ -309,7 +323,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('pool create at /etc → 409, never a zpool create argv (H1 reads the route over the fake)', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       const message = refusalIs(await create('/etc'))
       assert.match(message, /system path/)
@@ -317,7 +331,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('pool mountpoint change to /etc → 409 (NOT a confirm), no zfs set', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       const res = await move('/etc')
       mountpointReservedByPveFirst(res)
@@ -327,7 +341,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('legal mountpoints under /mnt/anas-* and /srv still create — 202 and the job completes', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       serveBlankInventoryDisks(server, DISK_IDS)
       for (const mp of ['/mnt/anas-tank/data', '/srv/tank-data']) {
         const res = await create(mp)
@@ -348,7 +362,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('dataset create with mountpoint=/usr/bin → 409, no zfs create (H1 probe line)', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       const message = refusalIs(await createDataset('/usr/bin'))
       assert.match(message, /system path/)
@@ -356,7 +370,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('dataset create with a legal /srv mountpoint still 202s and creates', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       const res = await createDataset('/srv/cr52-legal')
       assert.equal(res.statusCode, 202, res.body)
@@ -367,7 +381,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('AHR create at /etc → 409 before any disk is touched', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       const res = await server.inject({
         method: 'POST',
@@ -381,7 +395,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('AHR mountpoint change to /etc → 409, not a confirm', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const res = await server.inject({
         method: 'PUT',
         url: '/v1/ahr/ahr0/mountpoint',
@@ -396,7 +410,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
   // --- The job re-gate (full-queue pattern, like mover-source-locks) --------
   describe('the job re-runs the refusal under its lock', () => {
     it('a remote mount whose parent becomes a symlink while it waits in a full queue refuses in the job — no mkdir, no mount', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const queue = (server as unknown as { jobQueue: JobQueue }).jobQueue
       const calls = spyExecutor(server)
 
@@ -445,7 +459,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
   // --- cr.52s-f F6: the AHR create and move doors never mkdir -p a chain ----
   describe('cr.52s-f F6 — the AHR doors refuse a missing parent naming it', () => {
     it('AHR create at a mountpoint whose parent is missing → 409 naming the parent — no wipe, no chain', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       const mp = join(dir, 'no-base-f6', 'apro')
       const res = await server.inject({
@@ -464,7 +478,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('AHR move to a path whose parent is missing → 409 naming the parent — no confirm, nothing unmounted, no chain', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       const mp = join(dir, 'no-base-move', 'newhome')
       const res = await server.inject({
@@ -484,7 +498,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('AHR move whose new parent is a planted symlink → refused at the route, nothing created through the link', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       const mnt = join(dir, 'mnt-f6')
       const victim = join(dir, 'victim-f6')
@@ -504,7 +518,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('AHR move to an EXISTING empty leaf proceeds — the job mounts at the leaf it did not have to make', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       const parent = join(dir, 'exists-f6')
       const leaf = join(parent, 'home')
@@ -544,7 +558,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     const ancestorSentence = (message: string): void => assert.match(message, /an ancestor of the protected '/)
 
     it('remote mount at an ancestor of a protected root → 409', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       ancestorSentence(refusalIs(await server.inject({
         method: 'POST',
@@ -556,7 +570,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('every one of the four pre-D1 ancestors refuses at the remote door — /home/alice, /var/spool, /var/lib, /mnt', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       for (const ancestor of ['/home/alice', '/var/spool', '/var/lib', '/mnt']) {
         const message = refusalIs(await server.inject({
@@ -571,7 +585,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('pool create at an ancestor → 409, never a zpool create', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       ancestorSentence(refusalIs(await server.inject({
         method: 'POST',
@@ -583,7 +597,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('pool mountpoint change to an ancestor → 409, no zfs set', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       ancestorSentence(refusalIs(await server.inject({
         method: 'PUT',
@@ -595,7 +609,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('dataset create at an ancestor → 409, no zfs create', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       ancestorSentence(refusalIs(await server.inject({
         method: 'POST',
@@ -607,7 +621,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('AHR create at an ancestor → 409 before any disk is touched', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       ancestorSentence(refusalIs(await server.inject({
         method: 'POST',
@@ -619,7 +633,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('AHR mountpoint change to an ancestor → 409, not a confirm', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       ancestorSentence(refusalIs(await server.inject({
         method: 'PUT',
         url: '/v1/ahr/ahr0/mountpoint',
@@ -632,7 +646,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
   // --- D2: a MISSING intermediate never skips the walk ----------------------
   describe('cr.52r D2 — a missing intermediate under a symlinked parent refuses', () => {
     it('remote mount where the symlink points to /etc and TWO levels below it are missing → 409', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const mnt = join(dir, 'mnt')
       await mkdir(mnt)
       await symlink('/etc', join(mnt, 'laundered'))
@@ -657,7 +671,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
   // --- D5: a pool created WITHOUT -m defaulting to a protected /<name> ------
   describe('cr.52r D5 — a pool created without -m is gated at /<name>', () => {
     it('`name: home` (ZFS default mountpoint /home) → 409, never a zpool create', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       const res = await server.inject({
         method: 'POST',
@@ -674,7 +688,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
   // --- P2: a STORED path that now resolves through a swapped parent ---------
   describe('cr.52r P2 — the mount-state verb re-gates a stored path that now resolves into /etc', () => {
     it('state mount of an existing entry whose parent is now a symlink to /etc → 409, no mount', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       // A stored entry at a once-real path whose parent is swapped AFTER the
       // entry was written (the operator moved it, or a rebuild relinked it).
@@ -696,7 +710,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('cr.52s-a (review P6) — an EDIT of a stored entry whose parent is now a symlink to /etc → 409 at the route, fstab untouched, no umount/mount', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       const stored = join(dir, 'stored-edit')
       await mkdir(stored)
@@ -718,7 +732,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
 
     it('cr.52s-a (review P6) — an edit whose stored path flips to a symlink while QUEUED refuses in the job BEFORE the line is rewritten', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const queue = (server as unknown as { jobQueue: JobQueue }).jobQueue
       const calls = spyExecutor(server)
       const stored = join(dir, 'stored-queued')
@@ -756,10 +770,113 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     })
   })
 
+  // --- cr5.mt: the check never reads a path in-process ----------------------
+  describe('cr5.mt — a read of the mountpoint that does not answer, and a mountpoint the table lists', () => {
+    /** A server whose probes read the real temp tree, `faults` answering for the paths that "hang"; the paths it probed. */
+    function serveWith(faults: Map<string, ExecResult>): string[] {
+      server = createServer({ mock: true, logger: false })
+      return answerLinkProbes((server as unknown as { executor: MockExecutor }).executor, 'real', faults)
+    }
+
+    /** The dev mock's mount table lists `mp` as the NFS mount its line configures. */
+    function tableLists(mp: string): void {
+      const mock = (server as unknown as { executor: MockExecutor }).executor
+      const table = { filesystems: [{ target: '/', source: '/dev/sda1', fstype: 'ext4', options: 'rw', children: [{ target: mp, source: '10.0.0.9:/export', fstype: 'nfs4', options: 'rw,vers=4.2' }] }] }
+      mock.prependFixture({ command: '/usr/bin/findmnt', args: ['--json'], result: { stdout: JSON.stringify(table), stderr: '', exitCode: 0 } })
+    }
+
+    function edit(mp: string) {
+      return server!.inject({ method: 'PUT', url: `/v1/mounts/${encodeURIComponent(mp)}`, headers: JSON_HEADERS, payload: JSON.stringify({ options: { ro: true } }) })
+    }
+
+    function uncheckedSentence(mp: string, why: string): string {
+      return `ANAS could not check mountpoint '${mp}': ${why}. A network mount whose server does not answer can cause this; check the mounts on that path, then try again`
+    }
+
+    function refusedUnchecked(res: Awaited<ReturnType<FastifyInstance['inject']>>, message: string): void {
+      assert.equal(res.statusCode, 503, res.body)
+      const { error } = res.json() as { error: { code: string, reason: string, message: string } }
+      assert.deepEqual({ code: error.code, reason: error.reason, message: error.message }, { code: 'UNAVAILABLE', reason: 'mount-target-unchecked', message })
+    }
+
+    async function storedLine(name: string): Promise<{ mp: string, line: string }> {
+      const mp = join(dir, name, 'share')
+      await mkdir(mp, { recursive: true })
+      const line = `10.0.0.9:/export ${mp} nfs4 vers=4.2,nofail 0 0\n`
+      await writeFile(fstabPath, line)
+      return { mp, line }
+    }
+
+    it('an Edit whose mountpoint does not answer is refused 503 at the route: fstab untouched, no umount, no mount', async () => {
+      const { mp, line } = await storedLine('dead-route')
+      serveWith(new Map([[mp, STAT_TIMED_OUT]]))
+      const calls = spyExecutor(server!)
+      refusedUnchecked(await edit(mp), uncheckedSentence(mp, `stat of '${mp}' did not answer within 10 s`))
+      assert.equal(await readFile(fstabPath, 'utf8'), line)
+      assert.ok(!calls.some(c => c.command === MOUNT || c.command === '/usr/bin/umount'), 'no umount, no mount')
+    })
+
+    it('an Edit whose mountpoint stops answering while QUEUED is refused 503 by the job\'s gate, before the line is rewritten', async () => {
+      const { mp, line } = await storedLine('dead-queued')
+      const faults = new Map<string, ExecResult>()
+      serveWith(faults)
+      const queue = (server as unknown as { jobQueue: JobQueue }).jobQueue
+      const calls = spyExecutor(server!)
+      let release!: () => void
+      const held = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      for (let i = 0; i < 4; i++)
+        queue.submit('test.hold', { user: 'root@pam', uid: 0 }, () => held)
+      const res = await edit(mp)
+      assert.equal(res.statusCode, 202, res.body)
+      const id = (res.json() as JobAccepted).job.id
+      faults.set(mp, STAT_TIMED_OUT)
+      release()
+      const job = await waitForJob(server!, id)
+      assert.equal(job.status, 'failed', JSON.stringify(job))
+      assert.equal(job.error?.code, 'UNAVAILABLE', JSON.stringify(job.error))
+      assert.equal(job.error?.message, uncheckedSentence(mp, `stat of '${mp}' did not answer within 10 s`))
+      assert.equal(await readFile(fstabPath, 'utf8'), line, 'the job refused before rewriting the line')
+      assert.ok(!calls.some(c => c.command === MOUNT || c.command === '/usr/bin/umount'), 'no umount, no mount')
+    })
+
+    it('an Edit of a line the mount table lists as mounted never reads its mountpoint and proceeds: the line is rewritten', async () => {
+      const { mp } = await storedLine('dead-mounted')
+      // Were the mountpoint read, it would not answer.
+      const probed = serveWith(new Map([[mp, STAT_TIMED_OUT]]))
+      tableLists(mp)
+      const res = await edit(mp)
+      assert.equal(res.statusCode, 202, res.body)
+      const job = await waitForJob(server!, (res.json() as JobAccepted).job.id)
+      assert.notEqual(job.error?.code, 'UNAVAILABLE', JSON.stringify(job.error))
+      assert.match(await readFile(fstabPath, 'utf8'), new RegExp(`^10\\.0\\.0\\.9:/export ${mp} nfs4 \\S*\\bro\\b`, 'm'), 'the job rewrote the line')
+      assert.ok(probed.includes(dirname(mp)), 'the parents are read')
+      assert.ok(!probed.includes(mp), `the mounted mountpoint is never read: ${probed.join(' ')}`)
+    })
+
+    it('a parent of a mounted mountpoint that cannot be read refuses the Edit 503, naming the read', async () => {
+      const { mp, line } = await storedLine('dead-parent')
+      const parent = dirname(mp)
+      serveWith(new Map([[parent, statFailure(parent, 'Input/output error')]]))
+      tableLists(mp)
+      refusedUnchecked(await edit(mp), uncheckedSentence(mp, `stat: cannot statx '${parent}': Input/output error`))
+      assert.equal(await readFile(fstabPath, 'utf8'), line)
+    })
+
+    it('the Mount verb reads a mounted mountpoint (its job opens it in-process): one that does not answer is refused 503', async () => {
+      const { mp } = await storedLine('dead-mount-verb')
+      serveWith(new Map([[mp, STAT_TIMED_OUT]]))
+      tableLists(mp)
+      const res = await server!.inject({ method: 'POST', url: `/v1/mounts/${encodeURIComponent(mp)}/state`, headers: JSON_HEADERS, payload: JSON.stringify({ action: 'mount' }) })
+      refusedUnchecked(res, uncheckedSentence(mp, `stat of '${mp}' did not answer within 10 s`))
+    })
+  })
+
   // --- P1: the four new entries ride the remote door too --------------------
   describe('cr.52r P1 — the four state trees an operator could hide a mount in refuse', () => {
     it('remote mount at each of vz / ceph / dpkg / log → the ONE shared 409', async () => {
-      server = createServer({ mock: true, logger: false })
+      server = serve()
       const calls = spyExecutor(server)
       for (const mp of ['/var/lib/vz', '/var/lib/vz/112', '/var/lib/ceph', '/var/lib/dpkg', '/var/log', '/var/log/journal']) {
         const message = refusalIs(await server.inject({
@@ -806,7 +923,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     it('a pool create whose mountpoint is swapped while QUEUED refuses the job — no zpool create (mutation M14)', async () => {
       const dest = await flippedDest()
       try {
-        server = createServer({ mock: true, logger: false })
+        server = serve()
         serveBlankInventoryDisks(server, DISK_IDS)
         const queue = (server as unknown as { jobQueue: JobQueue }).jobQueue
         const calls = spyExecutor(server)
@@ -846,7 +963,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     it('a pool mountpoint change whose target is swapped while QUEUED refuses the job — no zfs set (mutation M14)', async () => {
       const dest = await flippedDest()
       try {
-        server = createServer({ mock: true, logger: false })
+        server = serve()
         const queue = (server as unknown as { jobQueue: JobQueue }).jobQueue
         const calls = spyExecutor(server)
 
@@ -896,7 +1013,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     it('a dataset create whose mountpoint is swapped while QUEUED refuses the job — no zfs create (mutation M14)', async () => {
       const dest = await flippedDest()
       try {
-        server = createServer({ mock: true, logger: false })
+        server = serve()
         const queue = (server as unknown as { jobQueue: JobQueue }).jobQueue
         const calls = spyExecutor(server)
 
@@ -935,7 +1052,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     it('an AHR create whose mountpoint is swapped while QUEUED refuses the job — no wipe, no vgcreate (mutation M14)', async () => {
       const dest = await flippedDest()
       try {
-        server = createServer({ mock: true, logger: false })
+        server = serve()
         serveBlankInventoryDisks(server, DISK_IDS)
         const queue = (server as unknown as { jobQueue: JobQueue }).jobQueue
         const calls = spyExecutor(server)
@@ -977,7 +1094,7 @@ describe('cr.52 — one shared mountTargetRefusal at every mountpoint door', () 
     it('an AHR mountpoint move whose target is swapped while QUEUED refuses the job — no fstab rewrite, no mount (mutation M14)', async () => {
       const dest = await flippedDest()
       try {
-        server = createServer({ mock: true, logger: false })
+        server = serve()
         const queue = (server as unknown as { jobQueue: JobQueue }).jobQueue
         const calls = spyExecutor(server)
 

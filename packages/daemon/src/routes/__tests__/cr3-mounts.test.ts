@@ -17,6 +17,7 @@ import { ConfirmStore } from '../../safety/confirm.js'
 import { createServer } from '../../server.js'
 import { buildBaseInventory } from '../../services/mounts.js'
 import { mountsRoutes } from '../mounts.js'
+import { answerLinkProbes } from './link-probes.js'
 import { settleJobs } from './settle-jobs.js'
 
 /**
@@ -133,6 +134,8 @@ describe('cr3.mounts — remote-mount findings at the route', () => {
       }
       return orig(command, args, o)
     }
+    // cr5.mt: the doors' bounded path walk reads this test's real temp tree.
+    answerLinkProbes(mock as unknown as MockExecutor, 'real')
     await server.ready()
   }
 

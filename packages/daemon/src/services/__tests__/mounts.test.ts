@@ -1056,6 +1056,47 @@ describe('mountTargetRefusal — system paths, the protected credential/login tr
     assert.match(refusal!.message, /\/etc/)
   })
 
+  // cr5.mt: a read that did not answer is its own refusal, never "absent" or
+  // "not a link"; a path the live mount table lists is never read.
+  const UNCHECKED_TAIL = 'A network mount whose server does not answer can cause this; check the mounts on that path, then try again'
+
+  it('cr5.mt: a resolve that did not answer refuses 503 mount-target-unchecked, naming it', async () => {
+    const refusal = await mountTargetRefusal('/srv/nfs', { ...NEUTRAL_DEPS, realpath: async () => ({ unchecked: `resolving '/srv/nfs' did not answer` }) })
+    assert.deepEqual(refusal, {
+      status: 503,
+      code: 'UNAVAILABLE',
+      reason: 'mount-target-unchecked',
+      message: `ANAS could not check mountpoint '/srv/nfs': resolving '/srv/nfs' did not answer. ${UNCHECKED_TAIL}`,
+    })
+  })
+
+  it('cr5.mt: a path the mount table lists is never read, its parents are; a symlinked parent still refuses', async () => {
+    const asked: string[] = []
+    const deps: MountTargetRefusalDeps = {
+      longestExistingAncestor: async (p) => {
+        asked.push(p)
+        if (p === '/srv/nfs')
+          throw new Error('the mounted mountpoint was read')
+        return p
+      },
+      pathIsSymlink: async (p) => {
+        asked.push(p)
+        if (p === '/srv/nfs')
+          throw new Error('the mounted mountpoint was read')
+        return false
+      },
+      realpath: async (p) => {
+        if (p === '/srv/nfs')
+          throw new Error('the mounted mountpoint was read')
+        return p
+      },
+    }
+    assert.equal(await mountTargetRefusal('/srv/nfs', deps, new Set(['/srv/nfs'])), null)
+    assert.deepEqual(asked, ['/srv'])
+    const linked = await mountTargetRefusal('/srv/nfs', { ...deps, pathIsSymlink: async p => p === '/srv' }, new Set(['/srv/nfs']))
+    assert.match(linked!.message, /'\/srv' in its parent path is a symlink/)
+  })
+
   it('lexicalMountTargetReason is the sentence clause both doors compose from', () => {
     assert.equal(lexicalMountTargetReason('/etc'), `the system path '/etc'`)
     assert.equal(lexicalMountTargetReason('/home/who/.ssh'), `at or under the protected '/home/*/.ssh' tree (an SSH key directory (authorized_keys and any private keys))`)

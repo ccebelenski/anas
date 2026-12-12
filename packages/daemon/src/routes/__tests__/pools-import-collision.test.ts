@@ -16,6 +16,7 @@ import { createServer } from '../../server.js'
 import { jobRoutes } from '../jobs.js'
 import { poolRoutes } from '../pools.js'
 import { serveBlankInventoryDisks } from './inventory-stub.js'
+import { answerLinkProbes } from './link-probes.js'
 import { capturedRootMountTable } from './pool-guard-reads.js'
 import { settleJobs } from './settle-jobs.js'
 
@@ -204,6 +205,8 @@ describe('cr5.im: each read the import gate takes (bare mock)', () => {
     ex.addFixture({ command: FINDMNT, args: ['--json'], result: reads.findmnt ?? { stdout: capturedRootMountTable(), stderr: '', exitCode: 0 } })
     ex.addFixture({ command: ZPOOL, result: OK })
     ex.addFixture({ command: SYSTEMCTL, result: OK })
+    // cr5.mt: the mountpoint gate's bounded path walk; these tests are about the collisions.
+    answerLinkProbes(ex, 'plain')
     jobQueue = new JobQueue()
     server = Fastify({ logger: false })
     await server.register(jobRoutes, { prefix: '/v1', jobQueue })

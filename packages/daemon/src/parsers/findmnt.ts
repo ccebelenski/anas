@@ -242,6 +242,11 @@ export function effectiveMounts(nodes: FindmntNode[]): Map<string, FindmntNode> 
   return byTarget
 }
 
+/** Every target the table lists: autofs placeholders and stacked rows included, nothing filtered. */
+export function mountTargets(nodes: FindmntNode[]): Set<string> {
+  return new Set(nodes.map(n => n.target))
+}
+
 /**
  * findmnt's bind suffix on a mount source: a trailing `[/dir]` carries the
  * bound directory (`tank[/home]`). A copy of ahr-topology's

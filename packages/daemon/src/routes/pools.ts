@@ -31,6 +31,7 @@ import { fstabMounts } from '../services/fstab-owner.js'
 import { createIscsiClaimCache, heldByLun, heldByLunRefusal, LIO_UNREADABLE_KEY, lioUnreadableAdvisory } from '../services/iscsi-held.js'
 import { mountTargetGate, normalizeMountpointPath, swapStageGate } from '../services/mounts.js'
 import { BLKID_AMBIVALENT, BLKID_FOUND, BLKID_NOTHING, blkidContentSignatures, blkidPartEntryName, LSBLK_NONE_FOUND, parsePartitionProbe, PART_BY_ID_RE, PARTITION_PROBE_ARGS } from '../services/partition-device.js'
+import { boundedPathLinkDeps } from '../services/path-link-probe.js'
 import { poolReferenceKey, poolReferenceWarning, poolUnreadableWarning, readPoolReferences, readZfsScopePaths } from '../services/pool-references.js'
 import { loadPveFootprint, systemPoolRefusalFrom } from '../services/pve-footprint.js'
 import { buildCapability, buildExpansionTargets, busyDetail, detectLocalZfsVersion, RAIDZ_EXPANSION_FEATURE, raidzDegradedDetail, raidzParity } from '../services/zfs-expansion.js'
@@ -1254,7 +1255,7 @@ export async function poolRoutes(
     // gate list). It is a gate like the collision checks, so the job re-runs it
     // under its lock before the argv reaches `zpool`.
     gates.push(
-      mountTargetGate<O>(mp),
+      mountTargetGate<O>(mp, boundedPathLinkDeps(executor)),
       // cr.52r D3's ZFS half: ZFS mounts for itself here, so the swap-stage
       // check closes the practical avenue — every existing ancestor of the
       // mountpoint must be root-owned and not group/other-writable. Applied to
@@ -1703,7 +1704,7 @@ export async function poolRoutes(
       // STORED mountpoints are gated in the job (they are only knowable once
       // the pool is imported), which exports the pool again if any is refused.
       gates: [
-        mountTargetGate<{ target: string }>(req.altroot),
+        mountTargetGate<{ target: string }>(req.altroot, boundedPathLinkDeps(executor)),
         swapStageGate<{ target: string }>(req.altroot),
       ],
       locks: async (_object, _bound, reads) => {

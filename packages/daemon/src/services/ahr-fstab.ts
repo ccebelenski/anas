@@ -3,7 +3,8 @@ import type { CommandExecutor } from '../executor/types.js'
 import { ahrLvPath, dmName } from './ahr-paths.js'
 import { directMountOptionArgs, mountOptionTokens } from './fstab-entry.js'
 import { fstabMounts } from './fstab-owner.js'
-import { mountTargetRefusal, mountThroughOpenedDir } from './mounts.js'
+import { MOUNT_TARGET_UNCHECKED_REASON, mountTargetRefusal, mountThroughOpenedDir } from './mounts.js'
+import { boundedPathLinkDeps } from './path-link-probe.js'
 
 /** The `@data` subvolume — the mounted tree of a subvol-layout pool (§12). */
 export const SUBVOL_DATA = '@data'
@@ -639,6 +640,8 @@ export type MountOwnLineOutcome
     | { code: 'no-line' }
     | { code: 'line-unresolved', spec: string }
     | { code: 'refused', message: string }
+    // The mountpoint could not be read (a mount on its path did not answer): not a refusal of the path itself.
+    | { code: 'unchecked', message: string }
     | { code: 'mount-failed', mountpoint: string, detail: string }
 
 /** The pool's own line, resolved and gate-checked: everything short of the mount (cr5.on fold F10). */
@@ -651,6 +654,8 @@ export type AhrPoolLineResolution
     // lock) can use it even while the line is unresolved (cr5.on H5).
     | { code: 'line-unresolved', spec: string, mountpoint: string }
     | { code: 'refused', message: string }
+    // The mountpoint could not be read (a mount on its path did not answer): not a refusal of the path itself.
+    | { code: 'unchecked', message: string }
 
 /**
  * Resolve the pool's own fstab line as stored ({@link readAhrPoolLine}) and
@@ -673,9 +678,9 @@ export async function resolveAhrPoolLine(
     return { code: 'no-line' }
   if (line.kind === 'unresolved')
     return { code: 'line-unresolved', spec: line.entry.spec, mountpoint: line.entry.mountpoint }
-  const refusal = await mountTargetRefusal(line.entry.mountpoint)
+  const refusal = await mountTargetRefusal(line.entry.mountpoint, boundedPathLinkDeps(executor))
   if (refusal)
-    return { code: 'refused', message: refusal.message }
+    return { code: refusal.reason === MOUNT_TARGET_UNCHECKED_REASON ? 'unchecked' : 'refused', message: refusal.message }
   return { code: 'line', entry: line.entry }
 }
 

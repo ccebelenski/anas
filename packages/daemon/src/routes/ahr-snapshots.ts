@@ -19,6 +19,7 @@ import {
 import { readAhrPools } from '../services/ahr-topology.js'
 import { lioUnreadableAdvisory } from '../services/iscsi-held.js'
 import { mountTargetRefusal } from '../services/mounts.js'
+import { boundedPathLinkDeps } from '../services/path-link-probe.js'
 import { requireIdentity } from './identity.js'
 
 /**
@@ -312,7 +313,7 @@ export async function ahrSnapshotRoutes(server: FastifyInstance, opts: AhrSnapsh
         // cr.52r P2: the rollback REMOUNTS the pool's stored path in its finally
         // — the stored path runs the mount-target refusal before the swap, at
         // the route and again in the job.
-        async pool => mountTargetRefusal(pool.mountpoint),
+        async pool => mountTargetRefusal(pool.mountpoint, boundedPathLinkDeps(executor)),
       ],
       // D3, cr.38r: the system-pool and LUN gates just ran on a claims read
       // that may have FAILED OPEN — warn, never refuse; the job reports any

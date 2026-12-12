@@ -10,6 +10,7 @@ import { ConfirmStore } from '../../safety/confirm.js'
 import { jobRoutes } from '../jobs.js'
 import { poolRoutes } from '../pools.js'
 import { serveBlankInventoryDisksOn } from './inventory-stub.js'
+import { answerLinkProbes } from './link-probes.js'
 import { capturedRootMountTable } from './pool-guard-reads.js'
 
 /**
@@ -72,6 +73,8 @@ async function build(ex: MockExecutor): Promise<{ server: ReturnType<typeof Fast
   // that registered its own answer keeps it (fixtures are first-wins).
   ex.addFixture({ command: '/usr/bin/findmnt', args: ['--json'], result: { stdout: capturedRootMountTable(), stderr: '', exitCode: 0 } })
   ex.addFixture({ command: ZFS, args: ['list', '-H', '-o', 'name,mountpoint,mounted'], result: OK })
+  // cr5.mt: the mountpoint gate's bounded path walk; these tests are not about the path.
+  answerLinkProbes(ex, 'plain')
   const jobQueue = new JobQueue()
   const server = Fastify({ logger: false })
   await server.register(jobRoutes, { prefix: '/v1', jobQueue })

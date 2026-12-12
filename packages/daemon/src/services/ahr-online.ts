@@ -354,6 +354,11 @@ function mountRefused(did: readonly string[], message: string): AhrOnlineError {
   return new AhrOnlineError('mount-refused', `${didClause(did)}. ${message}. Give the pool's line a mountpoint ANAS may mount (not a system or protected path), then use Bring online again.`)
 }
 
+/** The mountpoint of the pool's line could not be read: an unreadable state (503), with the gate's own way out. */
+function mountUnchecked(did: readonly string[], message: string): AhrOnlineError {
+  return new AhrOnlineError('mount-unreadable', `${didClause(did)}. ${message}.`)
+}
+
 /** The reads S0 leaves behind for the act (and for the plan's band check). */
 interface AhrOnlineState {
   confPath: string
@@ -451,6 +456,8 @@ async function ahrOnlineRead(
       throw await fstabNoLine(executor, did, opts.fstabPath, name)
     if (resolved.code === 'refused')
       throw mountRefused(did, resolved.message)
+    if (resolved.code === 'unchecked')
+      throw mountUnchecked(did, resolved.message)
     if (resolved.code === 'line')
       mountpoint = resolved.entry.mountpoint
     if (resolved.code === 'line-unresolved')
@@ -818,6 +825,8 @@ export async function bringAhrPoolOnline(
         throw fstabLineUnresolved(did, opts.fstabPath, name, outcome.spec)
       case 'refused':
         throw mountRefused(did, outcome.message)
+      case 'unchecked':
+        throw mountUnchecked(did, outcome.message)
       case 'mount-failed':
         throw new AhrOnlineError('mount-failed', `${didClause(did)}. mount could not mount the pool at '${outcome.mountpoint}': ${quotedDetail(outcome.detail)}. Look at the pool's line in '${opts.fstabPath}' and at 'findmnt ${outcome.mountpoint}', then use Bring online again.`)
     }

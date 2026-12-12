@@ -1,13 +1,12 @@
 import type { SharePathState, UnmountedMount } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
 import type { Refusal } from '../safety/guard.js'
-import type { PathLinkDeps } from './mounts.js'
 import type { SharePathClaim } from './pve-footprint.js'
 import { CommandTimeoutError } from '../executor/deadline.js'
-import { probePathKind } from './backup-restore-files.js'
-import { findPathLink, longestExistingAncestorBy, normalizeMountpointPath, realPathThrough } from './mounts.js'
+import { findPathLink, normalizeMountpointPath, realPathThrough } from './mounts.js'
+import { boundedPathLinkDeps } from './path-link-probe.js'
 import { ownershipRefusal, pveManagedRefusal } from './pve-footprint.js'
-import { boundedRealpathRun, mountWhere, notThereClause, readSourceGuardFacts, unmountedMountFor, unreadableFactsWhat, zfsFactsUnreadableWhat } from './source-guard.js'
+import { mountWhere, notThereClause, readSourceGuardFacts, unmountedMountFor, unreadableFactsWhat, zfsFactsUnreadableWhat } from './source-guard.js'
 
 /**
  * The read-time check of a share's backing path (cr.35, WAVE3-DESIGN §6.1
@@ -312,44 +311,6 @@ export function sharePathVerdictRefusal(verdict: ShareDoorVerdict, noun: string,
 // ============================================================================
 // cr5.sl: a share path reached through a symbolic link
 // ============================================================================
-
-/** A bounded read that could not answer: why, in one phrase. */
-interface LinkUnchecked { unchecked: string }
-
-/** `stat -c %F`'s word for a symbolic link (C locale, captured with GNU coreutils stat). */
-const STAT_SYMLINK_KIND = 'symbolic link'
-
-/**
- * The share doors' filesystem for {@link findPathLink}: every read is a
- * bounded child through the executor, never an in-process lstat or realpath.
- * A share path is often below a network mount, and a dead hard mount pins a
- * libuv thread for ever on an in-process call (the hang trap this file's
- * header names). The lstat is {@link probePathKind} (`timeout 10 stat -c %F`:
- * absent only on stat's own ENOENT, every other failure unknown), the
- * resolve {@link boundedRealpathRun} (`timeout -s KILL 5 realpath -e`).
- */
-function boundedPathLinkDeps(executor: CommandExecutor): PathLinkDeps<LinkUnchecked> {
-  const kindOf = async (path: string): Promise<{ kind: string } | { absent: true } | LinkUnchecked> => {
-    const probe = await probePathKind(executor, path)
-    return 'unknown' in probe ? { unchecked: probe.unknown } : probe
-  }
-  return {
-    longestExistingAncestor: async path => longestExistingAncestorBy(path, async (p) => {
-      const kind = await kindOf(p)
-      return 'unchecked' in kind ? kind : 'kind' in kind
-    }),
-    async pathIsSymlink(path) {
-      const kind = await kindOf(path)
-      return 'unchecked' in kind ? kind : 'kind' in kind && kind.kind === STAT_SYMLINK_KIND
-    },
-    async realpath(path) {
-      const r = await boundedRealpathRun(executor, path, 'existing')
-      if (r.path !== undefined)
-        return r.path
-      return r.answered ? null : { unchecked: `resolving '${path}' did not answer` }
-    },
-  }
-}
 
 /** The three doors that set a share's path (an NFS edit cannot move its path). */
 export type SharePathDoor = 'smb-create' | 'smb-path' | 'nfs-create'

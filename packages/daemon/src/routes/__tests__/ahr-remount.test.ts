@@ -17,6 +17,7 @@ import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS } from '../../services/ahr-topology.js
 import { DiskIdentityCache } from '../../services/disk-identity-cache.js'
 import { ahrMutationRoutes } from '../ahr-mutate.js'
 import { jobRoutes } from '../jobs.js'
+import { answerLinkProbes } from './link-probes.js'
 import { settleJobs } from './settle-jobs.js'
 
 /**
@@ -225,6 +226,8 @@ function buildExecutor(world: World, healAfter = true, target: string = MOUNTPOI
   executor.addFixture({ command: '/usr/bin/perl', result: ok('') })
   executor.addFixture({ command: '/usr/bin/umount', result: ok('') })
   executor.addFixture({ command: '/usr/bin/mount', result: ok('') })
+  // cr5.mt rule 1: the remount door's bounded path walk reads the real fs (link-probes.ts).
+  answerLinkProbes(executor, 'real')
   return executor
 }
 

@@ -16,6 +16,7 @@ import { readPveMountPathsStrict } from '../parsers/pve-storage.js'
 import { isHardlinkStat, statArchivePaths } from './backup-catalog.js'
 import { classifyBackupReadVerdict } from './backup-reads.js'
 import { buildBackupEnv, PBC, pbcPositional } from './backup-runner.js'
+import { probePathKind } from './path-link-probe.js'
 import { ownershipRefusal, pveManagedRefusal } from './pve-footprint.js'
 import { singleLine } from './replication-notify.js'
 import { maskSecretValues } from './secret-argv.js'
@@ -1292,43 +1293,6 @@ export async function pathKind(
 ): Promise<string | null> {
   const probe = await probePathKind(executor, path)
   return 'kind' in probe ? probe.kind : null
-}
-
-/**
- * GNU stat's own sentence for a missing path, in the C locale the probe forces.
- * Anchored to the END of the line: stat quotes the path before the reason, so
- * a path whose own name holds these words must not read as absent (cr5.sl
- * review: ENOTDIR under a file so named was "absent").
- */
-const STAT_ENOENT_RE = /(?:^|: )No such file or directory$/
-
-/** What {@link probePathKind} found: a kind, provably nothing, or no answer. */
-export type PathKindProbe = { kind: string } | { absent: true } | { unknown: string }
-
-/**
- * cr3.backup L8: {@link pathKind} with "absent" and "could not tell" apart. A
- * path is ABSENT only when `stat` itself answered with ENOENT (in `LC_ALL=C`,
- * so the sentence is stat's own); a timeout (a dead mount), a killed probe,
- * ESTALE, EIO or any other failure is UNKNOWN — and a caller that would treat
- * absence as "this restore creates it" must not treat unknown that way.
- */
-export async function probePathKind(executor: CommandExecutor, path: string): Promise<PathKindProbe> {
-  let r
-  try {
-    r = await executor.exec(TIMEOUT, [String(SPACE_PROBE_TIMEOUT_S), STAT, '-c', '%F', '--', path], { env: { LC_ALL: 'C' } })
-  }
-  catch (err) {
-    return { unknown: err instanceof Error ? err.message : String(err) }
-  }
-  if (r.exitCode === 0) {
-    const kind = r.stdout.trim()
-    return kind ? { kind } : { unknown: 'stat printed no file type' }
-  }
-  if (r.exitCode === 1 && STAT_ENOENT_RE.test(r.stderr.trimEnd()))
-    return { absent: true }
-  if (r.exitCode === TIMEOUT_EXIT)
-    return { unknown: `stat of '${path}' did not answer within ${SPACE_PROBE_TIMEOUT_S} s` }
-  return { unknown: r.stderr.trim() || `stat exited with code ${r.exitCode}` }
 }
 
 /** The parent directory of an absolute path (`/` is its own parent). */

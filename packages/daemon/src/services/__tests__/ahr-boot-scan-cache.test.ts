@@ -10,6 +10,7 @@ import { dmsetupStatusArgs } from '../../parsers/dmsetup.js'
 import { LSBLK_ARGS } from '../../parsers/lsblk.js'
 import { LVS_ARGS, PVS_ARGS, VGS_ARGS } from '../../parsers/lvm-report.js'
 import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
+import { answerLinkProbes } from '../../routes/__tests__/link-probes.js'
 import { ahrBootScan } from '../ahr-boot-scan.js'
 import { AHR_CACHE_LSBLK_ARGS } from '../ahr-cache.js'
 import { writeIntent } from '../ahr-intent.js'
@@ -242,6 +243,8 @@ function buildExecutor(world: World): MockExecutor {
   executor.addFixture({ command: '/usr/sbin/vgreduce', result: ok('') })
   executor.addFixture({ command: '/usr/sbin/vgchange', result: ok('') })
   executor.addFixture({ command: '/usr/bin/mount', result: ok('') })
+  // cr5.mt: the re-attach's bounded path walk reads the real temp tree (cr.52r P2 swaps it).
+  answerLinkProbes(executor, 'real')
   return executor
 }
 

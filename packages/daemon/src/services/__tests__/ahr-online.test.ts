@@ -8,6 +8,7 @@ import { MockExecutor } from '../../executor/mock.js'
 import { LVS_ARGS, PVS_ARGS, VGS_ARGS } from '../../parsers/lvm-report.js'
 import { mdadmDetailExportArgs, mdadmExamineArgs, mdadmExamineExportArgs } from '../../parsers/mdadm-detail.js'
 import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
+import { answerLinkProbes, STAT_TIMED_OUT } from '../../routes/__tests__/link-probes.js'
 import { AhrOnlineError, bringAhrPoolOnline, spareBandMembersClause, staleBandMembersClause } from '../ahr-online.js'
 import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS } from '../ahr-topology.js'
 import { UDEVADM, udevSettleArgs } from '../udev-settle.js'
@@ -353,6 +354,9 @@ function world(w: World): MockExecutor {
   executor.addFixture({ command: '/usr/sbin/lvs', args: [...LVS_ARGS], results: (w.lvs ?? [LVS_INACTIVE]).map(ok) })
   executor.addFixture({ command: '/usr/sbin/pvs', args: [...PVS_ARGS], result: ok(PVS_JSON) })
   executor.addFixture({ command: '/usr/bin/findmnt', args: [...AHR_FINDMNT_ARGS], results: (w.findmnt ?? [FINDMNT_EMPTY]).map(ok) })
+  // cr5.mt rule 1: the Bring-online door's bounded path walk reads the REAL tmpdir
+  // the pool's mountpoint stands on (link-probes.ts), not the mock.
+  answerLinkProbes(executor, 'real')
   return executor
 }
 
@@ -836,6 +840,27 @@ describe('bringAhrPoolOnline (cr5.on (c))', () => {
       },
     )
     assert.deepEqual(acts(executor), [SETTLE_CALL])
+  })
+
+  it('cr5.mt: a mountpoint that does not answer is "could not check" (an unreadable state), never a refused path; nothing is mounted', async () => {
+    const executor = world({
+      mdstat: [MDSTAT_ACTIVE],
+      details: { md126: EXPORT_R2_ACTIVE, md127: EXPORT_R1_ACTIVE },
+      lvs: [LVS_ACTIVE],
+    })
+    answerLinkProbes(executor, 'real', new Map([[mp, STAT_TIMED_OUT]]))
+    await assert.rejects(
+      bringAhrPoolOnline(executor, 'gtonline', opts()),
+      (err: unknown) => {
+        assert.ok(err instanceof AhrOnlineError)
+        assert.equal(err.code, 'mount-unreadable')
+        assert.match(err.message, /^ANAS changed nothing\. ANAS could not check mountpoint '.*gtonline': /)
+        assert.match(err.message, /check the mounts on that path, then try again\.$/)
+        assert.ok(!err.message.includes('system or protected path'))
+        return true
+      },
+    )
+    assert.deepEqual(acts(executor), [])
   })
 
   it('(h) no fstab line of the pool\'s own: bands and volume are up, the failure says so and names the copy', async () => {

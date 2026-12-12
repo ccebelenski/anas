@@ -1,4 +1,5 @@
 import type { Job, JobAccepted } from '@anas/shared'
+import type { MockExecutor } from '../../executor/mock.js'
 import type { ExecOptions, ExecResult } from '../../executor/types.js'
 import type { JobQueue } from '../../jobs/queue.js'
 import assert from 'node:assert/strict'
@@ -8,8 +9,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import { SMB_SHARE_PATH_MSG } from '@anas/shared'
-import { ProdExecutor } from '../../executor/prod.js'
 import { createServer } from '../../server.js'
+import { answerLinkProbes, STAT_TIMED_OUT, statFailure } from './link-probes.js'
 import { settleJobs } from './settle-jobs.js'
 
 /**
@@ -29,9 +30,6 @@ import { settleJobs } from './settle-jobs.js'
  * captured on this tree for ENOENT/ELOOP/ENOTDIR) or `timeout`'s exit 124.
  */
 
-const TIMEOUT = '/usr/bin/timeout'
-const STAT = '/usr/bin/stat'
-const REALPATH = '/usr/bin/realpath'
 const SYSTEMCTL = '/usr/bin/systemctl'
 const EXPORTFS = '/usr/sbin/exportfs'
 
@@ -45,24 +43,6 @@ const JSON_HEADERS = { ...IDENTITY_HEADERS, 'content-type': 'application/json' }
 
 const ENV_KEYS = ['SMB_CONF_PATH', 'ANAS_FSTAB_PATH', 'ANAS_SYSTEMD_DIR', 'ANAS_STORAGE_CFG', 'ANAS_EXPORTS_PATH'] as const
 
-/** Is this one of the link walk's bounded probes (`stat -c %F` or `realpath -e`, under `timeout`)? */
-function isLinkProbe(command: string, args: string[]): boolean {
-  return command === TIMEOUT && ((args[1] === STAT && args[2] === '-c' && args[3] === '%F') || args[3] === REALPATH)
-}
-
-/** The probed path: the last argument of both probes. */
-function probedPath(args: string[]): string {
-  return args.at(-1)!
-}
-
-/** GNU stat's failure line for a component it could not read (exit 1). */
-function statFailure(path: string, strerror: string): ExecResult {
-  return { stdout: '', stderr: `stat: cannot statx '${path}': ${strerror}\n`, exitCode: 1 }
-}
-
-/** `timeout` killed the stat (a dead hard mount). */
-const STAT_TIMED_OUT: ExecResult = { stdout: '', stderr: '', exitCode: 124 }
-
 interface Req { method: 'POST' | 'PUT', url: string, payload: unknown }
 
 describe('cr5.sl — a share path reached through a symbolic link is refused at the three doors', () => {
@@ -72,9 +52,10 @@ describe('cr5.sl — a share path reached through a symbolic link is refused at 
   let paths: { smb: string, fstab: string, systemd: string, exports: string }
   let server: ReturnType<typeof createServer> | undefined
   let calls: { command: string, args: string[] }[] = []
+  /** Every path the doors' link probes read (link-probes.ts). */
+  let probed: string[] = []
   /** Injected answers for a probed path (the could-not-check case). */
   const faults = new Map<string, ExecResult>()
-  const real = new ProdExecutor()
   const saved: Partial<Record<typeof ENV_KEYS[number], string | undefined>> = {}
 
   beforeEach(async () => {
@@ -140,17 +121,12 @@ describe('cr5.sl — a share path reached through a symbolic link is refused at 
     // Hermetic: a node without PVE storage — the footprint must never come from this host.
     process.env.ANAS_STORAGE_CFG = join(dir, 'storage.cfg')
     server = createServer({ mock: true, logger: false })
-    const mock = (server as unknown as { executor: { exec: (c: string, a: string[], o?: ExecOptions) => Promise<ExecResult> } }).executor
+    const mock = (server as unknown as { executor: MockExecutor }).executor
+    probed = answerLinkProbes(mock, 'real', faults)
     const orig = mock.exec.bind(mock)
     calls = []
-    mock.exec = async (command, args, opts) => {
+    mock.exec = async (command: string, args: string[], opts?: ExecOptions) => {
       calls.push({ command, args })
-      if (isLinkProbe(command, args)) {
-        const fault = faults.get(probedPath(args))
-        if (fault && args[1] === STAT)
-          return fault
-        return real.exec(command, args, opts)
-      }
       return orig(command, args, opts)
     }
     await server.ready()
@@ -361,14 +337,14 @@ describe('cr5.sl — a share path reached through a symbolic link is refused at 
     it('route and job: an edit that sends the stored symlinked path back unchanged is accepted and not checked', async () => {
       await serve()
       await acceptedAndCompleted({ method: 'PUT', url: '/v1/shares/smb/linked', payload: { path: `${R}/srv/media`, readOnly: true } })
-      assert.equal(calls.some(c => isLinkProbe(c.command, c.args)), false, 'no link probe ran for a path that does not move')
+      assert.deepEqual(probed, [], 'no link probe ran for a path that does not move')
       assert.match(await readFile(paths.smb, 'utf8'), new RegExp(`path = ${R}/srv/media`))
     })
 
     it('route and job: an edit that sends a templated stored path back unchanged is accepted and not checked', async () => {
       await serve()
       await acceptedAndCompleted({ method: 'PUT', url: '/v1/shares/smb/perhome', payload: { path: `${R}/home/%U`, readOnly: true } })
-      assert.equal(calls.some(c => isLinkProbe(c.command, c.args)), false, 'no link probe ran for a templated path')
+      assert.deepEqual(probed, [], 'no link probe ran for a templated path')
     })
 
     it('route: a NEW templated path below a link answers the path 400, never a symbolic-link sentence', async () => {
@@ -376,7 +352,7 @@ describe('cr5.sl — a share path reached through a symbolic link is refused at 
       const res = await send({ method: 'PUT', url: '/v1/shares/smb/media', payload: { path: `${R}/srv/%U` } })
       assert.equal(res.statusCode, 400, res.body)
       assert.equal((res.json() as { error: { message: string } }).error.message, `Invalid update share request: ${SMB_SHARE_PATH_MSG}`)
-      assert.equal(calls.some(c => isLinkProbe(c.command, c.args)), false, 'a templated path is never probed for links')
+      assert.deepEqual(probed, [], 'a templated path is never probed for links')
     })
   })
 })

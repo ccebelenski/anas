@@ -20,6 +20,7 @@ import { DiskIdentityCache } from '../../services/disk-identity-cache.js'
 import { UDEVADM, udevSettleArgs } from '../../services/udev-settle.js'
 import { ahrMutationRoutes } from '../ahr-mutate.js'
 import { jobRoutes } from '../jobs.js'
+import { answerLinkProbes } from './link-probes.js'
 import { settleJobs } from './settle-jobs.js'
 
 /**
@@ -389,6 +390,9 @@ function world(w: World): MockExecutor {
   executor.addFixture({ command: '/usr/sbin/lvs', args: [...LVS_ARGS], results: (w.lvs ?? [LVS_ACTIVE]).map(ok) })
   executor.addFixture({ command: '/usr/sbin/pvs', args: [...PVS_ARGS], result: ok(PVS_JSON) })
   executor.addFixture({ command: '/usr/bin/findmnt', args: [...AHR_FINDMNT_ARGS], results: (w.findmnt ?? [FINDMNT_EMPTY]).map(ok) })
+  // cr5.mt rule 1: the Bring-online door's bounded path walk reads the REAL tmpdir
+  // the pool's mountpoint stands on (link-probes.ts), not the mock.
+  answerLinkProbes(executor, 'real')
   return executor
 }
 

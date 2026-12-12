@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { MockExecutor } from '../../executor/mock.js'
 import { parseFstab } from '../../parsers/fstab.js'
+import { answerLinkProbes } from '../../routes/__tests__/link-probes.js'
 import { ahrConfiguredLine, ahrPoolLineAt, ahrPoolLines, mountAhrPool, mountAhrPoolOwnLine, readAhrPoolLine } from '../ahr-fstab.js'
 
 const REALPATH = '/usr/bin/realpath'
@@ -350,6 +351,7 @@ describe('mountAhrPoolOwnLine — one mount step, one code per outcome', () => {
     const { mp, f } = await world('/dev/tank/tank-vol $MP btrfs nofail,noatime,subvol=@data 0 0\n')
     const executor = new MockExecutor()
     executor.addFixture({ command: '/usr/bin/mount', result: { stdout: '', stderr: '', exitCode: 0 } })
+    answerLinkProbes(executor, 'real')
     const said: string[] = []
     const outcome = await mountAhrPoolOwnLine(executor, f, 'tank', m => said.push(m))
     assert.deepEqual(outcome, { code: 'mounted', mountpoint: mp })
@@ -408,6 +410,7 @@ describe('mountAhrPoolOwnLine — one mount step, one code per outcome', () => {
     const { mp, f } = await world('/dev/tank/tank-vol $MP btrfs nofail,subvol=@data 0 0\n')
     const executor = new MockExecutor()
     executor.addFixture({ command: '/usr/bin/mount', result: { stdout: '', stderr: 'mount: wrong fs type', exitCode: 32 } })
+    answerLinkProbes(executor, 'real')
     assert.deepEqual(await mountAhrPoolOwnLine(executor, f, 'tank'), { code: 'mount-failed', mountpoint: mp, detail: 'mount: wrong fs type' })
   })
 })

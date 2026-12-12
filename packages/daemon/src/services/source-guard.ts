@@ -3,7 +3,7 @@ import type { CommandExecutor } from '../executor/types.js'
 import type { FindmntNode } from '../parsers/findmnt.js'
 import type { LiveAtTarget } from './mount-match.js'
 import { configPathKey, isPathWithin, sameConfigPath } from '@anas/shared'
-import { parseFindmnt } from '../parsers/findmnt.js'
+import { mountTargets, parseFindmnt } from '../parsers/findmnt.js'
 import { fstabMounts } from './fstab-owner.js'
 import { liveAtTarget, specMatchesLive } from './mount-match.js'
 import { readFindmnt } from './mounts.js'
@@ -234,7 +234,7 @@ export function buildSourceGuardFacts(
   }))
   return {
     configured: [...fstab, ...zfs],
-    mounted: new Set(nodes.map(n => n.target)),
+    mounted: mountTargets(nodes),
     live: nodes,
     realpaths,
     // An empty table is the unreadable case: a running Linux system always has

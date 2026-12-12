@@ -13,7 +13,7 @@ import { readdir, readFile, rm } from 'node:fs/promises'
 import { join, resolve as resolvePath } from 'node:path'
 import { AbsolutePath, CreateMountRequest, DeleteMountQuery, MountCifsSec, MountNfsSec, MountStateRequest, MountTestRequest, normalizeMountTarget, sameConfigPath, UpdateMountRequest } from '@anas/shared'
 import { CommandTimeoutError } from '../executor/deadline.js'
-import { classifyKind, parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
+import { classifyKind, mountTargets, parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
 import { PVE_STORAGE_CFG, readPveMountPathsStrict, readPveTerritoryClaims, readZfsMountpoints } from '../parsers/pve-storage.js'
 import { guardCheck, guardConfirm, guarded, GuardRefusalError, mountClaim, sendRefusal } from '../safety/guard.js'
 import { ahrMountBase } from '../services/ahr-paths.js'
@@ -48,6 +48,7 @@ import {
   fstabLineRevision,
   InvalidExtraOptionsError,
   isRemoteKind,
+  MOUNT_TARGET_UNCHECKED_REASON,
   mountpointReservedByPve,
   mountTargetRefusal,
   mountThroughOpenedDir,
@@ -68,6 +69,7 @@ import {
   validatedExtraOptions,
   writeCredentialsFile,
 } from '../services/mounts.js'
+import { boundedPathLinkDeps } from '../services/path-link-probe.js'
 import { mountReferenceWarning, mountUnreadableWarning, poolReferenceKey, readMountReferences } from '../services/pool-references.js'
 import { ownershipRefusal } from '../services/pve-footprint.js'
 import { zodIssue } from '../validation.js'
@@ -166,6 +168,8 @@ interface MountObject {
   /** The kernel mount table lists the mountpoint (an armed automount alone is not "mounted"). */
   mounted: boolean
   live: LiveAtTarget
+  /** Every target the mount table lists: the mount-target check reads none of them (cr5.mt). */
+  targets: ReadonlySet<string>
   /** The mount table could not be read (cr.60): `mounted`/`live` say nothing, and the table gate refuses. */
   tableUnreadable: boolean
 }
@@ -216,12 +220,14 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
   /** The mount at `mountpoint` as the node has it now. Never null: absence is each verb's own gate. */
   async function readMountObject(mountpoint: string, reads: GuardReads): Promise<MountObject> {
     const [findmntText, fstabText] = await Promise.all([mountReads.findmnt(reads), mountReads.fstab(reads)])
+    const nodes = parseFindmnt(findmntText ?? '')
     return {
       mountpoint,
       fstabText,
       entry: fstabMounts.text.getMount(fstabText, mountpoint),
       mounted: mountedIn(findmntText ?? '', mountpoint),
-      live: liveAtTarget(parseFindmnt(findmntText ?? ''), mountpoint),
+      live: liveAtTarget(nodes, mountpoint),
+      targets: mountTargets(nodes),
       tableUnreadable: findmntText === null,
     }
   }
@@ -618,16 +624,21 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
         // path runs the mount-target refusal like every setting door — a path
         // that has since resolved into a protected tree (a swapped parent, a
         // new symlink) refuses here, at the route and again in the job.
-        async o => mountTargetRefusal(o.mountpoint),
+        // cr5.mt: no table here, so a mountpoint that is mounted is read too
+        // (bounded): this job opens the mountpoint in-process to mount over it
+        // (openMountTarget), and a dead mount there must refuse at the door.
+        async o => mountTargetRefusal(o.mountpoint, boundedPathLinkDeps(executor)),
       )
     }
     // cr.52s-a (review P6): an edit RE-MOUNTS the stored path (`remountEntry`:
     // umount + a direct mount, or the busy `-o remount` fallback), so it asks
     // the same refusal — as a gate, so it answers at the route and again in
     // the job BEFORE the fstab line is rewritten (a refusal after the edit
-    // would leave the op half-done).
+    // would leave the op half-done). cr5.mt: the mount table's targets are not
+    // read, so an edit of a line whose server is dead passes this gate;
+    // remountEntry unmounts it first, in child processes.
     if (verb === 'update')
-      gates.push(async o => mountTargetRefusal(o.mountpoint), async o => ahrBaseRefusal(o.mountpoint))
+      gates.push(async o => mountTargetRefusal(o.mountpoint, boundedPathLinkDeps(executor), o.targets), async o => ahrBaseRefusal(o.mountpoint))
     // cr3.mounts M6, follow-up (2), reviews 2 and 3: a secret on the line
     // never rides a command line and is never lost by a door that is not the
     // migrating Save (inlineSecretGate).
@@ -856,7 +867,7 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
         // cr.52 (review H1): one shared system-path refusal at every door that
         // sets a mountpoint — the mount takes the 409 with the shared code and
         // sentence, and the job re-runs the gate under its lock.
-        async s => mountTargetRefusal(s.mountpoint),
+        async s => mountTargetRefusal(s.mountpoint, boundedPathLinkDeps(executor)),
         async s => ahrBaseRefusal(s.mountpoint),
         async (s, reads) => {
           const paths = await mountReads.pvePaths(reads)
@@ -1836,9 +1847,11 @@ export async function mountsRoutes(server: FastifyInstance, opts: MountsRouteOpt
           // or `/mnt`. A path the mount-target rule protects, or a top-level
           // directory of the root filesystem, is never removed (even empty):
           // left in place and said.
-          const protectedPath = await mountTargetRefusal(mp)
+          const protectedPath = await mountTargetRefusal(mp, boundedPathLinkDeps(executor))
           const left = protectedPath !== null
-            ? `The directory '${mp}' was left in place — ANAS never removes a path the mount-target rule refuses (${protectedPath.message}).`
+            ? (protectedPath.reason === MOUNT_TARGET_UNCHECKED_REASON
+                ? `The directory '${mp}' was left in place: ${protectedPath.message}.`
+                : `The directory '${mp}' was left in place — ANAS never removes a path the mount-target rule refuses (${protectedPath.message}).`)
             : isTopLevelDir(mp)
               ? `The directory '${mp}' was left in place — it is a top-level directory of the root filesystem.`
               : await removeEmptyMountpointDir(mp, await isMounted(mp))

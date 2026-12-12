@@ -18,6 +18,7 @@ import { createServer, PATH_PARAM_MAX } from '../../server.js'
 import { credsFileName, DISABLED_PLACEHOLDER_DETAIL } from '../../services/mounts.js'
 import { jobRoutes } from '../jobs.js'
 import { mountsRoutes } from '../mounts.js'
+import { answerLinkProbes } from './link-probes.js'
 import { settleJobs } from './settle-jobs.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -98,6 +99,10 @@ describe('mount routes (Epic 18)', () => {
     // under the daemon's runtime dir — a private stand-in for /run/anas here.
     process.env.ANAS_MOUNT_PROBE_RUNTIME_DIR = join(dir, 'run')
     server = createServer({ mock: true, logger: false })
+    // cr5.mt rule 1: the mount doors read the path walk through bounded children;
+    // these tests stand their mountpoints on the real tmpdir, so those probes run
+    // for real (link-probes.ts). Everything else stays mocked.
+    answerLinkProbes((server as unknown as { executor: MockExecutor }).executor, 'real')
     // The dev mock's findmnt reports the RAW fixture paths; the fstab now maps
     // them into the tmpdir (cr.52r D3), so the inventory JOIN needs the same
     // mapping on the live-mount side — prepended ahead of the seeded fixture.
@@ -1429,6 +1434,7 @@ describe('mount routes — AHR pool persistence is hands-off', () => {
     process.env.ANAS_STORAGE_CFG = STORAGE_CFG
     process.env.ANAS_MDADM_CONF = mdadmConfPath
     server = createServer({ mock: true, logger: false })
+    answerLinkProbes((server as unknown as { executor: MockExecutor }).executor, 'real')
   })
 
   afterEach(async () => {
@@ -1620,6 +1626,9 @@ async function createEditServer(
   // mock's command-not-found reads as "no lsof and no fuser" (nf.2/D3) and an
   // unmount asks to confirm unknown holders.
   executor.addFixture({ command: '/usr/bin/lsof', result: { stdout: '', stderr: '', exitCode: 1 } })
+  // cr5.mt rule 1: the doors' bounded path walk runs against the REAL tmpdir
+  // this harness stands its mountpoints on (link-probes.ts).
+  answerLinkProbes(executor, 'real')
 
   const app = Fastify({ logger: false, routerOptions: { maxParamLength: PATH_PARAM_MAX } })
   const jobQueue = new JobQueue()

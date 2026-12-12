@@ -28,11 +28,12 @@ import type { ConfirmStore } from '../safety/confirm.js'
 import type { Gate, GuardPass, GuardSpec, ObjectView, Refusal } from '../safety/guard.js'
 import type { ConsistencyFacts } from '../services/backup-consistency.js'
 import type { BackupReposPaths } from '../services/backup-repos.js'
-import type { PathKindProbe, SelectionFacts } from '../services/backup-restore-files.js'
+import type { SelectionFacts } from '../services/backup-restore-files.js'
 import type { BackupTaskStore } from '../services/backup-units.js'
 import type { TargetObject } from '../services/iscsi-guard.js'
 import type { BackingRefusal, ResolvedAhrPool, ResolvedBacking } from '../services/iscsi-mutate.js'
 import type { IscsiPaths, IscsiReadContext } from '../services/iscsi.js'
+import type { PathKindProbe } from '../services/path-link-probe.js'
 import type { SourceClaims } from '../services/source-claims.js'
 import type { TaskUnitEntryTask, TaskUnitRead } from '../services/task-units.js'
 import { createHash } from 'node:crypto'
@@ -97,7 +98,6 @@ import {
   bareArchiveName,
   estimateSpace,
   parentDirectory,
-  probePathKind,
   readSelectionFacts,
   refusedHardlinkSentence,
   restoreTerritoryRefusal,
@@ -138,6 +138,7 @@ import { checkServedDevice, reverifyServedLun, servedLunIdentity, statDeviceFrom
 import { buildIscsiTargets, iscsiAvailability, readIscsiContext } from '../services/iscsi.js'
 import { normalizeMountpointPath } from '../services/mounts.js'
 import { imageArchiveScan, NESTED_SCAN_PREVIEW_TIMEOUT_S, scanArchives, scanNestedFilesystems } from '../services/nested-filesystems.js'
+import { probePathKind } from '../services/path-link-probe.js'
 import { FILE_RESTORE_MARK_ATTR, jobRecordLifetime, readRestoreMark, restoreEndSentence, restoreJobsOf } from '../services/restore-mark.js'
 import { datasetSourceClaims, pathSourceClaims, unlockedSourcesLine } from '../services/source-claims.js'
 import { notThereClause, readSourceGuardFacts, unmountedMountFor, unreadableFactsRefusal } from '../services/source-guard.js'

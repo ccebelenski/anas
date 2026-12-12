@@ -20,6 +20,7 @@ import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS } from '../../services/ahr-topology.js
 import { DiskIdentityCache } from '../../services/disk-identity-cache.js'
 import { ahrMutationRoutes } from '../ahr-mutate.js'
 import { ahrSnapshotRoutes } from '../ahr-snapshots.js'
+import { answerLinkProbes } from './link-probes.js'
 import { settleJobs } from './settle-jobs.js'
 
 /**
@@ -167,6 +168,8 @@ function buildExecutor(opts: { ro?: boolean, findmntResults?: ExecResult[] } = {
   executor.addFixture({ command: '/usr/bin/umount', result: { stdout: '', stderr: '', exitCode: 0 } })
   executor.addFixture({ command: '/usr/bin/mv', result: { stdout: '', stderr: '', exitCode: 0 } })
   executor.addFixture({ command: '/usr/bin/systemctl', result: { stdout: '', stderr: '', exitCode: 0 } })
+  // cr5.mt rule 1: the door's bounded path walk reads the real fs (link-probes.ts).
+  answerLinkProbes(executor, 'real')
   return executor
 }
 

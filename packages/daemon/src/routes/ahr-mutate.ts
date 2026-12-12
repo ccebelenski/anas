@@ -40,6 +40,7 @@ import { heldByLun, heldHolderPhrase, lioUnreadableAdvisory } from '../services/
 import { kernelInfo } from '../services/kernel-version.js'
 import { mdadmConf } from '../services/mdadm-conf-owner.js'
 import { mountTargetGate, mountTargetRefusal, normalizeMountpointPath } from '../services/mounts.js'
+import { boundedPathLinkDeps } from '../services/path-link-probe.js'
 import { poolReferenceKey, poolReferenceWarning, poolUnreadableWarning, readPoolReferences } from '../services/pool-references.js'
 import { pveNotify } from '../services/pve-notify.js'
 import { mdSysPath, readMdAttrOrNull } from '../services/selfheal-io.js'
@@ -780,7 +781,7 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
         // cr.52 (review H1): the create's mountpoint runs the one shared
         // system-path refusal (like every door that sets one) — at the route
         // and again in the job, before a single disk is wiped.
-        mountTargetGate<NewAhrPool>(req.mountpoint),
+        mountTargetGate<NewAhrPool>(req.mountpoint, boundedPathLinkDeps(executor)),
         // Name collision: one AHR pool per name (also the VG name).
         async (o, reads) => (await guard.reads.pools(reads)).some(p => p.name === o.name)
           ? { status: 409, code: 'CONFLICT', message: `AHR pool '${o.name}' already exists` }
@@ -966,7 +967,7 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
           : null,
         // cr.52 (review H1): the one shared system-path refusal on the move's
         // TARGET, re-run in the job under the pool's key.
-        mountTargetGate<AhrPool>(mp),
+        mountTargetGate<AhrPool>(mp, boundedPathLinkDeps(executor)),
         ...mountpointCollisionGates<AhrPool>(mp),
         // cr.52s-f F6: the TARGET's parent must already exist — refused at the
         // route, and re-run in the job BEFORE the body, so a pool is never
@@ -1154,7 +1155,7 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
         // path runs the mount-target refusal before the unmount/mount — a path
         // that has since resolved into a protected tree refuses here, at the
         // route and again in the job.
-        async pool => mountTargetRefusal(pool.mountpoint),
+        async pool => mountTargetRefusal(pool.mountpoint, boundedPathLinkDeps(executor)),
       ],
       // D3, cr.38r: the LUN gate above FAILED OPEN on a broken claims read —
       // warn, never refuse; the job reports any the confirm did not list.

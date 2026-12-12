@@ -19,6 +19,7 @@ import type { FindmntNode } from '../parsers/findmnt.js'
 import type { Gate, Refusal } from '../safety/guard.js'
 import type { CifsCredentialTokens } from './fstab-owner.js'
 import type { MdadmPin } from './mdadm-conf-owner.js'
+import type { LinkUnchecked } from './path-link-probe.js'
 import { createHash } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
 import { constants as FS_CONSTANTS } from 'node:fs'
@@ -2174,6 +2175,9 @@ export function normalizeMountpointPath(mountpoint: string): string {
 /** The machine-readable cause every system- or protected-mount-target refusal carries. */
 export const MOUNT_TARGET_REFUSAL_REASON = 'system-mount-target' as const
 
+/** The cause of the refusal when a read of the mountpoint's path did not answer (cr5.mt). */
+export const MOUNT_TARGET_UNCHECKED_REASON = 'mount-target-unchecked' as const
+
 /**
  * One protected mount-target rule (cr.52, review H1): the paths a mountpoint
  * must not be at or under, among the credential and login trees cr.18's list
@@ -2291,9 +2295,10 @@ export function lexicalMountTargetReason(mp: string): string | null {
 /**
  * The filesystem answers {@link findPathLink} needs. `U` is what a read
  * answers when it could NOT answer (a component that cannot be lstat'ed for a
- * reason other than "absent", a probe that hung): `never` for the mount door,
- * whose in-process reads fold every failure into "absent" / "not a link" as
- * they always have; the share doors' bounded probes answer one (cr5.sl).
+ * reason other than "absent", a probe that hung): `never` for the in-process
+ * reads of {@link openMountTarget}, which fold every failure into "absent" /
+ * "not a link"; the bounded probes the share and mount doors read through
+ * answer one (`boundedPathLinkDeps`, services/path-link-probe; cr5.sl, cr5.mt).
  */
 export interface PathLinkDeps<U = never> {
   /**
@@ -2308,8 +2313,13 @@ export interface PathLinkDeps<U = never> {
   realpath: (path: string) => Promise<string | null | U>
 }
 
-/** The filesystem answers {@link mountTargetRefusal} needs: real fs in production, injected in tests. */
-export type MountTargetRefusalDeps = PathLinkDeps
+/**
+ * The filesystem answers {@link mountTargetRefusal} needs: the bounded probes
+ * (`boundedPathLinkDeps(executor)`) in production, injected in tests. Never an
+ * in-process lstat: an lstat of a mountpoint reads the share's root, which on a
+ * dead hard NFS mount never answers and holds a libuv thread for ever (cr5.mt).
+ */
+export type MountTargetRefusalDeps = PathLinkDeps<LinkUnchecked>
 
 /**
  * The longest existing ancestor of `path`, asking `exists` of each step up:
@@ -2337,7 +2347,8 @@ async function realLongestExistingAncestor(path: string): Promise<string> {
   return longestExistingAncestorBy<never>(path, async p => lstat(p).then(() => true, () => false))
 }
 
-const REAL_FS_DEPS: MountTargetRefusalDeps = {
+/** {@link openMountTarget}'s in-process walk, at the instant of the mount (its open is in-process anyway); no CHECK reads through it. */
+const REAL_FS_DEPS: PathLinkDeps = {
   longestExistingAncestor: realLongestExistingAncestor,
   async pathIsSymlink(path) {
     try {
@@ -2431,8 +2442,23 @@ export async function realPathThrough<U>(path: string, ancestor: string, deps: P
  * the request set none. A gate runs at the route AND in the job (ruling (j)), so
  * the verdict the job re-applies is the same object the route answered.
  */
-export function mountTargetGate<O>(mountpoint: string | undefined): Gate<O> {
-  return async () => (mountpoint === undefined ? null : mountTargetRefusal(mountpoint))
+export function mountTargetGate<O>(mountpoint: string | undefined, deps: MountTargetRefusalDeps): Gate<O> {
+  return async () => (mountpoint === undefined ? null : mountTargetRefusal(mountpoint, deps))
+}
+
+/**
+ * `deps` with no read spent on a path in `mounted` (cr5.mt): the live mount
+ * table lists it as a mount target, so it exists, is not a symbolic link and
+ * is its own real path (the kernel's table holds resolved paths). An lstat of
+ * it would read the mounted filesystem's root, which never answers on a dead
+ * hard mount.
+ */
+function skippingMounted<U>(deps: PathLinkDeps<U>, mounted: ReadonlySet<string>): PathLinkDeps<U> {
+  return {
+    longestExistingAncestor: async p => mounted.has(p) ? p : deps.longestExistingAncestor(p),
+    pathIsSymlink: async p => mounted.has(p) ? false : deps.pathIsSymlink(p),
+    realpath: async p => mounted.has(p) ? p : deps.realpath(p),
+  }
 }
 
 /**
@@ -2454,17 +2480,32 @@ export function mountTargetGate<O>(mountpoint: string | undefined): Gate<O> {
  * straight off a gate, so the route's 409 and the job's failure carry the same
  * code, reason and phrasing (a gate the job re-runs re-examines the filesystem
  * as it is when the job starts — a review flip between the doors is caught).
+ *
+ * cr5.mt: every read goes through `deps`, bounded in production. A read that
+ * could not answer is its own refusal (503, {@link MOUNT_TARGET_UNCHECKED_REASON}),
+ * never "absent" and never "not a link". `mounted` is the set of targets the
+ * caller's live mount table lists: none of them is read at all, so a door can
+ * act on a line whose server is dead. A caller with no table at hand passes
+ * none, and every component is read.
  */
 export async function mountTargetRefusal(
   mountpoint: string,
-  deps: MountTargetRefusalDeps = REAL_FS_DEPS,
+  deps: MountTargetRefusalDeps,
+  mounted?: ReadonlySet<string>,
 ): Promise<Refusal | null> {
   const mp = normalizeMountpointPath(mountpoint)
+  const fs = mounted ? skippingMounted(deps, mounted) : deps
   const say = (message: string): Refusal => ({
     status: 409,
     code: 'CONFLICT',
     reason: MOUNT_TARGET_REFUSAL_REASON,
     message,
+  })
+  const cannotCheck = (why: string): Refusal => ({
+    status: 503,
+    code: 'UNAVAILABLE',
+    reason: MOUNT_TARGET_UNCHECKED_REASON,
+    message: `ANAS could not check mountpoint '${mp}': ${why}. A network mount whose server does not answer can cause this; check the mounts on that path, then try again`,
   })
 
   // (1) The typed path, as typed.
@@ -2479,7 +2520,9 @@ export async function mountTargetRefusal(
   // fd-pin enforces, cr.52r D3) — a symlinked parent `l -> /etc` is refused
   // whether or not `l/newdir` exists yet. Then the existing ancestor is
   // realpath'd and the resolved mountpoint gets the lexical list again.
-  const walk = await findPathLink(mp, deps)
+  const walk = await findPathLink(mp, fs)
+  if ('unchecked' in walk)
+    return cannotCheck(walk.unchecked)
   if (walk.link !== null && !walk.leaf)
     return say(`Mountpoint '${mp}' is refused — '${walk.link}' in its parent path is a symlink (a planted symlink must not redirect the mount)`)
   // The FINAL component: a symlink is refused outright, whether or not it
@@ -2493,7 +2536,9 @@ export async function mountTargetRefusal(
   // already refused above this only ever confirms, but an ENOENT intermediate
   // can no longer skip it — the no-symlink check and the resolve share the
   // walk to the same ancestor).
-  const real = await realPathThrough(mp, walk.ancestor, deps)
+  const real = await realPathThrough(mp, walk.ancestor, fs)
+  if (real !== null && 'unchecked' in real)
+    return cannotCheck(real.unchecked)
   if (real !== null && real.resolvedAncestor !== walk.ancestor) {
     const laundered = lexicalMountTargetReason(real.resolved)
     if (laundered)
@@ -2512,7 +2557,7 @@ export const SWAP_STAGE_REFUSAL_REASON = 'mount-target-swap-unsafe' as const
 
 /** The filesystem answers {@link swapStageRefusal}: real fs in production, injected in tests. */
 export interface SwapStageRefusalDeps {
-  /** The LONGEST existing ancestor of `path` (as {@link MountTargetRefusalDeps}). */
+  /** The LONGEST existing ancestor of `path` (as {@link PathLinkDeps}). */
   longestExistingAncestor: (path: string) => Promise<string>
   /** lstat attributes of `path`; null when it does not exist. */
   dirAttr: (path: string) => Promise<{ uid: number, mode: number } | null>
@@ -2553,6 +2598,12 @@ const S_IFLNK_MODE = 0o120000
  * root-owned 0755) passes. A symlink component is refused here too (the
  * mount-target refusal that runs first names it more precisely). Refuses
  * naming the offending directory; null when the path is safe.
+ *
+ * Its reads are in-process lstats (cr5.mt kept them: they need owner and mode).
+ * That is safe only because every swap door runs {@link mountTargetGate} FIRST
+ * in the same gate list: its bounded walk stats every existing component of
+ * this chain and refuses on one that does not answer, so this lstat never
+ * meets a dead mount. Keep that order at every door that adds this gate.
  *
  * The residual this leaves (documented for the operator): a ROOT-authorized
  * actor still can swap the tree after this check, and a swap in the instant

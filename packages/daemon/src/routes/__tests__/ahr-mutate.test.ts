@@ -24,6 +24,7 @@ import { DiskIdentityCache } from '../../services/disk-identity-cache.js'
 import { renderServiceUnit as renderSnapshotService } from '../../services/snapshot-schedule-units.js'
 import { ahrMutationRoutes, reconcileLunWarnings, rewriteLunWarnings } from '../ahr-mutate.js'
 import { jobRoutes } from '../jobs.js'
+import { answerLinkProbes } from './link-probes.js'
 import { settleJobs } from './settle-jobs.js'
 
 /** Where the shipped md/lvm captures live — `mdstat-check.txt` among them. */
@@ -431,6 +432,8 @@ describe('POST /v1/ahr — create success path (controlled inventory)', () => {
     for (const command of ['/usr/sbin/wipefs', '/usr/sbin/sgdisk', '/usr/bin/udevadm', '/usr/sbin/pvcreate', '/usr/sbin/vgcreate', '/usr/sbin/lvcreate', '/usr/sbin/mkfs.btrfs', '/usr/bin/btrfs', '/usr/sbin/update-initramfs', '/usr/bin/systemctl', '/usr/bin/mount', '/usr/bin/umount', '/usr/bin/perl', '/usr/sbin/mdadm'])
       ex.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
     ex.addFixture({ command: '/usr/sbin/mdadm', args: ['--detail', '--export', '/dev/md/tpool-r1'], result: { stdout: `MD_NAME=tpool-r1\nMD_UUID=${UUID_R1}\n`, stderr: '', exitCode: 0 } })
+    // cr5.mt: the create door's bounded path walk reads this test's real temp tree.
+    answerLinkProbes(ex, 'real')
     return ex
   }
 
@@ -1749,6 +1752,8 @@ describe('DELETE /v1/ahr/:name — identity doors (ident.3)', () => {
     executor.addFixture({ command: '/usr/bin/btrfs', args: btrfsUsageArgs('/mnt/anas-ahr/ahr0'), result: mockFixtures.ahrBtrfsUsage() })
     for (const command of ['/usr/bin/umount', '/usr/bin/systemctl', '/usr/sbin/lvremove', '/usr/sbin/vgremove', '/usr/sbin/pvremove', '/usr/sbin/sgdisk', '/usr/sbin/update-initramfs', '/usr/sbin/mdadm'])
       executor.addFixture({ command, result: { stdout: '', stderr: '', exitCode: 0 } })
+    // cr5.mt: the move's bounded path walk; these tests are not about the path.
+    answerLinkProbes(executor, 'plain')
     return executor
   }
 

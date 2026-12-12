@@ -27,6 +27,7 @@ import { readIscsiState, withIscsiLock } from '../services/iscsi-mutate.js'
 import { checkServedDevice, reverifyServedLun, servedLunIdentity, statDeviceFrom } from '../services/iscsi-served.js'
 import { targetTpgs } from '../services/iscsi.js'
 import { mountTargetGate, swapStageGate } from '../services/mounts.js'
+import { boundedPathLinkDeps } from '../services/path-link-probe.js'
 import { poolReferenceKey, poolReferenceWarning, poolUnreadableWarning, readDatasetReferences, readZfsScopePaths } from '../services/pool-references.js'
 import { loadPveFootprint, ownershipRefusal, pveDescendantsUnlistedMessage, pveManagedRefusal, pveNamingGuardMessage, pveRecursiveRefusalMessage } from '../services/pve-footprint.js'
 import { describeHolds, isReplicationHoldTag, readLocalHoldsChecked, readReplicaTarget } from '../services/replication-holds.js'
@@ -1300,7 +1301,7 @@ export async function datasetRoutes(
         collisionGate<CreateObject>(o => o.name),
         namingGate<CreateObject>(o => o.name),
         ownedGate<CreateObject>(o => o.name),
-        mountTargetGate<CreateObject>(mountpoint),
+        mountTargetGate<CreateObject>(mountpoint, boundedPathLinkDeps(executor)),
         // cr.52r D3's ZFS half: `zfs create -o mountpoint=` mounts by itself, so
         // every existing ancestor must be root-owned and not group/other-writable.
         swapStageGate<CreateObject>(mountpoint),
