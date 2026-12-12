@@ -127,10 +127,13 @@ export function zfsSnapshotListArgs(dataset: string): string[] {
 
 /**
  * `zfs list` argument array for a dataset's own snapshots with the columns the
- * Snapshot read model needs (creation/used/referenced).
+ * Snapshot read model needs (creation/used/referenced), and `guid`, which
+ * replication compares (cr5.rg: two snapshots are the same snapshot only when
+ * their guids are equal; `listedSnapshots` in services/replication-snapshots.ts
+ * reads it).
  */
 export function zfsSnapshotDetailArgs(dataset: string): string[] {
-  return ['list', '-j', '-o', 'name,creation,used,referenced', '-t', 'snapshot', '--', dataset]
+  return ['list', '-j', '-o', 'name,creation,used,referenced,guid', '-t', 'snapshot', '--', dataset]
 }
 
 /**

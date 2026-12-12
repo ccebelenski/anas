@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import { zfsListArgs, zfsSnapshotDetailArgs } from '../../parsers/zfs-list.js'
 import { createServer } from '../../server.js'
+import { replicaGuid } from '../../services/__tests__/snapshot-identity.js'
 import { replicationHoldTag } from '../../services/replication-holds.js'
 import { buildSshArgv, resolvedRemoteFields } from '../../services/replication-transport.js'
 import { settleJobs } from './settle-jobs.js'
@@ -42,7 +43,7 @@ function zfsListJson(names: string[]): string {
 function snapshotListJson(dataset: string, snaps: string[]): string {
   const datasets: Record<string, unknown> = {}
   for (const [i, s] of snaps.entries())
-    datasets[`${dataset}@${s}`] = { name: `${dataset}@${s}`, type: 'SNAPSHOT', pool: dataset.split('/')[0], dataset, snapshot_name: s, createtxg: String(i + 1), properties: {} }
+    datasets[`${dataset}@${s}`] = { name: `${dataset}@${s}`, type: 'SNAPSHOT', pool: dataset.split('/')[0], dataset, snapshot_name: s, createtxg: String(i + 1), properties: { guid: { value: replicaGuid(s) } } }
   return JSON.stringify({ datasets })
 }
 
@@ -111,7 +112,7 @@ describe('replication to a REMOTE target (Epic 5.5.2)', () => {
     sshFix(mock, ['zpool', 'list', '-H', '-o', 'name'], { stdout: 'backup\n', stderr: '', exitCode: 0 })
     sshFix(mock, ['zfs', 'list', '-H', '-o', 'name', '--', TARGET], { stdout: '', stderr: 'dataset does not exist', exitCode: 1 })
     sshFix(mock, ['zfs', 'hold', '--', TAG, `${TARGET}@${SNAP}`], { stdout: '', stderr: '', exitCode: 0 })
-    sshFix(mock, ['zfs', 'list', '-H', '-t', 'snapshot', '-o', 'name,creation', '-s', 'createtxg', '--', TARGET], { stdout: '', stderr: '', exitCode: 0 })
+    sshFix(mock, ['zfs', 'list', '-H', '-t', 'snapshot', '-o', 'name,creation,guid', '-s', 'createtxg', '--', TARGET], { stdout: '', stderr: '', exitCode: 0 })
   })
 
   afterEach(async () => {

@@ -211,7 +211,7 @@ describe('cr3 replication remotes', () => {
     }), 'utf-8')
     mock.addFixture({ command: '/usr/sbin/zfs', args: zfsSnapshotDetailArgs('testpool/media'), result: { stdout: readFileSync(join(FIXTURES, 'zfs-snapshots-media.json'), 'utf-8'), stderr: '', exitCode: 0 } })
     sshFix(mock, ['zfs', 'list', '-H', '-o', 'name', '--', 'backup/media'], { stdout: 'backup/media\n', stderr: '', exitCode: 0 })
-    sshFix(mock, ['zfs', 'list', '-H', '-t', 'snapshot', '-o', 'name,creation', '-s', 'createtxg', '--', 'backup/media'], { stdout: '', stderr: 'Connection closed by 10.0.0.9 port 22', exitCode: 255 })
+    sshFix(mock, ['zfs', 'list', '-H', '-t', 'snapshot', '-o', 'name,creation,guid', '-s', 'createtxg', '--', 'backup/media'], { stdout: '', stderr: 'Connection closed by 10.0.0.9 port 22', exitCode: 255 })
     const res = await server.inject({ method: 'GET', url: '/v1/replication/tasks', headers: IDENTITY })
     assert.equal(res.statusCode, 200, res.body)
     const [status] = res.json().data

@@ -1,5 +1,5 @@
 import type { ReplicationTask } from '@anas/shared'
-import type { TargetNamesResolver } from '../replication-units.js'
+import type { TargetSnapshotsResolver } from '../replication-units.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { MockExecutor } from '../../executor/mock.js'
 import { zfsSnapshotDetailArgs } from '../../parsers/zfs-list.js'
 import { replicationTasks } from '../replication-units.js'
+import { replicaGuid } from './snapshot-identity.js'
 
 /**
  * cr3 REPLICATION-L6 = INVENTED-STATE-M5 (the cross-cutting sweep's
@@ -20,9 +21,19 @@ import { replicationTasks } from '../replication-units.js'
 
 const NO_DIR = '/nonexistent/anas-repl-cr3'
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), '../../fixtures/zfs')
-const SNAPS = readFileSync(join(FIXTURES, 'zfs-snapshots-media.json'), 'utf-8')
-// The same snapshot names on the target (a fully replicated target).
-const TARGET = SNAPS.replaceAll('testpool/media', 'backup/media').replaceAll('"pool": "testpool"', '"pool": "backup"')
+/** The mock's listing, as ZFS printed it before cr5.rg asked for `guid`: no guid on any row. */
+const NO_GUIDS = readFileSync(join(FIXTURES, 'zfs-snapshots-media.json'), 'utf-8')
+/** cr5.rg: the same listing with each row's guid, as `zfs list -j -o ...,guid` answers. */
+function withGuids(json: string): string {
+  const parsed = JSON.parse(json) as { datasets: Record<string, { snapshot_name: string, properties: Record<string, unknown> }> }
+  for (const row of Object.values(parsed.datasets))
+    row.properties.guid = { value: replicaGuid(row.snapshot_name), source: { type: 'NONE', data: '-' } }
+  return JSON.stringify(parsed)
+}
+const SNAPS = withGuids(NO_GUIDS)
+// The same snapshots on the target (a fully replicated target: each one
+// received, so each carries its source snapshot's guid).
+const TARGET = SNAPS.replaceAll('testpool/media', 'backup/media').replaceAll('"pool":"testpool"', '"pool":"backup"')
 
 const task = {
   name: 'nightly',
@@ -62,6 +73,17 @@ describe('cr3 — task lag from a listing that could not be read is unknown', ()
     assert.equal(s.lastReplicatedSnapshot, null)
   })
 
+  // cr5.rg: a guid that could not be read is "could not check", never the
+  // same snapshot and never another one.
+  it('a target listing whose rows carry no guid leaves the lag unknown, never "current" and never "every snapshot behind"', async () => {
+    const noGuidTarget = NO_GUIDS.replaceAll('testpool/media', 'backup/media')
+    const s = await replicationTasks(NO_DIR).deriveStatus(executorWith({ stdout: noGuidTarget, stderr: '', exitCode: 0 }), task)
+    assert.equal(s.snapshotsBehind, null)
+    assert.equal(s.lastReplicatedSnapshot, null)
+    assert.equal(s.lastReplicatedAt, null)
+    assert.equal(s.targetDrift, undefined)
+  })
+
   it('a SOURCE listing that failed leaves the lag unknown too', async () => {
     const s = await replicationTasks(NO_DIR).deriveStatus(
       executorWith({ stdout: TARGET, stderr: '', exitCode: 0 }, { stdout: '', stderr: 'cannot iterate filesystems: I/O error', exitCode: 1 }),
@@ -72,7 +94,7 @@ describe('cr3 — task lag from a listing that could not be read is unknown', ()
 
   it('a non-local target the resolver could not read stays unknown (null passes through)', async () => {
     const remoteTask = { ...task, target: { ...task.target, location: { kind: 'remote', name: 'nas1' } } } as ReplicationTask
-    const unreadable: TargetNamesResolver = async () => null
+    const unreadable: TargetSnapshotsResolver = async () => null
     const s = await replicationTasks(NO_DIR).deriveStatus(executorWith({ stdout: '', stderr: 'unused', exitCode: 1 }), remoteTask, unreadable)
     assert.equal(s.snapshotsBehind, null)
   })

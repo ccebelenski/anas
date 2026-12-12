@@ -1,5 +1,7 @@
+import type { SnapshotIdentity, UncheckedIdentity } from './replication-snapshots.js'
 import { DatasetPath } from '@anas/shared'
 import { chainRemedy, namedSnapshots, nextIncrementalBase, snapshotsNewerThan } from './replication-drift.js'
+import { sharedSnapshots, snapshotNames } from './replication-snapshots.js'
 import { isTransientRunSnapshot } from './snapshot-naming.js'
 import { isAtOrUnder, sweepSet } from './zfs-snapshot.js'
 
@@ -28,13 +30,13 @@ export interface TreeFacts {
   /** true when the target is on this node (placement rule R5c applies). */
   localTarget: boolean
   sourceTree: string[]
-  /** dataset -> snapshot names, NEWEST FIRST (parsers/zfs-tree.ts). */
-  sourceSnaps: Map<string, string[]>
+  /** dataset -> snapshots (name and guid), NEWEST FIRST (parsers/zfs-tree.ts). */
+  sourceSnaps: Map<string, SnapshotIdentity[]>
   /** dataset -> property -> value; the planner reads `keystatus`. */
   sourceProps: Map<string, Record<string, string>>
   /** [] when the target root does not exist. */
   targetTree: string[]
-  targetSnaps: Map<string, string[]>
+  targetSnaps: Map<string, SnapshotIdentity[]>
   /** the planner reads `written` and `readonly` (R5g, repl.drift). */
   targetProps: Map<string, Record<string, string>>
 }
@@ -105,7 +107,10 @@ function unreadableRow(prop: string, dataset: string): string {
  * single-dataset run (`discover`, routes/replication.ts) and the recursive
  * planner below both ask (review of cr3: they must agree). Both lists are
  * NEWEST FIRST in the order ZFS took the snapshots in (createtxg): the
- * source's, and the target's OWN order. ZFS (no `-F`, which ANAS never
+ * source's, and the target's OWN order. "The target has X" below means the
+ * target has the SAME snapshot, by the identity rule (cr5.rg,
+ * `sharedSnapshots`: the same name AND the same ZFS guid); a target snapshot
+ * of X's name with another guid is another snapshot. ZFS (no `-F`, which ANAS never
  * passes) receives `-i @B` when @B is on the target and the target is
  * unmodified since its newest snapshot, whose content then equals @B's
  * (fixtures/zfs/replication-tree/README.md: a replica holding a
@@ -136,13 +141,24 @@ function unreadableRow(prop: string, dataset: string): string {
  *      has → the base.
  *   6. Any snapshot both have (a transient included) → refused NAMING it;
  *      "remove the target dataset" is never said while one exists.
- *   7. Nothing in common → diverged.
+ *   7. Nothing in common → diverged; `foreign` names the target's snapshots
+ *      that carry the source's names and are other snapshots (cr5.rg: two
+ *      sources replicated into one target, whose schedules made the same
+ *      names, read "up to date" for ever before).
+ *
+ * cr5.rg, around them: a name both sides list whose guid either side could
+ * not give is `unchecked`, refused before every rule (never equal, never
+ * different); and when the two sides do share a snapshot but the target's
+ * snapshot named S is another snapshot, the run is refused naming it (ZFS
+ * does not receive a snapshot under a name the target already uses:
+ * `recv-incr-S-name-clash.txt`).
  */
 export type BaseDecision
   = | { kind: 'upToDate', newerCommon?: string, keepHolds?: true, keepHoldsOn?: string }
     | { kind: 'incremental', base: string, transientBase?: true }
     | { kind: 'refuse', message: string, newerCommon?: string }
-    | { kind: 'diverged' }
+    | { kind: 'diverged', foreign?: string[] }
+    | { kind: 'unchecked', message: string }
 
 /** ZFS's refusal of an incremental into a target written after its newest snapshot (the stderr wraps between "modified" and "since"). */
 const TARGET_MODIFIED_RE = /has been modified\s+since most recent snapshot/
@@ -166,34 +182,61 @@ export function modifiedTargetHint(stderr: string, target: string, base: string 
   return `the target was written to after '@${base}'${newer.length > 0 ? ` and has newer snapshot(s) ${namedSnapshots(newer)}` : ''}; ${chainRemedy(target, base, newer)}`
 }
 
-/** The sentence of the one diverged case: nothing in common at all. */
-export function divergedMessage(target: string): string {
-  return `Target '${target}' has diverged — no common snapshot; remove the target dataset or replicate to a new path`
+/**
+ * The sentence of the one diverged case: nothing in common at all. With
+ * `foreign` (cr5.rg), what ANAS saw: snapshots of the source's names on the
+ * target that are other snapshots; the target may be another replication's
+ * copy, so removing it comes last.
+ */
+export function divergedMessage(target: string, foreign: string[] = []): string {
+  if (foreign.length === 0)
+    return `Target '${target}' has diverged — no common snapshot; remove the target dataset or replicate to a new path`
+  return `Target '${target}' has diverged — no common snapshot: the target's snapshot(s) ${namedSnapshots(foreign)} carry the source's snapshot names, but ZFS gives them other guids, so they are other snapshots (another replication may send a different dataset into this target); replicate to a new path, or remove the target dataset once nothing needs what it holds`
 }
 
-export function decideBase(sourceSnaps: string[], targetSnaps: string[], S: string, ctx: { target: string, where?: string }): BaseDecision {
+/** The refusal of a name both sides list whose guid one side could not give (cr5.rg). */
+function uncheckedMessage(u: UncheckedIdentity, ctx: { source: string, target: string, where?: string }): string {
+  const snap = `${u.side === 'source' ? ctx.source : ctx.target}@${u.name}`
+  return `Could not check which snapshots target '${ctx.target}'${ctx.where ?? ''} shares with '${ctx.source}': ZFS gave no guid ANAS could read for '${snap}' on the ${u.side} — refusing the replication; nothing was sent. Check it ${u.side === 'target' ? 'on the target ' : ''}with: zfs get -Hp guid ${snap}`
+}
+
+export function decideBase(source: SnapshotIdentity[], target: SnapshotIdentity[], S: string, ctx: { source: string, target: string, where?: string }): BaseDecision {
   const where = ctx.where ?? ''
-  const onSource = new Set(sourceSnaps)
+  // cr5.rg: which source snapshots the target holds as the SAME snapshot.
+  const identity = sharedSnapshots(source, target)
+  if (!identity.ok)
+    return { kind: 'unchecked', message: uncheckedMessage(identity, ctx) }
+  const { shared, foreign } = identity
+  const sourceSnaps = snapshotNames(source)
   const sIdx = sourceSnaps.indexOf(S)
   const newerOnSource = (name: string): boolean => {
     const i = sourceSnaps.indexOf(name)
     return i !== -1 && sIdx !== -1 && i < sIdx
   }
-  const targetNewest = targetSnaps[0]
+  const targetNewest = target[0]?.name
   const newerCommon = sIdx <= 0
     ? undefined
-    : sourceSnaps.slice(0, sIdx).find(n => !isTransientRunSnapshot(n) && targetSnaps.includes(n))
+    : sourceSnaps.slice(0, sIdx).find(n => !isTransientRunSnapshot(n) && shared.has(n))
   const transientAhead = targetNewest !== undefined && targetNewest !== S && isTransientRunSnapshot(targetNewest)
 
   // 1. Up to date.
-  if (targetSnaps.includes(S)) {
-    const keep = transientAhead && onSource.has(targetNewest) && newerOnSource(targetNewest)
+  if (shared.has(S)) {
+    const keep = transientAhead && shared.has(targetNewest) && newerOnSource(targetNewest)
     return { kind: 'upToDate', ...(newerCommon ? { newerCommon } : {}), ...(keep ? { keepHolds: true as const, keepHoldsOn: targetNewest } : {}) }
   }
 
+  // 7 first (cr5.rg): nothing in common, whatever the names say. Every rule
+  //    below needs a shared snapshot, so asking it here changes no verdict.
+  if (shared.size === 0)
+    return { kind: 'diverged', ...(foreign.length > 0 ? { foreign } : {}) }
+
+  // cr5.rg: the target's snapshot named S is another snapshot.
+  if (foreign.includes(S))
+    return { kind: 'refuse', message: `Target '${ctx.target}'${where} already has a snapshot named '@${S}' that is not the source's '@${S}': ZFS gives the two different guids, and ZFS does not receive a snapshot under a name the target already uses; nothing was sent. On the target, rename that snapshot ('zfs rename ${ctx.target}@${S} ${ctx.target}@<new name>'), or replicate to a new path` }
+
   // 2. The target's newest snapshot is a transient the source still has.
   //    (A transient the source does NOT have falls through: review 3 of cr3.)
-  if (transientAhead && onSource.has(targetNewest)) {
+  if (transientAhead && shared.has(targetNewest)) {
     if (!newerOnSource(targetNewest))
       return { kind: 'incremental', base: targetNewest, transientBase: true }
     return { kind: 'refuse', message: `Target '${ctx.target}'${where} already has '@${targetNewest}' (a backup or cloud run's snapshot), which is newer than '@${S}' — replicate a newer snapshot` }
@@ -204,12 +247,12 @@ export function decideBase(sourceSnaps: string[], targetSnaps: string[], S: stri
     return { kind: 'refuse', newerCommon, message: `Target '${ctx.target}'${where} already has '@${newerCommon}', which is newer than '@${S}' — replicate '@${newerCommon}' or a later snapshot` }
 
   // 5. The base.
-  const base = sIdx === -1 ? undefined : sourceSnaps.slice(sIdx + 1).find(n => !isTransientRunSnapshot(n) && targetSnaps.includes(n))
+  const base = sIdx === -1 ? undefined : sourceSnaps.slice(sIdx + 1).find(n => !isTransientRunSnapshot(n) && shared.has(n))
   if (base !== undefined)
     return { kind: 'incremental', base }
 
   // 6. Something in common that is not a base: name it, never "diverged".
-  const common = sourceSnaps.filter(n => targetSnaps.includes(n))
+  const common = sourceSnaps.filter(n => shared.has(n))
   if (common.length > 0) {
     const named = common.slice(0, 3).map(n => `'@${n}'`).join(', ')
     const c = common[0]
@@ -219,8 +262,8 @@ export function decideBase(sourceSnaps: string[], targetSnaps: string[], S: stri
     }
   }
 
-  // 7. Nothing in common.
-  return { kind: 'diverged' }
+  // 7. Nothing in common (asked above; kept for the reader of the rule list).
+  return { kind: 'diverged', ...(foreign.length > 0 ? { foreign } : {}) }
 }
 
 /**
@@ -295,7 +338,7 @@ export function planTreeReplication(facts: TreeFacts): TreePlan {
 
   // 2. R4: S is the newest NON-transient snapshot of the ROOT (the list is
   //    newest-first), and the one name every dataset in the run is sent at.
-  const rootSnaps = facts.sourceSnaps.get(sourceRoot) ?? []
+  const rootSnaps = snapshotNames(facts.sourceSnaps.get(sourceRoot) ?? [])
   const S = rootSnaps.find(n => !isTransientRunSnapshot(n))
   if (S === undefined)
     return { ok: false, refusals: [`Dataset '${sourceRoot}' has no snapshots — take a recursive snapshot of it, or let its recursive schedule run`] }
@@ -306,7 +349,7 @@ export function planTreeReplication(facts: TreeFacts): TreePlan {
   /** A source name's target name: swap the root prefix (root -> targetRoot). */
   const targetName = (dataset: string): string => treeTargetName(sourceRoot, targetRoot, dataset)
   const targetTreeSet = new Set(facts.targetTree)
-  const holdsS = (dataset: string): boolean => (facts.sourceSnaps.get(dataset) ?? []).includes(S)
+  const holdsS = (dataset: string): boolean => (facts.sourceSnaps.get(dataset) ?? []).some(s => s.name === S)
 
   // 7-first pass (its refusals still come at rule 7's place below): R5d says
   //    a dataset without S whose target does not exist yet is skipped WITH
@@ -406,7 +449,7 @@ export function planTreeReplication(facts: TreeFacts): TreePlan {
     // operator to remove the copy, and `written` since the newest snapshot
     // misses a change snapshotted on the target afterwards): the gate judges
     // every copy against its own base ({@link treeDriftChecks}).
-    const decision = decideBase(facts.sourceSnaps.get(dataset) ?? [], facts.targetSnaps.get(t) ?? [], S, { target: t })
+    const decision = decideBase(facts.sourceSnaps.get(dataset) ?? [], facts.targetSnaps.get(t) ?? [], S, { source: dataset, target: t })
     if (decision.kind === 'upToDate') {
       upToDate.push(dataset)
       if (decision.keepHolds)
@@ -417,7 +460,7 @@ export function planTreeReplication(facts: TreeFacts): TreePlan {
       datasets.push({ dataset, target: t, mode: 'incremental', baseSnapshot: decision.base })
       continue
     }
-    refusals.push(decision.kind === 'refuse' ? decision.message : divergedMessage(t))
+    refusals.push(decision.kind === 'diverged' ? divergedMessage(t, decision.foreign) : decision.message)
   }
 
   if (refusals.length > 0)
@@ -447,16 +490,19 @@ export function treeDriftChecks(facts: TreeFacts, plan: Extract<TreePlan, { ok: 
   }
   for (const dataset of plan.upToDate) {
     const target = treeTargetName(facts.sourceRoot, facts.targetRoot, dataset)
-    const base = nextIncrementalBase(facts.sourceSnaps.get(dataset) ?? [], facts.targetSnaps.get(target) ?? [])
-    if (base !== undefined)
-      bases.set(dataset, { target, base, sends: false })
+    // A passed plan asked decideBase over these same lists, which refuses a
+    // guid it could not read (cr5.rg): `ok` is false only for a plan that
+    // did not pass, and such a copy gets no check.
+    const next = nextIncrementalBase(facts.sourceSnaps.get(dataset) ?? [], facts.targetSnaps.get(target) ?? [])
+    if (next.ok && next.base !== undefined)
+      bases.set(dataset, { target, base: next.base, sends: false })
   }
   const checks: TreeDriftCheck[] = []
   for (const dataset of facts.sourceTree) {
     const entry = bases.get(dataset)
     if (entry === undefined)
       continue
-    const targetSnaps = facts.targetSnaps.get(entry.target) ?? []
+    const targetSnaps = snapshotNames(facts.targetSnaps.get(entry.target) ?? [])
     const props = facts.targetProps.get(entry.target)
     const written = props?.written
     const readonly = props?.readonly

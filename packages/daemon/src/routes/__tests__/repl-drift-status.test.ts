@@ -11,6 +11,7 @@ import { MockExecutor } from '../../executor/mock.js'
 import { JobQueue } from '../../jobs/queue.js'
 import { zfsSnapshotDetailArgs } from '../../parsers/zfs-list.js'
 import { createServer } from '../../server.js'
+import { ids, replicaGuid } from '../../services/__tests__/snapshot-identity.js'
 import { DiskIdentityCache } from '../../services/disk-identity-cache.js'
 import { replicationHoldTag } from '../../services/replication-holds.js'
 import { buildReplicationWarnings, renderServiceUnit, replicationTasks, serviceUnitName, timerUnitName } from '../../services/replication-units.js'
@@ -42,7 +43,7 @@ const IDENTITY_HEADERS = {
 function snapshotListJson(dataset: string, snaps: { name: string, txg: number }[]): string {
   const datasets: Record<string, unknown> = {}
   for (const s of snaps)
-    datasets[`${dataset}@${s.name}`] = { name: `${dataset}@${s.name}`, type: 'SNAPSHOT', pool: dataset.split('/')[0], dataset, snapshot_name: s.name, createtxg: String(s.txg), properties: {} }
+    datasets[`${dataset}@${s.name}`] = { name: `${dataset}@${s.name}`, type: 'SNAPSHOT', pool: dataset.split('/')[0], dataset, snapshot_name: s.name, createtxg: String(s.txg), properties: { guid: { value: replicaGuid(s.name) } } }
   return JSON.stringify({ datasets })
 }
 
@@ -120,7 +121,7 @@ describe('repl.drift — the task status row', () => {
   it('a remote target: the names newest first from the resolver, the read through the runner (the task list\'s ssh)', async () => {
     const m = world(null)
     const seen: string[][] = []
-    const st = await replicationTasks(NO_DIR).deriveStatus(m, makeTask({ target: { pool: 'backup', dataset: 'media', location: { kind: 'remote', name: 'nas1' } } }), async () => ['s1'], async (_t, args) => {
+    const st = await replicationTasks(NO_DIR).deriveStatus(m, makeTask({ target: { pool: 'backup', dataset: 'media', location: { kind: 'remote', name: 'nas1' } } }), async () => ids('s1'), async (_t, args) => {
       seen.push(args)
       return ok(args[0] === 'get' ? 'written@s1\t0\t-\nreadonly\toff\tlocal\n' : '')
     })
@@ -129,10 +130,14 @@ describe('repl.drift — the task status row', () => {
     assert.deepEqual(seen, [DRIFT_ARGS])
   })
 
-  it('a resolver that gives no order (a Set) leaves the field absent rather than guessing', async () => {
-    const st = await replicationTasks(NO_DIR).deriveStatus(world(null), makeTask({ target: { pool: 'backup', dataset: 'media', location: { kind: 'remote', name: 'nas1' } } }), async () => new Set(['s1']))
+  // cr5.rg: the resolver's Set (names, no order) is gone; a remote answer
+  // carries each snapshot's guid, and the lag counts a snapshot as replicated
+  // only when the target has the same one.
+  it('a remote target whose snapshot of the source\'s name is another snapshot (another guid): nothing replicated, no drift read', async () => {
+    const st = await replicationTasks(NO_DIR).deriveStatus(world(null), makeTask({ target: { pool: 'backup', dataset: 'media', location: { kind: 'remote', name: 'nas1' } } }), async () => [{ name: 's1', guid: '1' }])
     assert.equal(st.targetDrift, undefined)
-    assert.equal(st.snapshotsBehind, 1)
+    assert.equal(st.lastReplicatedSnapshot, null)
+    assert.equal(st.snapshotsBehind, 2)
   })
 })
 

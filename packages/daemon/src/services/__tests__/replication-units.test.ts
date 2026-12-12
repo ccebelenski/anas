@@ -19,6 +19,7 @@ import {
   timerUnitName,
 } from '../replication-units.js'
 import { taskStampPath } from '../task-units.js'
+import { replicaGuid } from './snapshot-identity.js'
 import { withStampDir } from './stamp-dir.js'
 
 const SYSTEMCTL = '/usr/bin/systemctl'
@@ -38,7 +39,7 @@ function snapshotListJson(dataset: string, snaps: { name: string, txg: number, c
       dataset,
       snapshot_name: s.name,
       createtxg: String(s.txg),
-      properties: s.creation ? { creation: { value: s.creation } } : {},
+      properties: { ...(s.creation ? { creation: { value: s.creation } } : {}), guid: { value: replicaGuid(s.name) } },
     }
   }
   return JSON.stringify({ datasets })

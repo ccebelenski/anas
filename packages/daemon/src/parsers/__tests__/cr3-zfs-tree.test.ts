@@ -15,14 +15,14 @@ describe('cr3 parseTreeSnapshots — the listing order (createtxg) decides "newe
     // As `-s createtxg` lists them: `early` was taken first (clock 12:00),
     // `late` after it, once the clock had been stepped back (clock 11:00).
     const listing = 'tank/a@base\t1000\t1\ntank/a@early\t43200\t2\ntank/a@late\t39600\t3\n'
-    assert.deepEqual(parseTreeSnapshots(listing).get('tank/a'), ['late', 'early', 'base'])
+    assert.deepEqual(parseTreeSnapshots(listing).get('tank/a')?.map(s => s.name), ['late', 'early', 'base'])
   })
 
   it('the order is per dataset, whatever the interleaving of datasets', () => {
     const listing = 'tank/a@s1\t100\t1\ntank/b@s1\t100\t2\ntank/a@s2\t50\t3\ntank/b@s2\t50\t4\n'
     const got = parseTreeSnapshots(listing)
-    assert.deepEqual(got.get('tank/a'), ['s2', 's1'])
-    assert.deepEqual(got.get('tank/b'), ['s2', 's1'])
+    assert.deepEqual(got.get('tank/a')?.map(s => s.name), ['s2', 's1'])
+    assert.deepEqual(got.get('tank/b')?.map(s => s.name), ['s2', 's1'])
   })
 
   it('an unreadable epoch still refuses the line (the column is read, not trusted for order)', () => {

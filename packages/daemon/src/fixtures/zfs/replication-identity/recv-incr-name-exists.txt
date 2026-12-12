@@ -1,0 +1,2 @@
+cannot restore to datapool/rg-scratch/tgt@n2: destination already exists
+exit=1

@@ -12,6 +12,7 @@ import { MockExecutor } from '../../executor/mock.js'
 import { JobQueue } from '../../jobs/queue.js'
 import { zfsListArgs, zfsSnapshotDetailArgs } from '../../parsers/zfs-list.js'
 import { createServer } from '../../server.js'
+import { replicaGuid } from '../../services/__tests__/snapshot-identity.js'
 import { loadPveFootprint } from '../../services/pve-footprint.js'
 import { replicationHoldTag } from '../../services/replication-holds.js'
 import { createReplicationHandlers } from '../replication.js'
@@ -67,7 +68,7 @@ function snapshotListJson(dataset: string, snaps: { name: string, txg: number }[
       dataset,
       snapshot_name: s.name,
       createtxg: String(s.txg),
-      properties: {},
+      properties: { guid: { value: replicaGuid(s.name) } },
     }
   }
   return JSON.stringify({ datasets })

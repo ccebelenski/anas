@@ -11,6 +11,7 @@ import { MockExecutor } from '../executor/mock.js'
 import { zfsSnapshotDetailArgs } from '../parsers/zfs-list.js'
 import { zfsTreeGetArgs, zfsTreeSnapshotsArgs } from '../parsers/zfs-tree.js'
 import { runDriftCheck } from '../repl-drift-check.js'
+import { replicaGuid } from '../services/__tests__/snapshot-identity.js'
 import { readTaskTarget, renderServiceUnit, serviceUnitName, timerUnitName } from '../services/replication-units.js'
 import { zfsTreeListArgs } from '../services/zfs-snapshot.js'
 
@@ -43,7 +44,7 @@ const ok = (stdout: string): ExecResult => ({ stdout, stderr: '', exitCode: 0 })
 function snapJson(dataset: string, names: string[]): string {
   const datasets: Record<string, unknown> = {}
   names.forEach((n, i) => {
-    datasets[`${dataset}@${n}`] = { name: `${dataset}@${n}`, type: 'SNAPSHOT', pool: dataset.split('/')[0], dataset, snapshot_name: n, createtxg: String(i + 1), properties: {} }
+    datasets[`${dataset}@${n}`] = { name: `${dataset}@${n}`, type: 'SNAPSHOT', pool: dataset.split('/')[0], dataset, snapshot_name: n, createtxg: String(i + 1), properties: { guid: { value: replicaGuid(n) } } }
   })
   return JSON.stringify({ datasets })
 }

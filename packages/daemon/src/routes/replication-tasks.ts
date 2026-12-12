@@ -81,12 +81,12 @@ export async function replicationTaskRoutes(
   const { executor, jobQueue, store, transport } = opts
 
   /**
-   * Resolve a NON-local task target's snapshot names over the SSH transport.
+   * Resolve a NON-local task target's snapshots (names and guids, cr5.rg) over the SSH transport.
    * Any transport/resolution failure → null (unknown), never a false
    * "everything is behind". cr3: so is a listing that FAILED — before, the
    * ssh listing answered `[]` on any failure (`remoteSnapshotNames`), and the
    * comment here was not true of it; a target ZFS says does not exist is an
-   * empty set (nothing replicated yet, the truth). repl.drift: the names come
+   * empty list (nothing replicated yet, the truth). repl.drift: they come
    * newest first, and the drift read runs `zfs` over the same ssh argv
    * (`remoteTargetReaders`, shared with the dashboard collector).
    */
@@ -479,7 +479,7 @@ export async function replicationTaskRoutes(
     if (list.code === 'unlistable')
       throw new TaskUnitUnreadableError(list.reason)
     store.warnSkippedUnits(list.unreadable)
-    const data = await store.collectStatuses(executor, list.items, remoteReaders.names, remoteReaders.zfs)
+    const data = await store.collectStatuses(executor, list.items, remoteReaders.snapshots, remoteReaders.zfs)
     return { data, ...(list.unreadable.length ? { unreadableTasks: unreadableUnitRows(list.unreadable) } : {}) }
   })
 

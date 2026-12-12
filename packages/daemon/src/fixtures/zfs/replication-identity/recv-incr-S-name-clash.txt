@@ -1,0 +1,4 @@
+datapool/rg-scratch/srcA@n3	82202365032603078
+datapool/rg-scratch/tgt@n3	3590961769615621870
+cannot restore to datapool/rg-scratch/tgt@n3: destination already exists
+exit=1

@@ -1,4 +1,5 @@
 import type { CommandExecutor, ExecResult } from '../executor/types.js'
+import type { SnapshotIdentity } from './replication-snapshots.js'
 import type { TargetPlacement } from './replication-target.js'
 import type { Transport } from './replication-transport.js'
 import type { TreeFacts } from './replication-tree.js'
@@ -121,7 +122,7 @@ export async function readTreeFactsWith(
   const snapsRead = await sourceRunner(zfsTreeSnapshotsArgs(sourceRoot))
   if (snapsRead.exitCode !== 0)
     return { ok: false, message: snapshotsUnreadable(sourceRoot, false) }
-  let sourceSnaps: Map<string, string[]>
+  let sourceSnaps: Map<string, SnapshotIdentity[]>
   try {
     sourceSnaps = parseTreeSnapshots(snapsRead.stdout)
   }
@@ -165,7 +166,7 @@ export async function readTreeFactsWith(
     return { ok: false, message: `Could not list the datasets of pool '${targetPool}' on the target${REFUSING}` }
   const targetTree = poolRows.filter(name => isAtOrUnder(name, targetRoot))
 
-  let targetSnaps = new Map<string, string[]>()
+  let targetSnaps = new Map<string, SnapshotIdentity[]>()
   let targetProps = new Map<string, Record<string, string>>()
   if (targetTree.length > 0) {
     // 5. The target root's snapshots (the base search's target side).

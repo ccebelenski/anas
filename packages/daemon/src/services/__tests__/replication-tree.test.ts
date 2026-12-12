@@ -1,3 +1,4 @@
+import type { SnapshotIdentity } from '../replication-snapshots.js'
 import type { PlannedDataset, TreeFacts, TreePlan } from '../replication-tree.js'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -7,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { parseTreeList, parseTreeProps, parseTreeSnapshots } from '../../parsers/zfs-tree.js'
 import { planTreeReplication, treeDriftChecks, treePlacementRefusals, treeTargetNameRefusals } from '../replication-tree.js'
 import { isAtOrUnder } from '../zfs-snapshot.js'
+import { ids, replicaGuid } from './snapshot-identity.js'
 
 /**
  * Story rrep.1a (#84), planner half: {@link planTreeReplication} over the
@@ -57,7 +59,7 @@ function baseFacts(overrides: Partial<TreeFacts> = {}): TreeFacts {
     exclude: [],
     localTarget: true,
     sourceTree: ['tank'],
-    sourceSnaps: new Map([['tank', [S2]]]),
+    sourceSnaps: new Map([['tank', ids(S2)]]),
     sourceProps: new Map([['tank', { keystatus: '-' }]]),
     targetTree: [],
     targetSnaps: new Map(),
@@ -151,7 +153,7 @@ describe('the fixture run: rpool/rrsrc -> datapool/rrdst, skipme excluded', () =
 
   it('a transient NEWEST snapshot on the root is not S; the newest real name is (real anas-backup- prefix)', () => {
     const snaps = parseTreeSnapshots(loadFixture('src-snaps-p.txt'))
-    snaps.set('rpool/rrsrc', ['anas-backup-nightly-1794699999', S2, S1])
+    snaps.set('rpool/rrsrc', [...ids('anas-backup-nightly-1794699999'), ...snaps.get('rpool/rrsrc')!])
     const plan = planOf(fixtureFacts({ sourceSnaps: snaps }))
     assert.equal(plan.snapshot, S2)
     assert.equal(plan.datasets[0].baseSnapshot, S1)
@@ -159,7 +161,7 @@ describe('the fixture run: rpool/rrsrc -> datapool/rrdst, skipme excluded', () =
 
   it('a root whose ONLY snapshots are transient has no S at all (rule 2)', () => {
     const snaps = parseTreeSnapshots(loadFixture('src-snaps-p.txt'))
-    snaps.set('rpool/rrsrc', ['anas-backup-nightly-1794699999'])
+    snaps.set('rpool/rrsrc', ids('anas-backup-nightly-1794699999'))
     assert.deepEqual(refusalsOf(fixtureFacts({ sourceSnaps: snaps })), [
       `Dataset 'rpool/rrsrc' has no snapshots — take a recursive snapshot of it, or let its recursive schedule run`,
     ])
@@ -170,7 +172,7 @@ describe('rule 4: target names the remote recv cannot take', () => {
   it('a target name DatasetPath refuses is one refusal', () => {
     assert.deepEqual(refusalsOf(baseFacts({
       sourceTree: ['tank', 'tank/bad name'],
-      sourceSnaps: new Map([['tank', [S2]], ['tank/bad name', [S2]]]),
+      sourceSnaps: new Map([['tank', ids(S2)], ['tank/bad name', ids(S2)]]),
       sourceProps: new Map([['tank', { keystatus: '-' }], ['tank/bad name', { keystatus: '-' }]]),
     })), [
       `'tank/bad name' cannot be replicated: its target name 'backup/bad name' is longer than ZFS allows (255) or contains characters ANAS does not pass to a remote command`,
@@ -181,7 +183,7 @@ describe('rule 4: target names the remote recv cannot take', () => {
     const deep = `tank/${'x'.repeat(250)}`
     assert.deepEqual(refusalsOf(baseFacts({
       sourceTree: ['tank', deep],
-      sourceSnaps: new Map([['tank', [S2]], [deep, [S2]]]),
+      sourceSnaps: new Map([['tank', ids(S2)], [deep, ids(S2)]]),
       sourceProps: new Map([['tank', { keystatus: '-' }], [deep, { keystatus: '-' }]]),
     })), [
       `'${deep}' cannot be replicated: its target name 'backup/${'x'.repeat(250)}' is longer than ZFS allows (255) or contains characters ANAS does not pass to a remote command`,
@@ -194,7 +196,7 @@ describe('rule 5: placement (local targets only)', () => {
     assert.deepEqual(refusalsOf(baseFacts({
       targetRoot: 'tank/backup',
       sourceTree: ['tank', 'tank/data'],
-      sourceSnaps: new Map([['tank', [S2]], ['tank/data', [S2]]]),
+      sourceSnaps: new Map([['tank', ids(S2)], ['tank/data', ids(S2)]]),
       sourceProps: new Map([['tank', { keystatus: '-' }], ['tank/data', { keystatus: '-' }]]),
     })), [
       `The target 'tank/backup' is inside the source tree 'tank' — a recursive replication would copy its own replica; choose a target outside it, or exclude the dataset that contains it`,
@@ -206,7 +208,7 @@ describe('rule 5: placement (local targets only)', () => {
       targetRoot: 'tank/backup',
       exclude: ['tank/backup'],
       sourceTree: ['tank', 'tank/data'],
-      sourceSnaps: new Map([['tank', [S2]], ['tank/data', [S2]]]),
+      sourceSnaps: new Map([['tank', ids(S2)], ['tank/data', ids(S2)]]),
       sourceProps: new Map([['tank', { keystatus: '-' }], ['tank/data', { keystatus: '-' }]]),
     }))
     assert.deepEqual(plan.datasets, [full('tank', 'tank/backup'), full('tank/data', 'tank/backup/data')])
@@ -217,7 +219,7 @@ describe('rule 5: placement (local targets only)', () => {
       sourceRoot: 'tank/media',
       targetRoot: 'tank',
       sourceTree: ['tank/media'],
-      sourceSnaps: new Map([['tank/media', [S2]]]),
+      sourceSnaps: new Map([['tank/media', ids(S2)]]),
       sourceProps: new Map([['tank/media', { keystatus: '-' }]]),
     })), [
       `The source 'tank/media' is inside the target tree 'tank'`,
@@ -229,7 +231,7 @@ describe('rule 5: placement (local targets only)', () => {
       targetRoot: 'tank/backup',
       localTarget: false,
       sourceTree: ['tank', 'tank/data'],
-      sourceSnaps: new Map([['tank', [S2]], ['tank/data', [S2]]]),
+      sourceSnaps: new Map([['tank', ids(S2)], ['tank/data', ids(S2)]]),
       sourceProps: new Map([['tank', { keystatus: '-' }], ['tank/data', { keystatus: '-' }]]),
     }))
     assert.equal(plan.datasets.length, 2)
@@ -248,7 +250,7 @@ describe('rule 7: one snapshot name across the tree', () => {
   it('a dataset without S whose copy does not exist yet is skipped WITH its subtree: no entry, no plan, no refusal', () => {
     assert.deepEqual(planOf(baseFacts({
       sourceTree: ['tank', 'tank/p', 'tank/p/c'],
-      sourceSnaps: new Map([['tank', [S2]], ['tank/p/c', [S2]]]),
+      sourceSnaps: new Map([['tank', ids(S2)], ['tank/p/c', ids(S2)]]),
       sourceProps: new Map([['tank', { keystatus: '-' }], ['tank/p/c', { keystatus: 'unavailable' }]]),
     })), {
       ok: true,
@@ -281,9 +283,9 @@ describe('rule 8: per-dataset full, incremental, up to date, refused', () => {
   // refuses with the drift sentence (replication-drift.test.ts pins it).
   it('a target modified since its last received snapshot is handed to the drift gate with its base (written above 0)', () => {
     const facts = baseFacts({
-      sourceSnaps: new Map([['tank', [S2, S1]]]),
+      sourceSnaps: new Map([['tank', ids(S2, S1)]]),
       targetTree: ['backup'],
-      targetSnaps: new Map([['backup', [S1]]]),
+      targetSnaps: new Map([['backup', ids(S1)]]),
       targetProps: new Map([['backup', { written: '24576', readonly: 'on' }]]),
     })
     const plan = planOf(facts)
@@ -295,9 +297,9 @@ describe('rule 8: per-dataset full, incremental, up to date, refused', () => {
 
   it('a target with no common snapshot diverged (R5e, today sentence per dataset)', () => {
     assert.deepEqual(refusalsOf(baseFacts({
-      sourceSnaps: new Map([['tank', [S2, S1]]]),
+      sourceSnaps: new Map([['tank', ids(S2, S1)]]),
       targetTree: ['backup'],
-      targetSnaps: new Map([['backup', ['stray']]]),
+      targetSnaps: new Map([['backup', ids('stray')]]),
       targetProps: new Map([['backup', { written: '0' }]]),
     })), [
       `Target 'backup' has diverged — no common snapshot; remove the target dataset or replicate to a new path`,
@@ -307,7 +309,7 @@ describe('rule 8: per-dataset full, incremental, up to date, refused', () => {
   it('a target already AT S with no newer common base is up to date: listed, not planned, not refused', () => {
     assert.deepEqual(planOf(baseFacts({
       targetTree: ['backup'],
-      targetSnaps: new Map([['backup', [S2]]]),
+      targetSnaps: new Map([['backup', ids(S2)]]),
       targetProps: new Map([['backup', { written: '0' }]]),
     })), {
       ok: true,
@@ -322,7 +324,7 @@ describe('rule 8: per-dataset full, incremental, up to date, refused', () => {
   it('a full send whose parent exists neither on the target nor earlier in this run refuses', () => {
     assert.deepEqual(refusalsOf(baseFacts({
       sourceTree: ['tank', 'tank/gone/child'],
-      sourceSnaps: new Map([['tank', [S2]], ['tank/gone/child', [S2]]]),
+      sourceSnaps: new Map([['tank', ids(S2)], ['tank/gone/child', ids(S2)]]),
       sourceProps: new Map([['tank', { keystatus: '-' }], ['tank/gone/child', { keystatus: '-' }]]),
     })), [
       `'backup/gone/child' cannot be created: its parent does not exist on the target and is not part of this run`,
@@ -337,9 +339,9 @@ describe('rule 8: per-dataset full, incremental, up to date, refused', () => {
   // that is not the target's newest is still never a base (the next test).
   it('a transient that is the TARGET\'s newest snapshot (the source still has it) is the base for that one send', () => {
     const plan = planOf(baseFacts({
-      sourceSnaps: new Map([['tank', [S2, 'anas-backup-run-1794600000', S1]]]),
+      sourceSnaps: new Map([['tank', ids(S2, 'anas-backup-run-1794600000', S1)]]),
       targetTree: ['backup'],
-      targetSnaps: new Map([['backup', ['anas-backup-run-1794600000', S1]]]),
+      targetSnaps: new Map([['backup', ids('anas-backup-run-1794600000', S1)]]),
       targetProps: new Map([['backup', { written: '0' }]]),
     }))
     assert.deepEqual(plan.datasets, [inc('tank', 'backup', 'anas-backup-run-1794600000')])
@@ -347,9 +349,9 @@ describe('rule 8: per-dataset full, incremental, up to date, refused', () => {
 
   it('a transient that is NOT the target\'s newest snapshot is never the base: the base skips to S1', () => {
     const plan = planOf(baseFacts({
-      sourceSnaps: new Map([['tank', [S2, S1, 'anas-backup-run-1794600000']]]),
+      sourceSnaps: new Map([['tank', ids(S2, S1, 'anas-backup-run-1794600000')]]),
       targetTree: ['backup'],
-      targetSnaps: new Map([['backup', [S1, 'anas-backup-run-1794600000']]]),
+      targetSnaps: new Map([['backup', ids(S1, 'anas-backup-run-1794600000')]]),
       targetProps: new Map([['backup', { written: '0' }]]),
     }))
     assert.deepEqual(plan.datasets, [inc('tank', 'backup', S1)])
@@ -368,7 +370,7 @@ describe('refusals collected in one pass', () => {
   it('a key refusal and a missing-S refusal on the same dataset come back together, rules in order', () => {
     assert.deepEqual(refusalsOf(baseFacts({
       sourceTree: ['tank', 'tank/x'],
-      sourceSnaps: new Map([['tank', [S2]]]),
+      sourceSnaps: new Map([['tank', ids(S2)]]),
       sourceProps: new Map([['tank', { keystatus: '-' }], ['tank/x', { keystatus: 'unavailable' }]]),
       targetTree: ['backup/x'],
     })), [
@@ -384,13 +386,19 @@ describe('refusals collected in one pass', () => {
 // only to the datasets that still lack S; a copy that holds S is up to date.
 describe('a resumed run: copies that already hold S are up to date, the rest continue from their own base', () => {
   /** `after-dst-snaps.txt` is the plain listing (name, creation text): names only, newest first per dataset. */
-  function namesNewestFirst(stdout: string): Map<string, string[]> {
-    const out = new Map<string, string[]>()
+  // cr5.rg: this capture predates the guid column. Its snapshots were
+  // received from the captured source (fixture README), so each carries the
+  // source snapshot's captured guid; `@local-only` was taken on the target.
+  function namesNewestFirst(stdout: string): Map<string, SnapshotIdentity[]> {
+    const source = parseTreeSnapshots(loadFixture('src-snaps-p.txt'))
+    const out = new Map<string, SnapshotIdentity[]>()
     for (const line of stdout.split('\n').filter(l => l.length > 0)) {
       const full = line.split('\t')[0]
       const at = full.lastIndexOf('@')
       const ds = full.slice(0, at)
-      out.set(ds, [full.slice(at + 1), ...(out.get(ds) ?? [])])
+      const name = full.slice(at + 1)
+      const sent = source.get(ds.replace('datapool/rrdst', 'rpool/rrsrc'))?.find(s => s.name === name)
+      out.set(ds, [sent ?? { name, guid: replicaGuid(`${ds}@${name}`) }, ...(out.get(ds) ?? [])])
     }
     return out
   }
@@ -419,10 +427,10 @@ describe('a resumed run: copies that already hold S are up to date, the rest con
       exclude: [],
       localTarget: false,
       sourceTree: ['tank'],
-      sourceSnaps: new Map([['tank', [S2, S1]]]),
+      sourceSnaps: new Map([['tank', ids(S2, S1)]]),
       sourceProps: new Map([['tank', { keystatus: '-' }]]),
       targetTree: ['backup'],
-      targetSnaps: new Map([['backup', [S2, S1]]]),
+      targetSnaps: new Map([['backup', ids(S2, S1)]]),
       targetProps: new Map([['backup', { written: '0' }]]),
     })
     assert.deepEqual(plan, { ok: true, snapshot: S2, datasets: [], skipped: [], targetOnly: [], upToDate: ['tank'] })

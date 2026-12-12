@@ -1,13 +1,14 @@
-import type { DashboardWarning, ReplicationTargetDrift, ReplicationTask, ReplicationTaskStatus, Snapshot } from '@anas/shared'
+import type { DashboardWarning, ReplicationTargetDrift, ReplicationTask, ReplicationTaskStatus } from '@anas/shared'
 import type { CommandExecutor, ExecResult } from '../executor/types.js'
 import type { TreeUnchecked } from './replication-drift.js'
+import type { ListedSnapshot, SnapshotIdentity } from './replication-snapshots.js'
 import type { Transport } from './replication-transport.js'
 import type { TaskUnitKind } from './task-units.js'
 import { DatasetPath, LenientReplicationTask as LenientReplicationTaskSchema, ReplicationTask as ReplicationTaskSchema, SnapshotName } from '@anas/shared'
 import { parseTreeSnapshots, zfsTreeSnapshotsArgs } from '../parsers/zfs-tree.js'
 import { checkTargetDrift, nextIncrementalBase, readBaseHeld, treeUncheckedClause, treeUncheckedSentence, worstTargetDrift, writeOrAtimeRead } from './replication-drift.js'
 import { replicationHoldTag } from './replication-holds.js'
-import { readLocalSnapshots, readRemoteSnapshotNames } from './replication-snapshots.js'
+import { identityOf, readLocalSnapshots, readRemoteSnapshots, sharedSnapshots, snapshotNames } from './replication-snapshots.js'
 import { judgeTreeTargets } from './replication-tree-gate.js'
 import { readFailureReason, readTreeFactsWith } from './replication-tree-read.js'
 import { isTransientRunSnapshot } from './snapshot-naming.js'
@@ -244,10 +245,10 @@ export function replicationTasks(dir: string) {
   }, dir)
   return {
     ...store,
-    deriveStatus: (executor: CommandExecutor, task: ReplicationTask, remoteTargetNames?: TargetNamesResolver, remoteTargetZfs?: TargetZfsRunner, opts: ReplicationStatusOptions = {}) =>
-      deriveTaskStatus(store, executor, task, remoteTargetNames, remoteTargetZfs, opts),
-    collectStatuses: (executor: CommandExecutor, tasks: ReplicationTask[], remoteTargetNames?: TargetNamesResolver, remoteTargetZfs?: TargetZfsRunner) =>
-      collectTaskStatuses(store, executor, tasks, remoteTargetNames, remoteTargetZfs),
+    deriveStatus: (executor: CommandExecutor, task: ReplicationTask, remoteTargetSnapshots?: TargetSnapshotsResolver, remoteTargetZfs?: TargetZfsRunner, opts: ReplicationStatusOptions = {}) =>
+      deriveTaskStatus(store, executor, task, remoteTargetSnapshots, remoteTargetZfs, opts),
+    collectStatuses: (executor: CommandExecutor, tasks: ReplicationTask[], remoteTargetSnapshots?: TargetSnapshotsResolver, remoteTargetZfs?: TargetZfsRunner) =>
+      collectTaskStatuses(store, executor, tasks, remoteTargetSnapshots, remoteTargetZfs),
   }
 }
 
@@ -288,7 +289,7 @@ export function resolveTaskDatasets(task: ReplicationTask): { sourceFull: string
  * LOCAL target whose listing failed read as "never replicated" and the grid
  * showed every source snapshot behind and "Last replicated —".
  */
-async function listSnapshots(executor: CommandExecutor, fullDataset: string): Promise<Snapshot[] | null> {
+async function listSnapshots(executor: CommandExecutor, fullDataset: string): Promise<ListedSnapshot[] | null> {
   const r = await readLocalSnapshots(executor, fullDataset)
   if (!r.ok)
     return null
@@ -301,19 +302,18 @@ async function listSnapshots(executor: CommandExecutor, fullDataset: string): Pr
  * systemd; nextRunAt from the timer. Source with no snapshots (or gone) → nulls.
  */
 /**
- * How a caller supplies the TARGET's snapshot names for a task whose target is
- * non-local (stage 3): returns the name set, or null when the remote could not
- * be read (transport down ≠ "nothing replicated" — status must show unknown,
- * never a false "N behind").
+ * How a caller supplies the TARGET's snapshots for a task whose target is
+ * non-local (stage 3): NEWEST FIRST, each with its guid (cr5.rg: the lag
+ * counts a snapshot as replicated only when the target has the same snapshot,
+ * name and guid), or null when the remote could not be read (transport down ≠
+ * "nothing replicated" — status must show unknown, never a false "N behind").
  */
-export type TargetNamesResolver
-  = (task: ReplicationTask, targetFull: string) => Promise<Set<string> | string[] | null>
+export type TargetSnapshotsResolver
+  = (task: ReplicationTask, targetFull: string) => Promise<SnapshotIdentity[] | null>
 
 /**
  * repl.drift: run `zfs <args>` where a NON-local task's target lives (the
- * transport's ssh argv). A resolver answers the names NEWEST FIRST (an
- * array) for the drift read to judge the target; a Set carries no order,
- * and the row then has no `targetDrift`.
+ * transport's ssh argv).
  */
 export type TargetZfsRunner = (task: ReplicationTask, args: string[]) => Promise<ExecResult>
 
@@ -359,8 +359,8 @@ interface TaskTargetRead {
   confirmUnchanged?: () => Promise<boolean>
 }
 
-/** A tree's per-dataset snapshot names as one comparable value. */
-function treeSnapshotsKey(snaps: Map<string, string[]>): string {
+/** A tree's per-dataset snapshots (names and guids) as one comparable value. */
+function treeSnapshotsKey(snaps: Map<string, SnapshotIdentity[]>): string {
   return JSON.stringify([...snaps])
 }
 
@@ -374,7 +374,7 @@ function treeSnapshotsKey(snaps: Map<string, string[]>): string {
 export async function readTaskTarget(
   executor: CommandExecutor,
   task: ReplicationTask,
-  remoteTargetNames?: TargetNamesResolver,
+  remoteTargetSnapshots?: TargetSnapshotsResolver,
   remoteTargetZfs?: TargetZfsRunner,
 ): Promise<TaskTargetRead> {
   const { sourceFull, targetFull } = resolveTaskDatasets(task)
@@ -398,32 +398,32 @@ export async function readTaskTarget(
     // reads the REMOTE's snapshots over SSH (stage 3); without a resolver the
     // remote is unreadable here, so the lag honestly stays unknown (nulls).
     const isLocalTarget = !task.target.location || task.target.location.kind === 'local'
-    let targetNames: Set<string> | null
-    /** The same names newest first, when the read gave an order (repl.drift). */
-    let targetOrder: string[] | null = null
-    if (isLocalTarget) {
-      // cr3: a target listing that could not be read is UNKNOWN (null), never
-      // "nothing replicated"; a target ZFS says does not exist is the truth
-      // "nothing replicated yet" (an empty set).
-      const listed = await listSnapshots(executor, targetFull)
-      targetOrder = listed === null ? null : listed.map(s => s.snapshotName)
-      targetNames = targetOrder === null ? null : new Set(targetOrder)
+    // cr3: a target listing that could not be read is UNKNOWN (null), never
+    // "nothing replicated"; a target ZFS says does not exist is the truth
+    // "nothing replicated yet" (an empty list).
+    const readTarget = async (): Promise<SnapshotIdentity[] | null> => {
+      if (isLocalTarget) {
+        const listed = await listSnapshots(executor, targetFull)
+        return listed === null ? null : listed.map(identityOf)
+      }
+      return remoteTargetSnapshots ? remoteTargetSnapshots(task, targetFull) : null
     }
-    else if (remoteTargetNames) {
-      const read = await remoteTargetNames(task, targetFull)
-      targetOrder = Array.isArray(read) ? read : null
-      targetNames = read === null ? null : new Set(read)
-    }
-    else {
-      targetNames = null
-    }
+    const targetIds = await readTarget()
+    /** The target's names newest first (repl.drift). */
+    const targetOrder = targetIds === null ? null : snapshotNames(targetIds)
+    // cr5.rg: which source snapshots the target holds as the SAME snapshot. A
+    // guid that could not be read leaves the lag and the target state
+    // unknown, exactly as a listing that could not be read does.
+    const sourceIds = allSourceSnaps.map(identityOf)
+    const identity = targetIds === null ? null : sharedSnapshots(sourceIds, targetIds)
 
     // repl.drift: the snapshot the next incremental starts from, and whether
     // the target still matches it (`written@<base>`) and is read-only — ONE
     // read where the target lives. A READ only: nothing here notifies (the
     // alert comes from runs and the daily check). A recursive task's LAG is
     // its root's; its target state is the worst of its copies' (P1, below).
-    const base = targetOrder === null ? undefined : nextIncrementalBase(allSourceSnaps.map(s => s.snapshotName), targetOrder)
+    const next = targetIds === null ? null : nextIncrementalBase(sourceIds, targetIds)
+    const base = next?.ok ? next.base : undefined
     if (base !== undefined && targetOrder !== null) {
       const runTarget = isLocalTarget
         ? (args: string[]) => executor.exec(ZFS, args)
@@ -484,13 +484,11 @@ export async function readTaskTarget(
             targetDrift = { ...root, message: `${root.message} ${treeUncheckedClause({ target: targetFull, why: treeUnchecked })}` }
           else
             targetDrift = { state: 'unknown', dataset: targetFull, base, message: treeUncheckedSentence({ target: targetFull, where, why: treeUnchecked }) }
-          const first = targetOrder.join('\n')
+          const first = JSON.stringify(targetIds)
           confirmUnchanged = async () => {
             try {
-              const again = isLocalTarget
-                ? (await listSnapshots(executor, targetFull))?.map(s => s.snapshotName) ?? null
-                : await remoteTargetNames!(task, targetFull)
-              return Array.isArray(again) && again.join('\n') === first
+              const again = await readTarget()
+              return again !== null && JSON.stringify(again) === first
             }
             catch {
               return false
@@ -500,9 +498,10 @@ export async function readTaskTarget(
       }
     }
 
-    if (targetNames !== null) {
-      // First (newest) source snapshot present on the target = last successful sync.
-      const idx = sourceSnaps.findIndex(s => targetNames.has(s.snapshotName))
+    if (identity?.ok) {
+      // First (newest) source snapshot the target holds as the same snapshot
+      // = last successful sync.
+      const idx = sourceSnaps.findIndex(s => identity.shared.has(s.snapshotName))
       if (idx !== -1) {
         lastReplicatedSnapshot = sourceSnaps[idx].snapshotName
         lastReplicatedAt = sourceSnaps[idx].created
@@ -532,11 +531,11 @@ async function deriveTaskStatus(
   store: ReplicationStatusStore,
   executor: CommandExecutor,
   task: ReplicationTask,
-  remoteTargetNames?: TargetNamesResolver,
+  remoteTargetSnapshots?: TargetSnapshotsResolver,
   remoteTargetZfs?: TargetZfsRunner,
   opts: ReplicationStatusOptions = {},
 ): Promise<ReplicationTaskStatus> {
-  const read = await readTaskTarget(executor, task, remoteTargetNames, remoteTargetZfs)
+  const read = await readTaskTarget(executor, task, remoteTargetSnapshots, remoteTargetZfs)
   const { lastReplicatedSnapshot, lastReplicatedAt, snapshotsBehind } = read
   let targetDrift = read.targetDrift
 
@@ -579,19 +578,19 @@ async function deriveTaskStatus(
 
 /**
  * How a status read reaches a NON-local task's target (the task list route
- * and the dashboard collector share it): the snapshot names over ssh, NEWEST
- * FIRST (`readRemoteSnapshotNames`: a failed listing is null — unknown, never
+ * and the dashboard collector share it): the snapshots with their guids over
+ * ssh, NEWEST FIRST (`readRemoteSnapshots`: a failed listing is null — unknown, never
  * "nothing replicated"; a target ZFS says does not exist is `[]`), and
  * `zfs <args>` there for the drift read (repl.drift). A location that does
  * not resolve answers null / a failed read.
  */
-export function remoteTargetReaders(transport: Transport): { names: TargetNamesResolver, zfs: TargetZfsRunner } {
-  const names: TargetNamesResolver = async (task, targetFull) => {
+export function remoteTargetReaders(transport: Transport): { snapshots: TargetSnapshotsResolver, zfs: TargetZfsRunner } {
+  const snapshots: TargetSnapshotsResolver = async (task, targetFull) => {
     try {
       const res = await transport.resolveLocation(task.target.location!)
       if (!res.ok)
         return null
-      const read = await readRemoteSnapshotNames(cmd => transport.sshExec(res.resolved, cmd), targetFull)
+      const read = await readRemoteSnapshots(cmd => transport.sshExec(res.resolved, cmd), targetFull)
       if (!read.ok)
         return null
       return read.exists ? read.snapshots : []
@@ -606,7 +605,7 @@ export function remoteTargetReaders(transport: Transport): { names: TargetNamesR
       return { stdout: '', stderr: res.error, exitCode: 1 }
     return transport.sshExec(res.resolved, ['zfs', ...args])
   }
-  return { names, zfs }
+  return { snapshots, zfs }
 }
 
 /** Derive statuses for every task in the store (fail-open per task) — the store's `collectStatuses`. */
@@ -614,10 +613,10 @@ async function collectTaskStatuses(
   store: ReplicationStatusStore,
   executor: CommandExecutor,
   tasks: ReplicationTask[],
-  remoteTargetNames?: TargetNamesResolver,
+  remoteTargetSnapshots?: TargetSnapshotsResolver,
   remoteTargetZfs?: TargetZfsRunner,
 ): Promise<ReplicationTaskStatus[]> {
-  return Promise.all(tasks.map(t => deriveTaskStatus(store, executor, t, remoteTargetNames, remoteTargetZfs)))
+  return Promise.all(tasks.map(t => deriveTaskStatus(store, executor, t, remoteTargetSnapshots, remoteTargetZfs)))
 }
 
 /**

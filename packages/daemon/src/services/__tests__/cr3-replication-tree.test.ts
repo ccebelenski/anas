@@ -2,6 +2,7 @@ import type { TreeFacts } from '../replication-tree.js'
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { decideBase, modifiedTargetHint, planTreeReplication } from '../replication-tree.js'
+import { ids } from './snapshot-identity.js'
 
 /**
  * Review 2 of cr3: the base rule for a target that ends on a backup/cloud
@@ -19,10 +20,10 @@ function facts(sourceSnaps: string[], targetSnaps: string[]): TreeFacts {
     exclude: [],
     localTarget: false,
     sourceTree: ['tank'],
-    sourceSnaps: new Map([['tank', sourceSnaps]]),
+    sourceSnaps: new Map([['tank', ids(...sourceSnaps)]]),
     sourceProps: new Map([['tank', { keystatus: '-' }]]),
     targetTree: ['backup'],
-    targetSnaps: new Map([['backup', targetSnaps]]),
+    targetSnaps: new Map([['backup', ids(...targetSnaps)]]),
     targetProps: new Map([['backup', { written: '0' }]]),
   }
 }
@@ -77,7 +78,7 @@ describe('review 2 of cr3 — the recursive planner agrees with the single-datas
       [['S2', 'S1'], ['X'], 'S2'],
     ]
     for (const [src, tgt, S] of cases) {
-      const d = decideBase(src, tgt, S, { target: 'backup' })
+      const d = decideBase(ids(...src), ids(...tgt), S, { source: 'tank', target: 'backup' })
       const plan = planTreeReplication(facts(src, tgt))
       if (d.kind === 'incremental')
         assert.ok(plan.ok && plan.datasets[0]?.baseSnapshot === d.base, JSON.stringify({ d, plan }))

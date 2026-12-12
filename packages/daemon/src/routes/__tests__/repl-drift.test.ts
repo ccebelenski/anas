@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { parseSnapshotList, zfsSnapshotDetailArgs } from '../../parsers/zfs-list.js'
+import { replicaGuid } from '../../services/__tests__/snapshot-identity.js'
 import { replicationHoldTag } from '../../services/replication-holds.js'
 import { createTransport } from '../../services/replication-transport.js'
 import { createReplicationHandlers } from '../replication.js'
@@ -35,7 +36,8 @@ const HEADERS = {
   'x-anas-privileges': 'Sys.Audit,Sys.Modify',
 }
 
-interface Snap { name: string, txg: number, creation?: string }
+/** `guid`: absent = the name's {@link replicaGuid} (the same snapshot on every side); `null` = a row without one. */
+interface Snap { name: string, txg: number, creation?: string, guid?: string | null }
 
 /** `zfs list -j -t snapshot` JSON as ZFS prints it (the key is the full name). */
 function snapJson(dataset: string, snaps: Snap[]): string {
@@ -53,6 +55,7 @@ function snapJson(dataset: string, snaps: Snap[]): string {
         creation: { value: s.creation ?? 'Mon Jul 13 10:00:00 UTC 2026', source: { type: 'NONE', data: '-' } },
         used: { value: '0B', source: { type: 'NONE', data: '-' } },
         referenced: { value: '0B', source: { type: 'NONE', data: '-' } },
+        ...(s.guid === null ? {} : { guid: { value: s.guid ?? replicaGuid(s.name), source: { type: 'NONE', data: '-' } } }),
       },
     }
   }
@@ -298,11 +301,11 @@ describe('repl.drift — a healthy run', () => {
     // The run before repl.drift issued exactly this list without READ
     // (checked by running this test over routes/replication.ts at 491730819).
     const before = [
-      `${ZFS} list -j -o name,creation,used,referenced -t snapshot -- ${SRC}`,
-      `${ZFS} list -j -o name,creation,used,referenced -t snapshot -- ${TGT}`,
+      `${ZFS} list -j -o name,creation,used,referenced,guid -t snapshot -- ${SRC}`,
+      `${ZFS} list -j -o name,creation,used,referenced,guid -t snapshot -- ${TGT}`,
       `${ZFS} send -nvP -i @S0 -- ${SRC}@Sn`,
       `PIPE send -i @S0 -- ${SRC}@Sn | recv -o readonly=on -- ${TGT}`,
-      `${ZFS} list -j -o name,creation,used,referenced -t snapshot -- ${TGT}`,
+      `${ZFS} list -j -o name,creation,used,referenced,guid -t snapshot -- ${TGT}`,
       `${ZFS} hold -- ${LOCAL_TAG} ${SRC}@Sn`,
       `${ZFS} hold -- ${LOCAL_TAG} ${TGT}@Sn`,
       `${ZFS} holds -H -- ${SRC}@Sn ${SRC}@S0 ${SRC}@Sbase`,
@@ -362,7 +365,7 @@ describe('repl.drift — a target changed since the base', () => {
     hold(world, `${SRC}@S0`, REMOTE_TAG)
     world.remote = new Map([
       [`zfs list -H -o name -- ${TGT}`, ok(`${TGT}\n`)],
-      [`zfs list -H -t snapshot -o name,creation -s createtxg -- ${TGT}`, ok(`${TGT}@Sbase\tMon Jul 13 10:00 2026\n${TGT}@S0\tMon Jul 13 11:00 2026\n`)],
+      [`zfs list -H -t snapshot -o name,creation,guid -s createtxg -- ${TGT}`, ok(`${TGT}@Sbase\tMon Jul 13 10:00 2026\t${replicaGuid('Sbase')}\n${TGT}@S0\tMon Jul 13 11:00 2026\t${replicaGuid('S0')}\n`)],
       [`zfs get -Hp -o property,value,source written@S0,readonly -- ${TGT}`, state('S0', 14336, 'on')],
       [`zfs holds -H -- ${TGT}@S0`, ok(`${TGT}@S0\t${REMOTE_TAG}\tMon Jul 13 10:00 2026\n`)],
     ])
@@ -432,8 +435,8 @@ describe('repl.drift review D1 — a snapshot-first run takes its snapshot only 
     assert.equal(snap.length, 1)
     const name = /@(snapshot-\S+)$/.exec(snap[0])![1]
     assert.deepEqual(zfs.slice(0, 6), [
-      `${ZFS} list -j -o name,creation,used,referenced -t snapshot -- ${SRC}`,
-      `${ZFS} list -j -o name,creation,used,referenced -t snapshot -- ${TGT}`,
+      `${ZFS} list -j -o name,creation,used,referenced,guid -t snapshot -- ${SRC}`,
+      `${ZFS} list -j -o name,creation,used,referenced,guid -t snapshot -- ${TGT}`,
       READ,
       `${ZFS} snapshot -- ${SRC}@${name}`,
       `${ZFS} send -nvP -i @S0 -- ${SRC}@${name}`,

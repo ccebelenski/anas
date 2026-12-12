@@ -297,7 +297,8 @@ describe('gate d: R5b\'s local half, one target this run touches at a time', () 
     // as a planned receive.
     const S2 = 'anas-daily-2026-11-14_01.00.00--1d'
     const targetSnaps = parseTreeSnapshots(loadFixture('dst-snaps-p.txt'))
-    targetSnaps.set('datapool/rrdst/a', [S2])
+    // cr5.rg: the copy carries the SAME S (the captured source snapshot's guid).
+    targetSnaps.set('datapool/rrdst/a', parseTreeSnapshots(loadFixture('src-snaps-p.txt')).get('rpool/rrsrc/a')!.filter(s => s.name === S2))
     const { result } = await gate(fixtureFacts({ targetSnaps }), footprint({ 'datapool/rrdst/a': REASON }))
     assert.deepEqual(result, {
       ok: false,

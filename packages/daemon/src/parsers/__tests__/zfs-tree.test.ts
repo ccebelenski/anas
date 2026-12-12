@@ -12,6 +12,11 @@ function loadFixture(name: string): string {
   return readFileSync(join(fixturesDir, name), 'utf-8')
 }
 
+/** A snapshot map's names only (cr5.rg: the parser also carries each guid). */
+function namesOf(map: Map<string, { name: string }[]>): Map<string, string[]> {
+  return new Map(Array.from(map, ([ds, snaps]) => [ds, snaps.map(s => s.name)]))
+}
+
 /** The two recursive snapshots of the captured tree (fixture README: S1, S2). */
 const S1 = 'anas-daily-2026-11-13_01.00.00--1d'
 const S2 = 'anas-daily-2026-11-14_01.00.00--1d'
@@ -53,7 +58,7 @@ describe('parseTreeList — zfs list -H -o name -r (fixture src-tree.txt)', () =
 
 describe('parseTreeSnapshots — zfs list -Hp -t snapshot -o name,creation,guid -r (fixture src-snaps-p.txt)', () => {
   it('maps the source tree exactly: every dataset newest-first, new alone, late absent', () => {
-    const got = parseTreeSnapshots(loadFixture('src-snaps-p.txt'))
+    const got = namesOf(parseTreeSnapshots(loadFixture('src-snaps-p.txt')))
     assert.deepEqual(got, new Map<string, string[]>([
       ['rpool/rrsrc', [S2, S1]],
       ['rpool/rrsrc/a', [S2, S1]],
@@ -67,18 +72,18 @@ describe('parseTreeSnapshots — zfs list -Hp -t snapshot -o name,creation,guid 
 
   it('rpool/rrsrc/new has EXACTLY one snapshot; rpool/rrsrc/late has no key at all', () => {
     const got = parseTreeSnapshots(loadFixture('src-snaps-p.txt'))
-    assert.deepEqual(got.get('rpool/rrsrc/new'), [S2])
+    assert.deepEqual(got.get('rpool/rrsrc/new')?.map(s => s.name), [S2])
     assert.equal(got.has('rpool/rrsrc/late'), false)
   })
 
   it('every other dataset lists the 11-14 name first (creation epoch orders, not listing order)', () => {
     const got = parseTreeSnapshots(loadFixture('src-snaps-p.txt'))
-    for (const [dataset, names] of got)
-      assert.equal(names[0], S2, dataset)
+    for (const [dataset, snaps] of got)
+      assert.equal(snaps[0].name, S2, dataset)
   })
 
   it('the target tree: only the 11-13 name, on the five received datasets', () => {
-    assert.deepEqual(parseTreeSnapshots(loadFixture('dst-snaps-p.txt')), new Map<string, string[]>([
+    assert.deepEqual(namesOf(parseTreeSnapshots(loadFixture('dst-snaps-p.txt'))), new Map<string, string[]>([
       ['datapool/rrdst', [S1]],
       ['datapool/rrdst/a', [S1]],
       ['datapool/rrdst/a/deep', [S1]],
@@ -89,7 +94,30 @@ describe('parseTreeSnapshots — zfs list -Hp -t snapshot -o name,creation,guid 
 
   it('two snapshots of one dataset sharing an epoch keep the listing order: the LATER line is the newer one, so it comes first', () => {
     const tied = 'tank/a@earlier-line\t100\t1\ntank/a@later-line\t100\t2\n'
-    assert.deepEqual(parseTreeSnapshots(tied).get('tank/a'), ['later-line', 'earlier-line'])
+    assert.deepEqual(parseTreeSnapshots(tied).get('tank/a')?.map(s => s.name), ['later-line', 'earlier-line'])
+  })
+
+  // cr5.rg: replication compares snapshots by guid, so the parser carries it.
+  it('every snapshot carries its guid, the third column of its own captured line', () => {
+    for (const name of ['src-snaps-p.txt', 'dst-snaps-p.txt']) {
+      const text = loadFixture(name)
+      const got = parseTreeSnapshots(text)
+      for (const line of text.split('\n').filter(l => l.length > 0)) {
+        const [full, , guid] = line.split('\t')
+        const at = full.lastIndexOf('@')
+        assert.equal(got.get(full.slice(0, at))?.find(s => s.name === full.slice(at + 1))?.guid, guid, `${name}: ${full}`)
+      }
+    }
+    // A received snapshot keeps its source snapshot's guid (fixture README).
+    const src = parseTreeSnapshots(loadFixture('src-snaps-p.txt'))
+    const dst = parseTreeSnapshots(loadFixture('dst-snaps-p.txt'))
+    assert.equal(dst.get('datapool/rrdst/a')?.[0].guid, src.get('rpool/rrsrc/a')?.find(s => s.name === S1)?.guid)
+  })
+
+  it('a guid column that is not a guid (empty, "-", a word) is unreadable, never a guid', () => {
+    assert.throws(() => parseTreeSnapshots('tank@s1\t100\t\n'), /Unreadable zfs snapshot listing line/)
+    assert.throws(() => parseTreeSnapshots('tank@s1\t100\t-\n'), /Unreadable zfs snapshot listing line/)
+    assert.throws(() => parseTreeSnapshots('tank@s1\t100\tabc\n'), /Unreadable zfs snapshot listing line/)
   })
 
   it('empty stdout gives an empty map (a dataset with no snapshots exits 0 with empty stdout)', () => {
@@ -205,6 +233,8 @@ describe('random listings are refused or fully accounted for (seeded)', () => {
   const NAMES = ['tank', 'tank/a', 'tank/a b', 'tank/-x', 'p/q/r'] as const
   const SNAPS = ['s1', 's 2', '-x', 'anas-daily-2026-11-13_01.00.00--1d', ''] as const
   const NUMS = ['0', '17', '1794618281', '', '-5', '1e3'] as const
+  /** cr5.rg: the guid column; mostly guid-shaped (two captured guids), so the accept side stays exercised. */
+  const GUIDS = ['14655105422971519814', '5935080285610355764', '17', '0', '-'] as const
   const PROPS = ['written', 'keystatus', ''] as const
   /**
    * Half the listings are pure noise; the other half are built from lines of
@@ -225,7 +255,7 @@ describe('random listings are refused or fully accounted for (seeded)', () => {
       if (shape === 'list')
         s += `${pick(next, NAMES)}\n`
       else if (shape === 'snaps')
-        s += `${pick(next, NAMES)}@${pick(next, SNAPS)}\t${pick(next, NUMS)}\t${pick(next, NUMS)}\n`
+        s += `${pick(next, NAMES)}@${pick(next, SNAPS)}\t${pick(next, NUMS)}\t${pick(next, GUIDS)}\n`
       else
         s += `${pick(next, NAMES)}\t${pick(next, PROPS)}\t${pick(next, NUMS)}\n`
     }
@@ -275,10 +305,14 @@ describe('random listings are refused or fully accounted for (seeded)', () => {
       // The shape an ACCEPTED listing must have, stated independently of the parser.
       for (const line of nonEmptyLines(input)) {
         const f = line.split('\t')
-        assert.ok(f.length === 3 && DIGITS.test(f[1] as string) && !line.includes('\r'), `seed ${SEED + 1}, case ${i}: accepted ${JSON.stringify(line)}`)
+        assert.ok(f.length === 3 && DIGITS.test(f[1] as string) && DIGITS.test(f[2] as string) && !line.includes('\r'), `seed ${SEED + 1}, case ${i}: accepted ${JSON.stringify(line)}`)
       }
-      const got = [...out].flatMap(([ds, names]) => names.map(n => `${ds}@${n}`)).sort()
-      const want = nonEmptyLines(input).map(l => l.split('\t')[0]).sort()
+      // cr5.rg: each line's guid is accounted for with its snapshot.
+      const got = [...out].flatMap(([ds, snaps]) => snaps.map(s => `${ds}@${s.name}\t${s.guid}`)).sort()
+      const want = nonEmptyLines(input).map((l) => {
+        const f = l.split('\t')
+        return `${f[0]}\t${f[2]}`
+      }).sort()
       assert.deepEqual(got, want, `seed ${SEED + 1}, case ${i}: ${JSON.stringify(input)}`)
       accepted += got.length > 0 ? 1 : 0
     }

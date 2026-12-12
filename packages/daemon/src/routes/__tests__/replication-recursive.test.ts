@@ -129,6 +129,19 @@ function mutatingCalls(mock: MockExecutor): { command: string, args: string[] }[
 
 const REMOTE = { name: 'nas1', host: '10.0.0.9', port: 22, user: 'root' }
 
+/** cr5.rg: the captured source snapshot's guid (a received copy keeps it, fixture README). */
+function srcGuid(dataset: string, name: string): string {
+  const line = fixture('src-snaps-p.txt').split('\n').find(l => l.startsWith(`${dataset}@${name}\t`))
+  if (line === undefined)
+    throw new Error(`no captured row ${dataset}@${name}`)
+  return line.split('\t')[2]
+}
+
+/** cr5.rg: target rows of copies that received S2 from the captured source (each with its source snapshot's guid). */
+function receivedS2(...copies: string[]): string {
+  return copies.map(c => `${TARGET_ROOT}${c}@${S2}\t1794618284\t${srcGuid(`${SOURCE}${c}`, S2)}\n`).join('')
+}
+
 describe('recursive replication run (rrep.1b): the captured before-state', () => {
   let server: ReturnType<typeof createServer>
   let mock: MockExecutor
@@ -220,7 +233,7 @@ describe('recursive replication run (rrep.1b): the captured before-state', () =>
       sshFix(['zfs', ...zfsTreeSnapshotsArgs(TARGET_ROOT)], ok(fixture('dst-snaps-p.txt')))
       sshFix(['zfs', ...zfsTreeGetArgs(TARGET_ROOT, ['written', 'readonly'])], ok(fixture('dst-written.txt')))
       // The post-receive target read (fail-open; nothing held there yet).
-      sshFix(['zfs', 'list', '-H', '-t', 'snapshot', '-o', 'name,creation', '-s', 'createtxg', '--', TARGET_ROOT], ok(''))
+      sshFix(['zfs', 'list', '-H', '-t', 'snapshot', '-o', 'name,creation,guid', '-s', 'createtxg', '--', TARGET_ROOT], ok(''))
     }
     // Per-dataset dry-run estimates.
     for (const dataset of PLANNED) {
@@ -432,7 +445,7 @@ describe('recursive replication run (rrep.1b): the captured before-state', () =>
     // happened — the mode is omitted, so the notification prints no Mode line.
     arm(true)
     const tree = `${targetPoolListing().trimEnd()}\ndatapool/rrdst/new\n`
-    const snaps = `${fixture('dst-snaps-p.txt').replaceAll(S1, S2)}datapool/rrdst/new@${S2}\t1794618284\t77\n`
+    const snaps = receivedS2('', '/a', '/a/deep', '/enc', '/vol', '/new')
     const written = `${fixture('dst-written.txt').trimEnd()}\ndatapool/rrdst/new\twritten\t0\ndatapool/rrdst/new\treadonly\ton\n`
     mock.prependFixture({ command: ZFS, args: zfsTreeListArgs(TARGET_POOL), result: ok(tree) })
     mock.prependFixture({ command: ZFS, args: zfsTreeSnapshotsArgs(TARGET_ROOT), result: ok(snaps) })
@@ -471,7 +484,7 @@ describe('recursive replication run (rrep.1b): the captured before-state', () =>
   it('a settle that THROWS for an up-to-date copy is a warning, and the run goes on', async () => {
     arm(true)
     const tree = `${targetPoolListing().trimEnd()}\ndatapool/rrdst/new\n`
-    const snaps = `${fixture('dst-snaps-p.txt').replaceAll(S1, S2)}datapool/rrdst/new@${S2}\t1794618284\t77\n`
+    const snaps = receivedS2('', '/a', '/a/deep', '/enc', '/vol', '/new')
     const written = `${fixture('dst-written.txt').trimEnd()}\ndatapool/rrdst/new\twritten\t0\ndatapool/rrdst/new\treadonly\ton\n`
     mock.prependFixture({ command: ZFS, args: zfsTreeListArgs(TARGET_POOL), result: ok(tree) })
     mock.prependFixture({ command: ZFS, args: zfsTreeSnapshotsArgs(TARGET_ROOT), result: ok(snaps) })
@@ -703,7 +716,7 @@ describe('recursive replication run (rrep.1b): the captured before-state', () =>
     mock.prependFixture({
       command: ZFS,
       args: zfsTreeSnapshotsArgs(TARGET_ROOT),
-      result: ok(`${fixture('dst-snaps-p.txt')}datapool/rrdst/a@${S2}\t1794618284\t77\n`),
+      result: ok(`${fixture('dst-snaps-p.txt')}${receivedS2('/a')}`),
     })
     const { res } = await run()
     assert.equal(res.statusCode, 400, JSON.stringify(res.json()))
@@ -801,8 +814,8 @@ describe('recursive replication run (rrep.1b): the captured before-state', () =>
         m.addFixture({ command: ZFS, args: zfsListArgs('testpool'), result: ok(zfsListJson(['testpool', 'testpool/share1'])) })
         m.addFixture({ command: ZFS, args: zfsListArgs('testpool2'), result: ok(zfsListJson(['testpool2'])) })
         // cr3: the target's absence is ZFS's own answer to its snapshot listing.
-        m.addFixture({ command: ZFS, args: ['list', '-j', '-o', 'name,creation,used,referenced', '-t', 'snapshot', '--', 'testpool2/share1'], result: { stdout: '', stderr: 'cannot open \'testpool2/share1\': dataset does not exist', exitCode: 1 } })
-        m.addFixture({ command: ZFS, args: ['list', '-j', '-o', 'name,creation,used,referenced', '-t', 'snapshot', '--', 'testpool/share1'], result: ok(JSON.stringify({ datasets: { 'testpool/share1@repl-base': { name: 'testpool/share1@repl-base', type: 'SNAPSHOT', pool: 'testpool', dataset: 'testpool/share1', snapshot_name: 'repl-base', createtxg: '100', properties: {} } } })) })
+        m.addFixture({ command: ZFS, args: ['list', '-j', '-o', 'name,creation,used,referenced,guid', '-t', 'snapshot', '--', 'testpool2/share1'], result: { stdout: '', stderr: 'cannot open \'testpool2/share1\': dataset does not exist', exitCode: 1 } })
+        m.addFixture({ command: ZFS, args: ['list', '-j', '-o', 'name,creation,used,referenced,guid', '-t', 'snapshot', '--', 'testpool/share1'], result: ok(JSON.stringify({ datasets: { 'testpool/share1@repl-base': { name: 'testpool/share1@repl-base', type: 'SNAPSHOT', pool: 'testpool', dataset: 'testpool/share1', snapshot_name: 'repl-base', createtxg: '100', properties: { guid: { value: '1' } } } } })) })
         m.addFixture({ command: ZFS, args: ['send', '-nvP', '--', 'testpool/share1@repl-base'], result: ok('full\ttestpool/share1@repl-base\t13424\nsize\t13424\n') })
         m.addFixture({ command: ZFS, result: ok('') })
 

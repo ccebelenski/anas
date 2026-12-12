@@ -272,7 +272,7 @@ export interface Transport {
   remotePoolExists: (resolved: ResolvedLocation, pool: string) => Promise<PoolExistence>
   /**
    * @deprecated cr3: fail-open — a failed ssh reads as "absent". No caller is
-   * left; use `readRemoteSnapshotNames` (services/replication-snapshots.ts),
+   * left; use `readRemoteSnapshots` (services/replication-snapshots.ts),
    * which answers list / absent / could not read. Kept on the interface only
    * because a test double outside this area's fence still supplies it.
    */
@@ -280,7 +280,7 @@ export interface Transport {
   /**
    * @deprecated cr3: fail-open — a failed listing reads as `[]` ("nothing
    * replicated", "diverged"). No caller is left; use
-   * `readRemoteSnapshotNames` (services/replication-snapshots.ts). Kept on
+   * `readRemoteSnapshots` (services/replication-snapshots.ts). Kept on
    * the interface only because a test double outside this area's fence still
    * supplies it.
    */

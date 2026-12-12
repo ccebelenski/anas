@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test'
 import { MockExecutor } from '../executor/mock.js'
 import { zfsSnapshotDetailArgs } from '../parsers/zfs-list.js'
 import { runDriftCheck } from '../repl-drift-check.js'
+import { ids, replicaGuid } from '../services/__tests__/snapshot-identity.js'
 import { DRIFT_CHECK_SERVICE, DRIFT_CHECK_TIMER, renderDriftCheckService, renderDriftCheckTimer, syncDriftCheckUnits } from '../services/replication-check-units.js'
 import { renderServiceUnit, replicationTasks, serviceUnitName, timerUnitName } from '../services/replication-units.js'
 
@@ -28,7 +29,7 @@ const NOW = Date.parse('2026-11-15T12:00:00Z')
 function snapJson(dataset: string, names: string[]): string {
   const datasets: Record<string, unknown> = {}
   names.forEach((n, i) => {
-    datasets[`${dataset}@${n}`] = { name: `${dataset}@${n}`, type: 'SNAPSHOT', pool: dataset.split('/')[0], dataset, snapshot_name: n, createtxg: String(i + 1), properties: {} }
+    datasets[`${dataset}@${n}`] = { name: `${dataset}@${n}`, type: 'SNAPSHOT', pool: dataset.split('/')[0], dataset, snapshot_name: n, createtxg: String(i + 1), properties: { guid: { value: replicaGuid(n) } } }
   })
   return JSON.stringify({ datasets })
 }
@@ -178,7 +179,7 @@ describe('repl.drift daily check — who is checked, who is told', () => {
       now: () => NOW,
       notify: async ctx => void sent.push(ctx),
       readers: {
-        names: async () => {
+        snapshots: async () => {
           throw new Error('ssh: connect to host nas1 port 22: Connection timed out')
         },
         zfs: async () => {
@@ -201,9 +202,9 @@ describe('repl.drift daily check — who is checked, who is told', () => {
       now: () => NOW,
       notify: async () => {},
       readers: {
-        names: async () => {
+        snapshots: async () => {
           opened++
-          return ['s1']
+          return ids('s1')
         },
         zfs: async () => {
           opened++

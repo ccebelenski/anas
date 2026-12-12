@@ -1,3 +1,5 @@
+import type { SnapshotIdentity } from '../services/replication-snapshots.js'
+
 /**
  * Parsers for the TREE-WIDE ZFS listings recursive replication reads (rrep.1a,
  * #84). Three shapes, all plain `-H`/`-Hp` tab-separated stdout captured on the
@@ -18,7 +20,7 @@
  */
 
 /** Quote an unreadable line in the thrown message. */
-/** A `-p` epoch: digits only (`Number('')` is 0, so an empty column must not pass). */
+/** A `-p` epoch or a guid: digits only (`Number('')` is 0, so an empty column must not pass). */
 const DIGITS_RE = /^\d+$/
 
 /** Every C0 control character but the tab, and DEL. */
@@ -69,21 +71,23 @@ export function parseTreeList(stdout: string): string[] {
  * `zfs list -Hp -t snapshot -o name,creation,guid -s createtxg -r -- <root>` —
  * every snapshot of the tree ({@link zfsTreeSnapshotsArgs} builds the argv;
  * fixture `src-snaps-p.txt`). Each line is
- * `<dataset>@<name>\t<creation epoch>\t<guid>` → dataset → snapshot NAMES,
- * NEWEST FIRST. cr3: the order is the LISTING order, which `-s createtxg`
+ * `<dataset>@<name>\t<creation epoch>\t<guid>` → dataset → snapshots (name
+ * and guid, cr5.rg: replication compares snapshots by guid), NEWEST FIRST. cr3: the order is the LISTING order, which `-s createtxg`
  * makes the order ZFS took the snapshots in (the transaction group only
  * grows): a later line is a newer snapshot. Before, the order came from the
  * creation epoch — the wall clock, which a clock stepped backwards makes
  * disagree with the order the snapshots were taken in (the datasets review's
  * finding on `parseSnapshotList`, the same rule). The epoch column is still
- * read and must be an epoch (an unreadable line refuses the run). A dataset
+ * read and must be an epoch, and the guid column must be a guid (an
+ * unreadable line refuses the run). A dataset
  * with no snapshots gets no key at all (empty stdout = no keys: the fixture
  * README's "nothing there").
  */
-export function parseTreeSnapshots(stdout: string): Map<string, string[]> {
+export function parseTreeSnapshots(stdout: string): Map<string, SnapshotIdentity[]> {
   interface Entry {
     dataset: string
     name: string
+    guid: string
     /** Position in the createtxg-sorted listing (later = newer). */
     order: number
   }
@@ -98,20 +102,21 @@ export function parseTreeSnapshots(stdout: string): Map<string, string[]> {
     const at = fields[0].lastIndexOf('@')
     // `Number('')` is 0: an empty creation column is unreadable, not 1970.
     const epoch = DIGITS_RE.test(fields[1]) ? Number(fields[1]) : Number.NaN
-    if (at <= 0 || at === fields[0].length - 1 || !Number.isFinite(epoch))
+    if (at <= 0 || at === fields[0].length - 1 || !Number.isFinite(epoch) || !DIGITS_RE.test(fields[2]))
       unreadable('zfs snapshot listing', line)
-    entries.push({ dataset: fields[0].slice(0, at), name: fields[0].slice(at + 1), order: entries.length })
+    entries.push({ dataset: fields[0].slice(0, at), name: fields[0].slice(at + 1), guid: fields[2], order: entries.length })
   }
   // Newest first: the reverse of the createtxg-sorted listing.
   const newest = (a: Entry, b: Entry): number => b.order - a.order
   entries.sort(newest)
-  const out = new Map<string, string[]>()
+  const out = new Map<string, SnapshotIdentity[]>()
   for (const e of entries) {
+    const snap = { name: e.name, guid: e.guid }
     const list = out.get(e.dataset)
     if (list)
-      list.push(e.name)
+      list.push(snap)
     else
-      out.set(e.dataset, [e.name])
+      out.set(e.dataset, [snap])
   }
   return out
 }

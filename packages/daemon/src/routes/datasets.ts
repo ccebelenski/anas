@@ -1349,19 +1349,21 @@ export async function datasetRoutes(
 
   /**
    * repl.guard item 2: a snapshot carrying a REPLICATION hold is not renamed.
-   * Replication matches snapshots by NAME (services/replication-tree.ts
-   * `decideBase` compares the source's and the target's names): renamed on
-   * either side, the common snapshot is gone from the chain's view, and the
-   * next run may report the target as diverged. A hold does not stop
+   * Replication pairs snapshots by NAME and then requires the same guid
+   * (cr5.rg, `sharedSnapshots` in services/replication-snapshots.ts, which
+   * `decideBase` asks): renamed on either side, the common snapshot is gone
+   * from the chain's view, and the next run may report the target as
+   * diverged. A hold does not stop
    * `zfs rename` (docs/probes/wave2-node/out/r6-zfs-partial.log: a rename with a
    * held snapshot exits 0 and the hold stays on it), so this gate is the
    * only thing that does. Any other tag (a backup's, an operator's) does not
    * refuse: nothing ANAS runs matches those by name.
    *
    * ZFS itself identifies a snapshot by its guid, which a rename keeps.
-   * Matching replication's common snapshot by guid instead of by name would
-   * make a rename harmless and remove the need for this gate (a future
-   * identity story; not built here).
+   * Matching replication's common snapshot by guid alone would make a rename
+   * harmless and remove the need for this gate; cr5.rg kept the name pairing
+   * (ANAS sends, holds and rolls back by name on both sides), so the gate
+   * stays.
    *
    * Fail closed (the wave's rule: a read that failed never reads as "no hold"
    * where the consequence is losing a chain): holds that cannot be read refuse.

@@ -1,0 +1,3 @@
+cannot receive incremental stream: most recent snapshot of datapool/rg-scratch/tgt does not
+match incremental source
+exit=1

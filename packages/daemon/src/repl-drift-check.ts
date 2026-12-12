@@ -1,7 +1,7 @@
 import type { ReplicationTask } from '@anas/shared'
 import type { CommandExecutor } from './executor/types.js'
 import type { ReplicationNotifyContext } from './services/replication-notify.js'
-import type { TargetNamesResolver, TargetZfsRunner } from './services/replication-units.js'
+import type { TargetSnapshotsResolver, TargetZfsRunner } from './services/replication-units.js'
 import { CommandBudgetExecutor } from './executor/command-budgets.js'
 import { ProdExecutor } from './executor/prod.js'
 import { notifyReplicationRun } from './services/replication-notify.js'
@@ -40,7 +40,7 @@ export interface DriftCheckDeps {
   now: () => number
   notify: (ctx: ReplicationNotifyContext) => Promise<void>
   /** How a peer/remote target is read (the task list's ssh readers); absent, such a target is unknown. */
-  readers?: { names: TargetNamesResolver, zfs: TargetZfsRunner }
+  readers?: { snapshots: TargetSnapshotsResolver, zfs: TargetZfsRunner }
   log?: (line: string) => void
 }
 
@@ -88,7 +88,7 @@ export async function runDriftCheck(deps: DriftCheckDeps): Promise<DriftCheckRep
         continue
       }
       report.checked.push(task.name)
-      const read = await readTaskTarget(deps.executor, task, isRemote(task) ? deps.readers?.names : undefined, isRemote(task) ? deps.readers?.zfs : undefined)
+      const read = await readTaskTarget(deps.executor, task, isRemote(task) ? deps.readers?.snapshots : undefined, isRemote(task) ? deps.readers?.zfs : undefined)
       const drift = read.targetDrift
       log(`task=${task.name} target=${drift?.state ?? 'not judged'}`)
       if (drift?.state !== 'modified')

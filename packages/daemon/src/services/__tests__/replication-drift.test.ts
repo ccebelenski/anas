@@ -20,6 +20,7 @@ import {
   targetStateArgs,
 } from '../replication-drift.js'
 import { modifiedTargetHint } from '../replication-tree.js'
+import { ids } from './snapshot-identity.js'
 
 /**
  * repl.drift: the detection, against the node captures
@@ -154,16 +155,16 @@ describe('repl.drift read: one command, four states', () => {
 
 describe('repl.drift base: what the next incremental starts from', () => {
   it('the newest snapshot both sides share (transients aside)', () => {
-    assert.equal(nextIncrementalBase(['S3', 'S2', 'S1'], ['S2', 'S1']), 'S2')
+    assert.deepEqual(nextIncrementalBase(ids('S3', 'S2', 'S1'), ids('S2', 'S1')), { ok: true, base: 'S2' })
   })
   it('the target\'s newest snapshot when it is a transient the source still has (the decideBase rule-2 exception)', () => {
-    assert.equal(nextIncrementalBase(['S3', 'anas-backup-t-1', 'S2'], ['anas-backup-t-1', 'S2']), 'anas-backup-t-1')
+    assert.deepEqual(nextIncrementalBase(ids('S3', 'anas-backup-t-1', 'S2'), ids('anas-backup-t-1', 'S2')), { ok: true, base: 'anas-backup-t-1' })
   })
   it('a transient the source no longer has is not a base', () => {
-    assert.equal(nextIncrementalBase(['S3', 'S2'], ['anas-backup-t-1', 'S2']), 'S2')
+    assert.deepEqual(nextIncrementalBase(ids('S3', 'S2'), ids('anas-backup-t-1', 'S2')), { ok: true, base: 'S2' })
   })
   it('nothing in common: no base (diverged is its own state)', () => {
-    assert.equal(nextIncrementalBase(['S3'], ['X']), undefined)
+    assert.deepEqual(nextIncrementalBase(ids('S3'), ids('X')), { ok: true, base: undefined })
   })
 })
 

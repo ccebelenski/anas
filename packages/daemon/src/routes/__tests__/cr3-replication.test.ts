@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { parseSnapshotList, zfsSnapshotDetailArgs } from '../../parsers/zfs-list.js'
+import { replicaGuid } from '../../services/__tests__/snapshot-identity.js'
 import { replicationHoldTag } from '../../services/replication-holds.js'
 import { createTransport } from '../../services/replication-transport.js'
 import { createReplicationHandlers } from '../replication.js'
@@ -43,7 +44,8 @@ const HEADERS = {
   'x-anas-privileges': 'Sys.Audit,Sys.Modify',
 }
 
-interface Snap { name: string, txg: number, creation?: string }
+/** `guid`: absent = the name's {@link replicaGuid} (the same snapshot on every side); `null` = a row without one. */
+interface Snap { name: string, txg: number, creation?: string, guid?: string | null }
 
 /** `zfs list -j -t snapshot` JSON as ZFS prints it (the key is the full name). */
 function snapJson(dataset: string, snaps: Snap[]): string {
@@ -61,6 +63,7 @@ function snapJson(dataset: string, snaps: Snap[]): string {
         creation: { value: s.creation ?? 'Mon Jul 13 10:00:00 UTC 2026', source: { type: 'NONE', data: '-' } },
         used: { value: '0B', source: { type: 'NONE', data: '-' } },
         referenced: { value: '0B', source: { type: 'NONE', data: '-' } },
+        ...(s.guid === null ? {} : { guid: { value: s.guid ?? replicaGuid(s.name), source: { type: 'NONE', data: '-' } } }),
       },
     }
   }
@@ -340,7 +343,7 @@ describe('cr3 — a snapshot listing that failed is never "no snapshots"', () =>
     const world = replicatedWorld()
     world.remote = new Map([
       ['zfs list -H -o name -- backup/data', ok('backup/data\n')],
-      ['zfs list -H -t snapshot -o name,creation -s createtxg -- backup/data', { stdout: '', stderr: 'Connection closed by 10.0.0.9 port 22\r\n', exitCode: 255 }],
+      ['zfs list -H -t snapshot -o name,creation,guid -s createtxg -- backup/data', { stdout: '', stderr: 'Connection closed by 10.0.0.9 port 22\r\n', exitCode: 255 }],
     ])
     const r = await run(world, { target: { pool: 'backup', dataset: 'data', location: { kind: 'remote', name: 'nas1' } } })
     assert.match(r.error?.message ?? '', /Could not list the snapshots of target 'backup\/data' on remote 'nas1': Connection closed by 10\.0\.0\.9 port 22 — refusing/)
@@ -694,7 +697,7 @@ describe('review of cr3 — reads that are not answers', () => {
     const world = replicatedWorld()
     world.remote = new Map([
       ['zfs list -H -o name -- backup/data', ok('backup/data\n')],
-      ['zfs list -H -t snapshot -o name,creation -s createtxg -- backup/data', ok('Welcome to the NAS\nLast login: never\n')],
+      ['zfs list -H -t snapshot -o name,creation,guid -s createtxg -- backup/data', ok('Welcome to the NAS\nLast login: never\n')],
     ])
     const r = await run(world, { target: { pool: 'backup', dataset: 'data', location: { kind: 'remote', name: 'nas1' } } })
     assert.match(r.error?.message ?? '', /Could not list the snapshots of target 'backup\/data' on remote 'nas1': unreadable snapshot listing \(no row of 'backup\/data'\): 'Welcome to the NAS'/)
@@ -706,7 +709,7 @@ describe('review of cr3 — reads that are not answers', () => {
     const world = replicatedWorld()
     world.remote = new Map([
       ['zfs list -H -o name -- backup/data', ok('backup/data\n')],
-      ['zfs list -H -t snapshot -o name,creation -s createtxg -- backup/data', ok('Welcome to the NAS\nbackup/data@Sbase\t1\nbackup/data@S0\t2\nbackup/data@Sn\t3\n')],
+      ['zfs list -H -t snapshot -o name,creation,guid -s createtxg -- backup/data', ok(`Welcome to the NAS\nbackup/data@Sbase\t1\t${replicaGuid('Sbase')}\nbackup/data@S0\t2\t${replicaGuid('S0')}\nbackup/data@Sn\t3\t${replicaGuid('Sn')}\n`)],
     ])
     const r = await run(world, { target: { pool: 'backup', dataset: 'data', location: { kind: 'remote', name: 'nas1' } } })
     assert.equal(r.error, undefined, r.error?.message)

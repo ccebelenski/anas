@@ -6,6 +6,7 @@ import type { PveFootprint } from '../services/pve-footprint.js'
 import type { BaseHeld, ZfsRunner } from '../services/replication-drift.js'
 import type { SettleActs } from '../services/replication-holds.js'
 import type { ReplicationNotifyContext } from '../services/replication-notify.js'
+import type { ListedSnapshot, SnapshotIdentity } from '../services/replication-snapshots.js'
 import type { TargetPlacement } from '../services/replication-target.js'
 import type { PoolExistence, Transport } from '../services/replication-transport.js'
 import type { TreeGateRefusal } from '../services/replication-tree-gate.js'
@@ -17,7 +18,7 @@ import { ownershipRefusal } from '../services/pve-footprint.js'
 import { checkTargetDrift, nextIncrementalBase, readBaseHeld, recordOf } from '../services/replication-drift.js'
 import { legacyReleasableOnSource, readLocalHoldsChecked, replicationHoldTag, settleReplicationHolds } from '../services/replication-holds.js'
 import { notifyReplicationRun, singleLine } from '../services/replication-notify.js'
-import { newestReplicable, readLocalSnapshots, readRemoteSnapshotNames } from '../services/replication-snapshots.js'
+import { identityOf, newestReplicable, readLocalSnapshots, readRemoteSnapshots, snapshotNames } from '../services/replication-snapshots.js'
 import { guardReplicationTarget, readLocalPoolExistence } from '../services/replication-target.js'
 import { gateTreeRun } from '../services/replication-tree-gate.js'
 import { readTreeFacts } from '../services/replication-tree-read.js'
@@ -175,6 +176,13 @@ interface Discovered {
   keepHoldsOn?: string
   /** A sentence the run refuses with before sending (decideBase rules 2–4, 6). */
   refusal?: string
+  /**
+   * cr5.rg: a name both sides list whose guid one side could not give — the
+   * plan answers 503 with it, the run fails with it (decideBase `unchecked`).
+   */
+  unchecked?: string
+  /** cr5.rg: on a diverged target, its snapshots with the source's names that are other snapshots. */
+  foreign?: string[]
 }
 
 /**
@@ -195,10 +203,10 @@ interface Discovered {
  * whether or not that transient carried changes — and the hold is then
  * settled on S, releasing the transient.
  */
-function discover(sourceSnaps: Snapshot[], targetSnaps: Snapshot[] | null, snapshot: string, ctx: { target: string, where: string }): Discovered {
+function discover(sourceSnaps: SnapshotIdentity[], targetSnaps: SnapshotIdentity[] | null, snapshot: string, ctx: { source: string, target: string, where: string }): Discovered {
   if (targetSnaps === null)
     return { mode: 'full', snapshot, targetExists: false, targetDiverged: false, upToDate: false }
-  const d = decideBase(sourceSnaps.map(s => s.snapshotName), targetSnaps.map(s => s.snapshotName), snapshot, ctx)
+  const d = decideBase(sourceSnaps, targetSnaps, snapshot, ctx)
   switch (d.kind) {
     case 'upToDate':
       return {
@@ -214,10 +222,12 @@ function discover(sourceSnaps: Snapshot[], targetSnaps: Snapshot[] | null, snaps
       return { mode: 'incremental', snapshot, baseSnapshot: d.base, targetExists: true, targetDiverged: false, upToDate: false }
     case 'refuse':
       return { mode: 'incremental', snapshot, targetExists: true, targetDiverged: false, upToDate: false, refusal: d.message }
+    case 'unchecked':
+      return { mode: 'incremental', snapshot, targetExists: true, targetDiverged: false, upToDate: false, unchecked: d.message }
     case 'diverged':
       // Nothing in common at all (reported as a full send whose bytes the
       // plan still estimates; the run refuses it).
-      return { mode: 'full', snapshot, targetExists: true, targetDiverged: true, upToDate: false }
+      return { mode: 'full', snapshot, targetExists: true, targetDiverged: true, upToDate: false, ...(d.foreign ? { foreign: d.foreign } : {}) }
   }
 }
 
@@ -311,7 +321,7 @@ export function createReplicationHandlers(deps: ReplicationDeps) {
    * failed is an error naming the read, never "no snapshots" (before, the
    * datasets helper answered `[]` and the run said "create a snapshot first").
    */
-  async function sourceSnapshots(source: string): Promise<{ ok: true, snaps: Snapshot[] } | { ok: false, status: 404 | 503, message: string }> {
+  async function sourceSnapshots(source: string): Promise<{ ok: true, snaps: ListedSnapshot[] } | { ok: false, status: 404 | 503, message: string }> {
     const r = await readLocalSnapshots(executor, source)
     if (!r.ok)
       return { ok: false, status: 503, message: `Could not list the snapshots of '${source}': ${r.error} — refusing the replication` }
@@ -321,22 +331,21 @@ export function createReplicationHandlers(deps: ReplicationDeps) {
   }
 
   /**
-   * The target dataset's snapshots (as minimal Snapshot records — only
-   * snapshotName is read downstream), null when the target dataset is absent,
-   * or the sentence of a read that failed (cr3). A failed listing used to read
+   * The target dataset's snapshots (name and guid, cr5.rg), null when the
+   * target dataset is absent, or the sentence of a read that failed (cr3). A failed listing used to read
    * as `[]` — an existing target with no snapshots — and the run then said
    * "has diverged ... remove the target dataset": a replica the operator was
    * told to destroy because a read had failed. Remote targets go over ssh
-   * (the same two commands as before); the zfs -H list yields names only.
+   * (the same two commands as before, the listing with the guid column).
    */
-  async function targetSnapshots(loc: TargetPlacement, target: ReplicateRequestBody['target'], targetFull: string): Promise<{ ok: true, snaps: Snapshot[] | null } | { ok: false, error: string, message: string }> {
+  async function targetSnapshots(loc: TargetPlacement, target: ReplicateRequestBody['target'], targetFull: string): Promise<{ ok: true, snaps: SnapshotIdentity[] | null } | { ok: false, error: string, message: string }> {
     const failed = (error: string) => ({ ok: false as const, error, message: `Could not list the snapshots of target '${targetFull}'${whereLabel(target)}: ${error} — refusing the replication; nothing was sent` })
     if (loc.isRemote) {
       const resolved = loc.resolved
-      const r = await readRemoteSnapshotNames(cmd => transport.sshExec(resolved, cmd), targetFull)
+      const r = await readRemoteSnapshots(cmd => transport.sshExec(resolved, cmd), targetFull)
       if (!r.ok)
         return failed(r.error)
-      return { ok: true, snaps: r.exists ? r.snapshots.map(n => ({ snapshotName: n }) as Snapshot) : null }
+      return { ok: true, snaps: r.exists ? r.snapshots : null }
     }
     // Absent is ZFS's own answer ("dataset does not exist", the read's
     // `exists: false`); the datasets helper's boolean read a failed pool
@@ -344,7 +353,7 @@ export function createReplicationHandlers(deps: ReplicationDeps) {
     const r = await readLocalSnapshots(executor, targetFull)
     if (!r.ok)
       return failed(r.error)
-    return { ok: true, snaps: r.exists ? r.snapshots : null }
+    return { ok: true, snaps: r.exists ? r.snapshots.map(identityOf) : null }
   }
 
   /**
@@ -356,7 +365,8 @@ export function createReplicationHandlers(deps: ReplicationDeps) {
   async function snapshotNamesAfterReceive(loc: TargetPlacement, targetFull: string) {
     if (loc.isRemote) {
       const resolved = loc.resolved
-      return readRemoteSnapshotNames(cmd => transport.sshExec(resolved, cmd), targetFull, { afterReceive: true })
+      const remote = await readRemoteSnapshots(cmd => transport.sshExec(resolved, cmd), targetFull, { afterReceive: true })
+      return remote.ok && remote.exists ? { ...remote, snapshots: snapshotNames(remote.snapshots) } : remote
     }
     const r = await readLocalSnapshots(executor, targetFull)
     return r.ok && r.exists ? { ...r, snapshots: r.snapshots.map(x => x.snapshotName) } : r
@@ -419,7 +429,11 @@ export function createReplicationHandlers(deps: ReplicationDeps) {
       reply.code(503)
       return { error: { code: 'UNAVAILABLE', message: tgt.message } }
     }
-    const d = discover(sourceSnaps, tgt.snaps, snapName, { target: targetFull, where: whereLabel(target) })
+    const d = discover(sourceSnaps.map(identityOf), tgt.snaps, snapName, { source, target: targetFull, where: whereLabel(target) })
+    if (d.unchecked !== undefined) {
+      reply.code(503)
+      return { error: { code: 'UNAVAILABLE', message: d.unchecked } }
+    }
     if (d.refusal !== undefined) {
       reply.code(409)
       return { error: { code: 'CONFLICT', message: d.refusal } }
@@ -661,9 +675,12 @@ export function createReplicationHandlers(deps: ReplicationDeps) {
           const src = await sourceSnapshots(source)
           if (!src.ok)
             throw new Error(src.message)
+          // The snapshot-first snapshot is not taken yet, so ZFS has given it
+          // no guid (null); the target's name check below runs before any
+          // comparison could reach it.
           const sourceSnaps = pendingSnapshot === undefined
             ? src.snaps
-            : [{ snapshotName: pendingSnapshot } as Snapshot, ...src.snaps]
+            : [{ snapshotName: pendingSnapshot, guid: null } as ListedSnapshot, ...src.snaps]
           if (!snapName) {
             // The newest snapshot that is not a backup/cloud run's transient
             // (cr3; the recursive run's S has always been filtered, R4).
@@ -689,22 +706,27 @@ export function createReplicationHandlers(deps: ReplicationDeps) {
           const tgt = await targetSnapshots(loc, target, targetFull)
           if (!tgt.ok)
             throw new Error(tgt.message)
-          const d = discover(sourceSnaps, tgt.snaps, snapName, { target: targetFull, where: whereLabel(target) })
+          // The new name already on the target (a millisecond-resolution
+          // name, so only by hand): ZFS receives no snapshot under a name
+          // the target already uses, whatever that snapshot is. Refused
+          // before anything is taken (cr5.rg: asked by name, before the
+          // identity rule, which cannot compare a snapshot not taken yet).
+          if (pendingSnapshot !== undefined && tgt.snaps?.some(s => s.name === pendingSnapshot))
+            throw new Error(`Target '${targetFull}'${whereLabel(target)} already has a snapshot named '@${pendingSnapshot}', the name this run gives its new snapshot of '${source}': no snapshot was taken and nothing was sent; run it again`)
+          const sourceIds = sourceSnaps.map(identityOf)
+          const d = discover(sourceIds, tgt.snaps, snapName, { source, target: targetFull, where: whereLabel(target) })
+          if (d.unchecked !== undefined)
+            throw new Error(d.unchecked)
           // review of cr3: "diverged" only when NOTHING is in common; any
           // other no-base state refuses with a sentence naming what is.
           if (d.targetDiverged)
-            throw new Error(divergedMessage(targetFull))
+            throw new Error(divergedMessage(targetFull, d.foreign))
           if (d.refusal !== undefined)
             throw new Error(d.refusal)
-          // The new name already on the target (a millisecond-resolution
-          // name, so only by hand): the run would have nothing to send from a
-          // snapshot it has not taken. Refused before anything is taken.
-          if (pendingSnapshot !== undefined && d.upToDate)
-            throw new Error(`Target '${targetFull}'${whereLabel(target)} already has a snapshot named '@${pendingSnapshot}', the name this run gives its new snapshot of '${source}': no snapshot was taken and nothing was sent; run it again`)
 
           const holdTag = replicationHoldTag(target.location, targetFull)
-          const sourceNames = sourceSnaps.map(s => s.snapshotName)
-          const targetNamesBefore = (tgt.snaps ?? []).map(s => s.snapshotName)
+          const sourceNames = snapshotNames(sourceIds)
+          const targetNamesBefore = snapshotNames(tgt.snaps ?? [])
 
           // repl.drift: has the target been changed since the snapshot the
           // receive starts from (`written@<base>`), and is it still
@@ -712,8 +734,11 @@ export function createReplicationHandlers(deps: ReplicationDeps) {
           // decideBase picked (for an up-to-date target, the one the next
           // incremental starts from) — a transient base included, so the
           // rule-2 exception is judged against what ZFS will actually check.
+          // decideBase asked the same lists and refuses a guid it could not
+          // read (cr5.rg), so `next.ok` holds here.
+          const next = d.upToDate ? nextIncrementalBase(sourceIds, tgt.snaps ?? []) : undefined
           const driftBase = d.upToDate
-            ? nextIncrementalBase(sourceNames, targetNamesBefore)
+            ? (next?.ok ? next.base : undefined)
             : d.mode === 'incremental' ? d.baseSnapshot : undefined
           const checkDrift = driftBase === undefined
             ? undefined
@@ -769,7 +794,7 @@ export function createReplicationHandlers(deps: ReplicationDeps) {
                   tag: holdTag,
                   snapName,
                   source: { dataset: source, snapshotNames: sourceNames },
-                  target: { dataset: targetFull, snapshotNames: (tgt.snaps ?? []).map(s => s.snapshotName) },
+                  target: { dataset: targetFull, snapshotNames: targetNamesBefore },
                   ...(loc.isRemote ? { remote: loc.resolved } : {}),
                   releaseLegacyOnSource: false,
                   done: holdActs,
@@ -884,7 +909,7 @@ export function createReplicationHandlers(deps: ReplicationDeps) {
           if (pipe.leftExitCode !== 0 || pipe.rightExitCode !== 0) {
             // review 3 of cr3: ZFS's "has been modified since most recent
             // snapshot" gets the rollback hint ADDED; the raw stderr stays.
-            const hint = modifiedTargetHint(pipe.rightStderr, targetFull, d.baseSnapshot, (tgt.snaps ?? []).map(s => s.snapshotName))
+            const hint = modifiedTargetHint(pipe.rightStderr, targetFull, d.baseSnapshot, targetNamesBefore)
             throw new Error(`Replication failed — ${pipelineFailureDetail(pipe)}${hint ? ` — ${hint}` : ''}`)
           }
 
@@ -1167,8 +1192,8 @@ export function createReplicationHandlers(deps: ReplicationDeps) {
               const holdWarnings = await settleReplicationHolds({ executor, transport }, {
                 tag: holdTag,
                 snapName: plan.snapshot,
-                source: { dataset, snapshotNames: facts.sourceSnaps.get(dataset) ?? [] },
-                target: { dataset: tgt, snapshotNames: facts.targetSnaps.get(tgt) ?? [] },
+                source: { dataset, snapshotNames: snapshotNames(facts.sourceSnaps.get(dataset) ?? []) },
+                target: { dataset: tgt, snapshotNames: snapshotNames(facts.targetSnaps.get(tgt) ?? []) },
                 ...(jobLoc.isRemote ? { remote: jobLoc.resolved } : {}),
                 releaseLegacyOnSource: false,
               })
@@ -1242,7 +1267,7 @@ export function createReplicationHandlers(deps: ReplicationDeps) {
             }
             if (pipe.leftExitCode !== 0 || pipe.rightExitCode !== 0) {
               // review 3 of cr3: the same rollback hint as the single path.
-              const hint = modifiedTargetHint(pipe.rightStderr, planned.target, planned.baseSnapshot, facts.targetSnaps.get(planned.target) ?? [])
+              const hint = modifiedTargetHint(pipe.rightStderr, planned.target, planned.baseSnapshot, snapshotNames(facts.targetSnaps.get(planned.target) ?? []))
               throw new Error(r6Sentence(`${pipelineFailureDetail(pipe)}${hint ? ` — ${hint}` : ''}`))
             }
             sent.push(planned.dataset)
@@ -1276,7 +1301,7 @@ export function createReplicationHandlers(deps: ReplicationDeps) {
                 const legacy = await legacyReleasableOnSource(executor, {
                   sourceFull: source,
                   ownTag: holdTag,
-                  sourceSnapshotNames: facts.sourceSnaps.get(source) ?? [],
+                  sourceSnapshotNames: snapshotNames(facts.sourceSnaps.get(source) ?? []),
                   ...(deps.systemdDir ? { systemdDir: deps.systemdDir } : {}),
                   ...(deps.store ? { store: deps.store } : {}),
                 })
@@ -1288,7 +1313,7 @@ export function createReplicationHandlers(deps: ReplicationDeps) {
                 tag: holdTag,
                 snapName: plan.snapshot,
                 ...(planned.baseSnapshot ? { baseSnapshot: planned.baseSnapshot } : {}),
-                source: { dataset: planned.dataset, snapshotNames: facts.sourceSnaps.get(planned.dataset) ?? [] },
+                source: { dataset: planned.dataset, snapshotNames: snapshotNames(facts.sourceSnaps.get(planned.dataset) ?? []) },
                 target: { dataset: planned.target, snapshotNames: targetNames },
                 ...(jobLoc.isRemote ? { remote: jobLoc.resolved } : {}),
                 releaseLegacyOnSource: releaseLegacy,

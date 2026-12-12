@@ -1,6 +1,8 @@
 import type { ReplicationTargetDrift } from '@anas/shared'
 import type { ExecResult } from '../executor/types.js'
+import type { SnapshotIdentity, UncheckedIdentity } from './replication-snapshots.js'
 import { SnapshotName } from '@anas/shared'
+import { sharedSnapshots } from './replication-snapshots.js'
 import { isTransientRunSnapshot } from './snapshot-naming.js'
 
 /**
@@ -126,15 +128,20 @@ export async function readTargetState(run: ZfsRunner, dataset: string, base: str
  * newest first in ZFS's own order: the target's newest snapshot when it is a
  * backup or cloud run's transient the source still has (decideBase rule 2:
  * that send is accepted whatever an older base says), otherwise the newest
- * non-transient snapshot both sides have. Undefined when they share none (no
- * base: a diverged target, not this condition).
+ * non-transient snapshot both sides have. "Has" is the identity rule
+ * (cr5.rg, `sharedSnapshots`: the same name and the same guid). `base`
+ * undefined when they share none (no base: a diverged target, not this
+ * condition); a name both list whose guid one side could not give answers
+ * that code, never "none".
  */
-export function nextIncrementalBase(sourceNames: string[], targetNames: string[]): string | undefined {
-  const newest = targetNames[0]
-  if (newest !== undefined && isTransientRunSnapshot(newest) && sourceNames.includes(newest))
-    return newest
-  const onTarget = new Set(targetNames)
-  return sourceNames.find(n => !isTransientRunSnapshot(n) && onTarget.has(n))
+export function nextIncrementalBase(source: SnapshotIdentity[], target: SnapshotIdentity[]): { ok: true, base: string | undefined } | UncheckedIdentity {
+  const identity = sharedSnapshots(source, target)
+  if (!identity.ok)
+    return identity
+  const newest = target[0]?.name
+  if (newest !== undefined && isTransientRunSnapshot(newest) && identity.shared.has(newest))
+    return { ok: true, base: newest }
+  return { ok: true, base: source.find(s => !isTransientRunSnapshot(s.name) && identity.shared.has(s.name))?.name }
 }
 
 /** The target's snapshots taken after `base`, newest first (a rollback to `base` destroys them). */
