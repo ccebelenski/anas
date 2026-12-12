@@ -13,7 +13,7 @@ import { defaultSocket, errorMessage, identityHeaders, pollJobToTerminal, socket
  * No custom scheduling, no state, no zfs/btrfs invocation here: the timer
  * schedules, the daemon takes the snapshot and prunes. Everything here is I/O
  * plumbing — the same shape as replicate-task.ts / backup-task.ts, with the
- * shared poll loop (interval, 24h backstop) in runner-poll.ts.
+ * shared poll loop (interval, reconnect bound) in runner-poll.ts.
  */
 
 export type { Requester, RunLoopOptions, RunnerResponse } from './runner-poll.js'

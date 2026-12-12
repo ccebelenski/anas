@@ -18,7 +18,7 @@ import { cancelledRunnerExit, defaultSocket, errorMessage, identityHeaders, poll
  * unit and supervises it, so scheduled and manual runs converge on one unit and
  * one systemd/journald history.
  *
- * Poll loop (interval, 24h backstop) lives in runner-poll.ts, shared with the
+ * Poll loop (interval, reconnect bound) lives in runner-poll.ts, shared with the
  * snapshot and replicate runners.
  */
 

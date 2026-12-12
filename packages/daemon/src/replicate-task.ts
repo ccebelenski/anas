@@ -12,7 +12,7 @@ import { defaultSocket, errorMessage, identityHeaders, pollJobToTerminal, socket
  *
  * No custom scheduling, no state: the timer schedules, the daemon does the work,
  * ZFS + systemd hold the truth. Everything here is I/O plumbing, with the shared
- * poll loop (interval, 24h backstop) in runner-poll.ts.
+ * poll loop (interval, reconnect bound) in runner-poll.ts.
  */
 
 export type { Requester, RunLoopOptions, RunnerResponse } from './runner-poll.js'

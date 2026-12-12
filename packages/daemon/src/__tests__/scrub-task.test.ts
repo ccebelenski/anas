@@ -177,7 +177,7 @@ describe('scrub-task runner (selfheal.4 — timer entrypoint)', () => {
         pollIdx++
         return { statusCode: 404, body: { error: { code: 'NOT_FOUND', message: 'no such job' } } }
       }
-      // No maxAttempts override: the 3-confirmation window is the DEFAULT — the
+      // No outageCap override: the 3-confirmation window is the DEFAULT — the
       // old code polled a vanished job 8640 × 10 s (24 h) before giving up.
       await assert.rejects(
         () => scrubPool(requester, 'p1', { sleep: noSleep }),
@@ -240,7 +240,7 @@ describe('scrub-task runner (selfheal.4 — timer entrypoint)', () => {
         return { statusCode: 202, body: { job: { id: 'j1', status: 'queued' } } }
       return sequence[Math.min(pollIdx++, sequence.length - 1)]
     }
-    const job = await scrubPool(requester, 'p1', { sleep: noSleep, maxAttempts: 10 })
+    const job = await scrubPool(requester, 'p1', { sleep: noSleep, outageCap: 10 })
     assert.equal(job.status, 'completed', '404, 503, 404, 404 is not three consecutive 404s')
   })
 
@@ -265,7 +265,7 @@ describe('scrub-task runner (selfheal.4 — timer entrypoint)', () => {
         throw next
       return next
     }
-    const job = await scrubPool(requester, 'p1', { sleep: noSleep, maxAttempts: 10 })
+    const job = await scrubPool(requester, 'p1', { sleep: noSleep, outageCap: 10 })
     assert.equal(job.status, 'completed', '404, ECONNREFUSED, 404, 404 is not three consecutive 404s')
     // …and the confirmations are still what they say they are: three 404s in a
     // row DO declare the vanish (the third pass rule, unchanged).
@@ -299,7 +299,7 @@ describe('scrub-task runner (selfheal.4 — timer entrypoint)', () => {
         return { statusCode: 500, body: { error: { code: 'INTERNAL', message: 'boom' } } }
       }
       await assert.rejects(
-        () => scrubPool(requester, 'p1', { sleep: noSleep, maxAttempts: 2 }),
+        () => scrubPool(requester, 'p1', { sleep: noSleep, outageCap: 2 }),
         /kept failing/,
       )
       assert.equal(polls, 2, 'the outage cap bounds it — the 3-poll vanish window is for 404s only')
@@ -325,7 +325,7 @@ describe('scrub-task runner (selfheal.4 — timer entrypoint)', () => {
         throw new Error('socket gone')
       }
       await assert.rejects(
-        () => scrubPool(requester, 'p1', { sleep: noSleep, maxAttempts: 2 }),
+        () => scrubPool(requester, 'p1', { sleep: noSleep, outageCap: 2 }),
         /unreachable/,
       )
       assert.equal(polls, 2)
@@ -346,7 +346,7 @@ describe('scrub-task runner (selfheal.4 — timer entrypoint)', () => {
         throw new Error('daemon restarting')
       return { statusCode: 200, body: { job: { id: 'j1', status: 'completed', result: { scrubbed: 'p1' } } } }
     }
-    const job = await scrubPool(requester, 'p1', { sleep: noSleep, maxAttempts: 100 })
+    const job = await scrubPool(requester, 'p1', { sleep: noSleep, outageCap: 100 })
     assert.equal(job.status, 'completed', 'an outage shorter than the cap never abandons the pool')
   })
 

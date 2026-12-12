@@ -10,19 +10,19 @@ import { TASK_CANCELLED_EXIT_CODE } from '@anas/shared'
  * loop that follows a submitted job to its terminal state.
  *
  * The daemon's job is the source of truth and always terminates, so the loop's
- * job is to MIRROR it — the cap exists only as a runaway backstop, never as a
- * judgment about how long the work should take. Lesson learned the hard way:
- * the original 90-minute backup cap declared a healthy 6½-hour pbc run failed
+ * job is to MIRROR it: poll until the job reaches its terminal state, the job
+ * is gone, or the daemon stays silent for the reconnect bound. Elapsed time
+ * alone NEVER ends the loop — a poll that answers 200 with a job that is not
+ * terminal always leads to another poll. Lesson learned the hard way: the
+ * original 90-minute backup cap declared a healthy 6½-hour pbc run failed
  * while the job (and its success notification) completed hours later (#30).
- * 24h is deliberately far beyond any sane run. The 10s interval is about
- * journald noise, not CPU — every poll logs an anasd "incoming request" line,
- * so a day-long run writes ~8.6k lines instead of the ~43k a 2s poll would.
+ * The 10s interval is about journald noise, not CPU — every poll logs an
+ * anasd "incoming request" line, so a day-long run writes ~8.6k lines
+ * instead of the ~43k a 2s poll would.
  */
 
 /** Poll interval: 10s — cheap on the socket, quiet in the journal. */
 export const RUNNER_POLL_INTERVAL_MS = 10_000
-/** Runaway backstop: 8640 polls ≈ 24h at 10s. NOT an expected-duration guess. */
-export const RUNNER_POLL_MAX_ATTEMPTS = 8640
 /**
  * Consecutive unanswered polls (refused connection, missing socket, 401/500)
  * tolerated before the run is declared interrupted: 30 × 10s ≈ 5 min — long
@@ -102,8 +102,6 @@ export function identityHeaders(): Record<string, string> {
 export interface RunLoopOptions {
   /** Poll interval in ms (default {@link RUNNER_POLL_INTERVAL_MS}). */
   intervalMs?: number
-  /** Runaway backstop (default {@link RUNNER_POLL_MAX_ATTEMPTS} ≈ 24h). */
-  maxAttempts?: number
   /**
    * Consecutive unanswered polls before the run is declared interrupted
    * (default {@link RUNNER_POLL_RECONNECT_ATTEMPTS}).
@@ -121,11 +119,13 @@ function interruptedError(kind: string, id: string, failures: number, intervalMs
 }
 
 /**
- * Poll a submitted job to a terminal state. Resolves with the finished Job
- * (completed OR failed); rejects, with `kind` naming the caller in the error,
+ * Poll a submitted job to its end. Resolves with the finished Job (completed,
+ * failed OR cancelled); rejects, with `kind` naming the caller in the error,
  * when the mirror breaks: a vanished job (404 — the in-memory queue lost it to
- * a daemon restart mid-run), a daemon that stayed silent for the reconnect
- * bound, or the 24h backstop.
+ * a daemon restart mid-run) or a daemon that stayed silent for the reconnect
+ * bound. A 200 with a job that is not terminal leads to another poll — the
+ * loop has no duration cap: the job, not elapsed time, decides when the run
+ * ends.
  */
 export async function pollJobToTerminal(
   requester: Requester,
@@ -134,13 +134,12 @@ export async function pollJobToTerminal(
   loop: RunLoopOptions = {},
 ): Promise<Job> {
   const intervalMs = loop.intervalMs ?? RUNNER_POLL_INTERVAL_MS
-  const maxAttempts = loop.maxAttempts ?? RUNNER_POLL_MAX_ATTEMPTS
   const reconnectAttempts = loop.reconnectAttempts ?? RUNNER_POLL_RECONNECT_ATTEMPTS
   const sleep = loop.sleep ?? (ms => new Promise<void>(r => setTimeout(r, ms)))
   const headers = identityHeaders()
 
   let unanswered = 0
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+  for (;;) {
     let poll: RunnerResponse
     try {
       poll = await requester({
@@ -170,8 +169,9 @@ export async function pollJobToTerminal(
     else if (poll.statusCode === 404) {
       // The job queue is in-memory: a 404 means anasd restarted mid-run, the
       // child (rclone / proxmox-backup-client) died with it, and the id can
-      // never come back. Terminal on the first sight — polling on held the
-      // unit `activating` for the 24h backstop (found live 2026-09-25).
+      // never come back. Terminal on the first sight — with no duration cap
+      // in the loop, polling on would hold the unit `activating` forever
+      // (found live 2026-09-25).
       throw new Error(`${kind} job ${jobRef.id} no longer exists: the daemon restarted while the run was in progress, so the run was interrupted and must be started again`)
     }
     else {
@@ -184,7 +184,6 @@ export async function pollJobToTerminal(
     }
     await sleep(intervalMs)
   }
-  throw new Error(`${kind} job ${jobRef.id} did not reach a terminal state after ${maxAttempts} polls`)
 }
 
 /** Has the job ended? `cancelled` (rclone.5) is as terminal as completed/failed. */

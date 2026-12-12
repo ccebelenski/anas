@@ -207,12 +207,21 @@ describe('replicate-task runner (Epic 5.5.3)', () => {
     await assert.rejects(runReplication(requester, OPTS, { sleep: noSleep }), /submit failed \(HTTP 400\): no snapshots/)
   })
 
-  it('throws when the poll never reaches a terminal state', async () => {
-    const requester: Requester = async (req) => {
-      if (req.method === 'POST')
-        return { statusCode: 202, body: { job: { id: 'j', status: 'queued' } } }
-      return { statusCode: 200, body: { job: { id: 'j', status: 'running' } } }
-    }
-    await assert.rejects(runReplication(requester, OPTS, { sleep: noSleep, maxAttempts: 3 }), /did not reach a terminal state/)
+  it('keeps polling a job past the old 8640-poll cap — the job, not elapsed time, ends the run', async () => {
+    // 8700 `running` answers (60 past the cap this loop used to throw on)
+    // then completed: a first replication of a very large pool that outlives
+    // a day is followed to its end, not declared failed beside a live job.
+    const running: RunnerResponse = { statusCode: 200, body: { job: { id: 'j', status: 'running' } } }
+    const { requester } = scriptedRequester({
+      post: { statusCode: 202, body: { job: { id: 'j', status: 'queued' } } },
+      polls: [
+        // fill() widens to unknown[] in TS — the cast names the element type back.
+        ...Array.from({ length: 8700 }).fill(running) as RunnerResponse[],
+        { statusCode: 200, body: { job: { id: 'j', status: 'completed', result: { mode: 'incremental' } } } },
+      ],
+    })
+    const job = await runReplication(requester, OPTS, { sleep: noSleep })
+    assert.equal(job.status, 'completed')
+    assert.deepEqual(job.result, { mode: 'incremental' })
   })
 })

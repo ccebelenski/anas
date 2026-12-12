@@ -18,7 +18,7 @@ import { cancelledRunnerExit, defaultSocket, errorMessage, identityHeaders, poll
  * the unit again. A UI Run Now instead starts THIS unit and supervises it, so
  * scheduled and manual runs converge on one unit and one journald history.
  *
- * Poll loop (interval, 24h backstop) lives in runner-poll.ts, shared with the
+ * Poll loop (interval, reconnect bound) lives in runner-poll.ts, shared with the
  * backup, snapshot and replicate runners.
  *
  * What it prints IS the unit journal's record of the run — and the status and

@@ -10,20 +10,21 @@ import { pollJobToTerminal } from '../runner-poll.js'
  * job queue is in-memory, so an anasd restart mid-run both kills the child and
  * loses the job id — the loop must end the run (the unit fails with the
  * sentence the Last-run tooltip reads back from the journal) instead of
- * polling a vanished job or a silent socket for the 24h backstop (found live
- * 2026-09-25: the cloud unit sat `activating` for hours, Run now answered 409,
- * Cancel had nothing to cancel).
+ * polling a vanished job or a silent socket forever (found live 2026-09-25:
+ * the cloud unit sat `activating` for hours, Run now answered 409, Cancel had
+ * nothing to cancel).
  */
-describe('pollJobToTerminal — a daemon that restarted mid-run', () => {
-  const noSleep = async (): Promise<void> => {}
-  const JOB_REF: JobRef = {
-    id: '00000000-0000-4000-8000-000000000001',
-    status: 'queued',
-    operation: 'cloud.task.run',
-    createdAt: '2026-09-25T14:02:11.000Z',
-    createdBy: 'root@pam',
-  }
 
+async function noSleep(): Promise<void> {}
+const JOB_REF: JobRef = {
+  id: '00000000-0000-4000-8000-000000000001',
+  status: 'queued',
+  operation: 'cloud.task.run',
+  createdAt: '2026-09-25T14:02:11.000Z',
+  createdBy: 'root@pam',
+}
+
+describe('pollJobToTerminal — a daemon that restarted mid-run', () => {
   function scriptedPoller(polls: RunnerResponse[]): { requester: Requester, pollCount: () => number } {
     let idx = 0
     const requester: Requester = async () => polls[Math.min(idx++, polls.length - 1)]
@@ -156,5 +157,23 @@ describe('pollJobToTerminal — a daemon that restarted mid-run', () => {
     }
     const job = await pollJobToTerminal(requester, JOB_REF, 'backup', { sleep: noSleep, reconnectAttempts: 3 })
     assert.equal(job.status, 'completed')
+  })
+})
+
+describe('pollJobToTerminal — elapsed time never ends the loop (cr5.rp24)', () => {
+  it('a job still running past the old 8640-poll cap keeps being polled, and its completion resolves', async () => {
+    // 8700 `running` answers — 60 past the cap the loop used to throw on —
+    // then completed. The rule: the daemon's job decides when the run ends;
+    // a 200 with a job that is not terminal always leads to another poll.
+    let polls = 0
+    const requester: Requester = async () => {
+      polls += 1
+      return polls > 8700
+        ? { statusCode: 200, body: { job: { id: JOB_REF.id, status: 'completed', result: {} } } }
+        : { statusCode: 200, body: { job: { id: JOB_REF.id, status: 'running' } } }
+    }
+    const job = await pollJobToTerminal(requester, JOB_REF, 'backup', { sleep: noSleep })
+    assert.equal(job.status, 'completed')
+    assert.equal(polls, 8701, 'more polls than the old cap — the loop did not end on elapsed time')
   })
 })

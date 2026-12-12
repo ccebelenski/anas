@@ -1,6 +1,6 @@
 import type { Job, JobRef } from '@anas/shared'
 import type { Requester, RunLoopOptions } from './runner-poll.js'
-import { defaultSocket, errorMessage, identityHeaders, RUNNER_POLL_INTERVAL_MS, RUNNER_POLL_MAX_ATTEMPTS, socketRequester } from './runner-poll.js'
+import { defaultSocket, errorMessage, identityHeaders, isTerminalJob, RUNNER_POLL_INTERVAL_MS, socketRequester } from './runner-poll.js'
 
 /**
  * AHR periodic-scrub RUNNER (story selfheal.4) — the entrypoint the node-level
@@ -40,6 +40,31 @@ const GONE_RE = /no longer exists/
  */
 const VANISHED_CONFIRMATIONS = 3
 
+/**
+ * The scrub wait's OUTAGE bound: 8640 CONSECUTIVE FAILED POLLS (connection
+ * refused, or an answer that is neither 200 nor 404) ≈ 24 h at the 10s
+ * interval — it counts failed polls, never elapsed time: a 200 resets the
+ * streak ({@link pollScrubJob}), so a scrub of ANY length with the daemon
+ * answering is waited for. Deliberately far longer than the generic runner's
+ * reconnect bound (≈ 5 min): a refused connection is NOT evidence the job is
+ * gone (the daemon may come back with the job still running), and giving up
+ * starts the next pool while this one may still be scrubbing on the same
+ * spindles — the one thing selfheal.4 forbids.
+ */
+const SCRUB_OUTAGE_POLL_CAP = 8640
+
+/**
+ * The scrub wait's loop options: the shared {@link RunLoopOptions} plus the
+ * bound on failed polls during a daemon outage.
+ */
+export interface ScrubLoopOptions extends RunLoopOptions {
+  /**
+   * Consecutive failed polls (transport error or a non-200, non-404 answer)
+   * before giving up on a pool's wait (default {@link SCRUB_OUTAGE_POLL_CAP}).
+   */
+  outageCap?: number
+}
+
 /** Parse the runner's argv (already sliced past `node script`). */
 export function parseRunnerArgs(argv: string[]): ScrubRunnerOptions {
   const opts: Partial<ScrubRunnerOptions> = { socket: defaultSocket() }
@@ -65,14 +90,14 @@ export function parseRunnerArgs(argv: string[]): ScrubRunnerOptions {
 
 /**
  * Submit ONE pool's scrub and poll it to a terminal state. Resolves with the
- * finished Job (completed OR failed); rejects only when the JOB is gone. A 404
+ * finished Job (completed, failed OR cancelled); rejects only when the JOB is gone. A 404
  * on the SUBMIT — the pool is gone — throws a distinct "gone" error the caller
  * skips on.
  */
 export async function scrubPool(
   requester: Requester,
   pool: string,
-  loop: RunLoopOptions = {},
+  loop: ScrubLoopOptions = {},
 ): Promise<Job> {
   const submit = await requester({
     method: 'POST',
@@ -93,38 +118,35 @@ export async function scrubPool(
 }
 
 /**
- * Poll ONE scrub job to its terminal state — WITHOUT the shared 24 h backstop
- * (review, cut-but-verified). The generic runner cap exists so a healthy
- * multi-hour backup is never declared failed; a scrub is LONGER still (days on
- * real spindles), and worse: the runner would give up on pool 1 and `continue`
- * to pool 2 while pool 1 was still scrubbing — two pools concurrently on
- * shared spindles, the one thing selfheal.4 forbids. So THIS loop keeps its
- * own rule:
+ * Poll ONE scrub job to its terminal state. The three endings follow the
+ * shared loop's rule (cr5.rp24): the job decides when the wait ends, never
+ * elapsed time — a job that exists and is not terminal is waited for however
+ * long it takes (a scrub runs DAYS on real spindles, and giving up on pool 1
+ * would `continue` to pool 2 while pool 1 is still scrubbing — two pools
+ * concurrently on shared spindles, the one thing selfheal.4 forbids). Two of
+ * the endings carry scrub-specific bounds:
  *
- *   - a job that exists and is not terminal is waited for. No cap. The daemon
- *     is the source of truth and the job always terminates; the runner's job
- *     is to mirror it, however long that takes.
  *   - a job that VANISHES ends the wait quickly (review F9): 404 is terminal
  *     after {@link VANISHED_CONFIRMATIONS} consecutive confirmations (~30 s at
  *     the 10 s interval) — a job id cannot come back, so a 404 means the daemon
  *     restarted mid-scrub and its in-memory job list is gone. The wait moves to
- *     the next pool with a journald line instead of blocking pools 2..n for the
- *     old 24 h backstop.
- *   - a daemon OUTAGE (connection refused) keeps its own bounded retry: up to
- *     {@link RUNNER_POLL_MAX_ATTEMPTS} failed polls (≈ 24 h) before giving up
- *     with a journald line — a refused connection is NOT evidence the job is
- *     gone (the daemon may come back with the job still running), and a sanity
- *     cap on it is never a judgment about how long the work should take. When
- *     the restart DID lose the job list, the polls above turn 404 and the
- *     short vanish window ends the wait instead.
+ *     the next pool with a journald line instead of blocking pools 2..n forever.
+ *   - a daemon OUTAGE (connection refused or any other non-200 answer) is
+ *     bounded by {@link SCRUB_OUTAGE_POLL_CAP} CONSECUTIVE failed polls before
+ *     giving up with a journald line — see the constant for why that bound is
+ *     so much longer than the generic reconnect bound. When the restart DID
+ *     lose the job list, the polls turn 404 and the short vanish window ends
+ *     the wait instead.
+ *
+ * A 200 resets both consecutive-failure streaks.
  */
 export async function pollScrubJob(
   requester: Requester,
   jobRef: JobRef,
-  loop: RunLoopOptions = {},
+  loop: ScrubLoopOptions = {},
 ): Promise<Job> {
   const intervalMs = loop.intervalMs ?? RUNNER_POLL_INTERVAL_MS
-  const outageCap = loop.maxAttempts ?? RUNNER_POLL_MAX_ATTEMPTS
+  const outageCap = loop.outageCap ?? SCRUB_OUTAGE_POLL_CAP
   const sleep = loop.sleep ?? (ms => new Promise<void>(r => setTimeout(r, ms)))
   const headers = identityHeaders()
 
@@ -163,7 +185,7 @@ export async function pollScrubJob(
       missing = 0
       outage = 0
       const job = (poll.body as { job?: Job }).job
-      if (job && (job.status === 'completed' || job.status === 'failed'))
+      if (job && isTerminalJob(job))
         return job
     }
     else if (poll.statusCode === 404) {
@@ -208,7 +230,7 @@ export interface ScrubRunOutcome {
 export async function runScrubSchedule(
   requester: Requester,
   pools: string[],
-  loop: RunLoopOptions = {},
+  loop: ScrubLoopOptions = {},
 ): Promise<ScrubRunOutcome> {
   const outcome: ScrubRunOutcome = { results: [], skipped: [], failures: [] }
   for (const pool of pools) {
