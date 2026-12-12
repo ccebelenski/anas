@@ -1,4 +1,4 @@
-import type { PoolDisk, Vdev, VdevRole } from '@anas/shared'
+import type { PoolDisk, Vdev, VdevRole, VdevState } from '@anas/shared'
 import type { ParsedPoolStatus } from '../parsers/zpool-status.js'
 import { basename } from 'node:path'
 
@@ -91,6 +91,11 @@ export interface ResolvedLeaf {
   vdev: string
   /** Exactly what `zpool replace`/`attach` is handed for the EXISTING leaf. */
   path: string
+  /**
+   * The leaf's state right now (cr5.zv): Online refuses by it, and the other
+   * doors ignore it. A state, never a message text.
+   */
+  state: VdevState
 }
 
 /** What a leaf lookup answers: the one leaf, a refusal sentence, or nothing. */
@@ -104,12 +109,15 @@ export type LeafLookup = ResolvedLeaf | VdevRefusal | null
  * Three answers, never a guess: one leaf, a refusal naming the candidates when
  * the name fits several, or nothing. An ACTIVE spare is listed twice (in the
  * vdev it patches and in the spares section) but it is ONE device, so matches
- * are deduplicated by device path before they are counted.
+ * are deduplicated by device path before they are counted, and the spares
+ * section's entry answers for it (cr5.zv (b)): it is a spare, and its state
+ * there (INUSE) says so, where the data vdev's copy reads as a plain ONLINE
+ * member.
  */
 export function resolveLeafDevice(status: ParsedPoolStatus, name: string): LeafLookup {
   const byPath = new Map<string, PoolLeafMatch>()
   for (const match of matchPoolLeaves(status, name)) {
-    if (!byPath.has(match.disk.path))
+    if (!byPath.has(match.disk.path) || match.role === 'spare')
       byPath.set(match.disk.path, match)
   }
   const unique = [...byPath.values()]
@@ -126,5 +134,5 @@ export function resolveLeafDevice(status: ParsedPoolStatus, name: string): LeafL
     }
   }
   const [one] = unique
-  return { role: one.role, vdev: one.vdev.name, path: one.disk.path }
+  return { role: one.role, vdev: one.vdev.name, path: one.disk.path, state: one.disk.state }
 }

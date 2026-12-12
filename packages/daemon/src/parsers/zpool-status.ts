@@ -3,7 +3,7 @@
  * Extracts: pool state, vdev topology, scan status, health messages.
  */
 
-import type { LastScrub, PoolDisk, PoolHealthMessage, PoolState, ScanStatus, ScrubRunning, Vdev, VdevGroup, VdevRole, VdevState, VdevType } from '@anas/shared'
+import type { LastScrub, LeafSlot, PoolDisk, PoolErrorList, PoolHealthMessage, PoolState, ScanStatus, ScrubRunning, Vdev, VdevGroup, VdevRole, VdevState, VdevType } from '@anas/shared'
 import { parseHumanSize, parseIntOrZero, parseZfsDate, parseZfsJson } from './utils.js'
 import { zpoolJsonShape, zpoolJsonUnreadable } from './zpool-list.js'
 
@@ -85,8 +85,14 @@ interface ZfsPoolStatusRaw {
   /** Pool-level dedup-table vdevs (separate from vdev tree) */
   dedup?: Record<string, ZfsVdevRaw>
   error_count: string
-  /** Present with -v flag when there are data errors */
-  errlist?: string
+  /**
+   * Present with the -v flag (the daemon's `-jv`). THREE shapes, all captured
+   * (cr5.zv): absent/null = no errors; an ARRAY of damaged dataset/snapshot
+   * paths (it can be empty while `error_count` is still above 0); a STRING
+   * when ZFS could not read the list at all — under a SUSPENDED pool that is
+   * the errno text ("Resource temporarily unavailable").
+   */
+  errlist?: string | string[] | null
 }
 
 interface ZpoolStatusOutput {
@@ -98,11 +104,33 @@ export interface ParsedPoolStatus {
   state: PoolState
   guid: string
   errorCount: number
-  /** Error details from -v flag (file list or error message) */
-  errorDetail?: string
+  /**
+   * The permanent-error list as a modelled state (cr5.zv, {@link PoolErrorList}):
+   * no errors, the damaged paths, or ZFS's own reason it could not list them.
+   */
+  errorList: PoolErrorList
   vdevGroups: VdevGroup[]
   scan: ScanStatus | null
   health?: PoolHealthMessage
+}
+
+/**
+ * `zpool status -jv`'s `errlist` as the one state model (cr5.zv). The field is
+ * an array when ZFS has damaged paths, a string when it could not read the
+ * list, and absent/null when there are none — three meanings the old
+ * `errorDetail?: string` collapsed into one field.
+ */
+function parseErrorList(raw: unknown): PoolErrorList {
+  // A list holding anything but text is not a list ANAS can show: it reads as
+  // "could not list them", never as paths and never as "none".
+  if (Array.isArray(raw)) {
+    return raw.every(f => typeof f === 'string')
+      ? { kind: 'files', files: raw }
+      : { kind: 'unavailable', reason: 'ZFS printed a damaged-file list that ANAS could not read' }
+  }
+  if (typeof raw === 'string')
+    return { kind: 'unavailable', reason: raw }
+  return { kind: 'none' }
 }
 
 /**
@@ -181,7 +209,7 @@ function parsePool(pool: ZfsPoolStatusRaw): ParsedPoolStatus {
     state: pool.state as PoolState,
     guid: pool.pool_guid,
     errorCount: parseIntOrZero(pool.error_count),
-    ...(pool.errlist && { errorDetail: pool.errlist }),
+    errorList: parseErrorList(pool.errlist),
     vdevGroups: [],
     scan: pool.scan_stats ? parseScanStats(pool.scan_stats) : null,
   }
@@ -273,7 +301,7 @@ const VDEV_STATE_SEVERITY: readonly string[] = [
 
 /** The one container Vdev a section's bare leaves fold into. */
 function bareLeafContainer(entries: ZfsVdevRaw[], role: VdevRole, vdevName: string): Vdev {
-  const disks = entries.map(parseDisk)
+  const disks = entries.map(e => parseDisk(e))
   const worst = disks.reduce<VdevState>((acc, disk) => {
     const rank = (s: string) => {
       const at = VDEV_STATE_SEVERITY.indexOf(s)
@@ -336,6 +364,18 @@ function inferRole(vdev: ZfsVdevRaw): VdevRole {
   return 'data'
 }
 
+/**
+ * The slot a leaf of `parent` sits in (cr5.zv (b)): set when the parent is a
+ * `spare-N` or `replacing-N`, whether nested in a mirror/raidz or top-level
+ * (a spare standing in for a single-disk vdev). ZFS gives the hot spare the
+ * class `spare` (captured, zfs-2.4.4).
+ */
+function slotIn(parent: ZfsVdevRaw, leaf: ZfsVdevRaw): LeafSlot | undefined {
+  if (parent.vdev_type !== 'spare' && parent.vdev_type !== 'replacing')
+    return undefined
+  return { vdev: parent.name, type: parent.vdev_type, hotSpare: parent.vdev_type === 'spare' && leaf.class === 'spare' }
+}
+
 function parseVdev(raw: ZfsVdevRaw): Vdev {
   const disks: PoolDisk[] = []
 
@@ -343,12 +383,13 @@ function parseVdev(raw: ZfsVdevRaw): Vdev {
   if (raw.vdevs && Object.keys(raw.vdevs).length > 0) {
     for (const child of Object.values(raw.vdevs)) {
       if (child.vdev_type === 'disk' || !child.vdevs || Object.keys(child.vdevs).length === 0) {
-        disks.push(parseDisk(child))
+        disks.push(parseDisk(child, slotIn(raw, child)))
       }
-      // Nested vdevs (e.g. replacing-0 containing disks) — flatten
+      // Nested vdevs (replacing-N, spare-N) — flattened into the parent's
+      // disks, each leaf keeping the slot it sits in.
       if (child.vdevs && Object.keys(child.vdevs).length > 0 && child.vdev_type !== 'disk') {
         for (const grandchild of Object.values(child.vdevs)) {
-          disks.push(parseDisk(grandchild))
+          disks.push(parseDisk(grandchild, slotIn(child, grandchild)))
         }
       }
     }
@@ -371,7 +412,7 @@ function parseVdev(raw: ZfsVdevRaw): Vdev {
   }
 }
 
-function parseDisk(raw: ZfsVdevRaw): PoolDisk {
+function parseDisk(raw: ZfsVdevRaw, slot?: LeafSlot): PoolDisk {
   const id = diskId(raw)
   return {
     id,
@@ -390,6 +431,7 @@ function parseDisk(raw: ZfsVdevRaw): PoolDisk {
     writeErrors: parseIntOrZero(raw.write_errors),
     checksumErrors: parseIntOrZero(raw.checksum_errors),
     slowIos: parseIntOrZero(raw.slow_ios),
+    ...(slot && { slot }),
   }
 }
 

@@ -89,6 +89,44 @@
         }
     };
 
+    // Save a text file in the operator's browser (cr5.zv: the damaged-file
+    // list). Built and saved client-side — nothing is written on the node.
+    // Returns true when the download started, false when the browser would
+    // not offer one (the caller says so). Fail-open, never throws.
+    ANAS.downloadTextFile = function (filename, text) {
+        try {
+            var BlobCtor = (typeof window !== 'undefined' && window.Blob)
+                || (typeof Blob !== 'undefined' ? Blob : null);
+            var urls = (typeof window !== 'undefined' && window.URL)
+                || (typeof URL !== 'undefined' ? URL : null);
+            if (!BlobCtor || !urls || typeof urls.createObjectURL !== 'function'
+                || typeof document === 'undefined' || !document.body) {
+                return false;
+            }
+            var url = urls.createObjectURL(new BlobCtor([text], {
+                type: 'text/plain;charset=utf-8',
+            }));
+            var a = document.createElement('a');
+            a.href = url;
+            a.download = filename;
+            a.style.display = 'none';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            setTimeout(function () {
+                try {
+                    urls.revokeObjectURL(url);
+                } catch (eR) {
+                    // the object URL is released with the page either way
+                }
+            }, 1000);
+            return true;
+        } catch (e) {
+            ANAS.warn('text download failed: ' + ANAS.errText(e));
+            return false;
+        }
+    };
+
     // One notice for the units a list reply said ANAS could not read — the
     // backup, cloud sync and replication grids (`unreadableTasks`) and the
     // snapshot schedule grid (`unreadableSchedules`), each row `{ name, reason }`.

@@ -318,6 +318,129 @@
         return ANAS.formatBytes(bytes);
     }
 
+    // ---- The topology callouts (cr5.zv) ------------------------------------
+    //
+    // One line per fact ZFS reports, decided by STATE and counters, never by
+    // matching text. Most severe first (the brief's order) and every
+    // applicable line is shown, each as its own banner. A SUSPENDED pool shows
+    // the Suspended line alone: the members' states are the suspension's
+    // effect, and "replace the device" would send the operator after the wrong
+    // fix — reconnecting and a Clear errors is the way out. diskHealthLevel
+    // still colours the disk cards; this function only writes the words.
+    function idsHtml(ids) {
+        var out = [];
+        for (var i = 0; i < ids.length; i++) {
+            out.push('<b>' + encHtml(ids[i]) + '</b>');
+        }
+        return out.join(', ');
+    }
+
+    function poolCallouts(d) {
+        var out = [];
+        var state = ('' + ((d && d.state) || '')).toUpperCase();
+        if (state === 'SUSPENDED') {
+            out.push({
+                level: 'bad',
+                html: '<b>' + encHtml(ANAS.t('Suspended')) + '</b> — '
+                    + encHtml(ANAS.t('ZFS stopped all I/O on this pool because its '
+                        + 'disks dropped out. Reconnect the disks, then use Clear errors.')),
+            });
+            return out;
+        }
+        var faulted = [];
+        var removed = [];
+        var offline = [];
+        var errored = [];
+        var unknown = [];
+        var groups = (d && d.vdevGroups) || [];
+        for (var g = 0; g < groups.length; g++) {
+            var vdevs = (groups[g] && groups[g].vdevs) || [];
+            for (var v = 0; v < vdevs.length; v++) {
+                var disks = (vdevs[v] && vdevs[v].disks) || [];
+                for (var k = 0; k < disks.length; k++) {
+                    var disk = disks[k] || {};
+                    var id = (typeof disk.id === 'string' && disk.id) ? disk.id : '';
+                    if (!id) {
+                        continue;
+                    }
+                    var st = ('' + (disk.state || '')).toUpperCase();
+                    if (st === 'FAULTED' || st === 'UNAVAIL') {
+                        faulted.push(id);
+                    } else if (st === 'REMOVED') {
+                        removed.push(id);
+                    } else if (st === 'OFFLINE') {
+                        offline.push(id);
+                    } else if (st === 'ONLINE'
+                        && (errCounter(disk.readErrors) > 0
+                            || errCounter(disk.writeErrors) > 0
+                            || errCounter(disk.checksumErrors) > 0)) {
+                        errored.push(id);
+                    } else if (diskHealthLevel(disk.state, disk.readErrors,
+                        disk.writeErrors, disk.checksumErrors) === 'unknown') {
+                        // cr3: never "healthy" over a member whose state or
+                        // counters did not say (kept from the old callout).
+                        unknown.push(id);
+                    }
+                }
+            }
+        }
+        if (faulted.length) {
+            var flvl = (state === 'FAULTED' || state === 'UNAVAIL'
+                || state === 'DEGRADED') ? 'bad' : 'warn';
+            out.push({
+                level: flvl,
+                html: '<b>' + encHtml(ANAS.t('Degraded')) + '</b> — '
+                    + idsHtml(faulted) + ' '
+                    + encHtml(ANAS.t(faulted.length > 1 ? 'have faulted' : 'has faulted')) + '. '
+                    + encHtml(ANAS.t('Replace the affected device, or use Clear errors '
+                        + 'if you repaired it; a resilver rebuilds redundancy automatically.')),
+            });
+        }
+        if (removed.length) {
+            out.push({
+                level: 'warn',
+                html: idsHtml(removed) + ' '
+                    + encHtml(ANAS.t(removed.length > 1 ? 'were removed' : 'was removed')) + '. '
+                    + encHtml(ANAS.t('Reconnect the disk: ZFS brings it back by itself. '
+                        + 'Use Online disk if it stays removed, or Replace it.')),
+            });
+        }
+        if (offline.length) {
+            out.push({
+                level: 'warn',
+                html: idsHtml(offline) + ' '
+                    + encHtml(ANAS.t(offline.length > 1 ? 'are offline' : 'is offline')) + ': '
+                    + encHtml(ANAS.t('an administrator took the disk offline. '
+                        + 'Use Online disk to bring it back, or Replace it.')),
+            });
+        }
+        if (errored.length) {
+            out.push({
+                level: 'warn',
+                html: '<b>' + encHtml(ANAS.t('Attention')) + '</b> — '
+                    + idsHtml(errored) + ' '
+                    + encHtml(ANAS.t(errored.length > 1
+                        ? 'are reporting errors' : 'is reporting errors')) + '. '
+                    + encHtml(ANAS.t('Check the disk; use Clear errors to reset '
+                        + 'the counters once you have.')),
+            });
+        }
+        if (!out.length && state === 'DEGRADED') {
+            out.push({ level: 'warn', html: encHtml(ANAS.t('Pool is degraded.')) });
+        }
+        if (unknown.length) {
+            out.push({
+                level: 'warn',
+                html: encHtml(ANAS.t('State unknown')) + ' — ' + idsHtml(unknown) + ' '
+                    + encHtml(ANAS.t('— the state or error counters could not be read.')),
+            });
+        }
+        if (!out.length && state === 'ONLINE') {
+            out.push({ level: 'ok', html: encHtml(ANAS.t('Pool is healthy.')) });
+        }
+        return out;
+    }
+
     // The headline graphic: capacity gauge + state pill, an activity strip while
     // a scan runs, a bay per vdev (each member a health-coloured disk card so a
     // faulted drive shows RED right where it physically lives), and an advisory
@@ -378,11 +501,8 @@
                 }
             }
 
-            // Bays, grouped by vdev role. Collect bad members for the callout.
+            // Bays, grouped by vdev role.
             var groups = d.vdevGroups || [];
-            var faulted = [];
-            var warned = [];
-            var unknownIds = [];    // members whose state did not say (cr3)
             var body = '';
             var gi;
             for (gi = 0; gi < groups.length; gi++) {
@@ -397,15 +517,7 @@
                     var di;
                     for (di = 0; di < disks.length; di++) {
                         var disk = disks[di];
-                        var res = diskCardHtml(gfx, disk);
-                        cardsHtml += res.html;
-                        if (res.level === 'critical') {
-                            faulted.push(disk.id);
-                        } else if (res.level === 'warning') {
-                            warned.push(disk.id);
-                        } else if (res.level !== 'healthy') {
-                            unknownIds.push(disk.id);
-                        }
+                        cardsHtml += diskCardHtml(gfx, disk).html;
                     }
                     // Structural vdev with no leaf disks — render the vdev itself
                     // as a card so the bay is never empty.
@@ -443,54 +555,18 @@
                         + '<div class="anas-gfx-baygroup-bays">' + baysHtml + '</div></div>');
             }
 
-            // Advisory callout — reuse the derived health, name the bad members.
+            // Advisory callouts — one per fact, most severe first (cr5.zv).
             var callout = '';
-            var state = ('' + (d.state || '')).toUpperCase();
             try {
-                if (faulted.length) {
-                    var fnames = [];
-                    var fi;
-                    for (fi = 0; fi < faulted.length; fi++) {
-                        fnames.push('<b>' + encHtml(shortDiskId(faulted[fi])) + '</b>');
+                var lines = poolCallouts(d);
+                for (var li = 0; li < lines.length; li++) {
+                    var banner = gfx.callout(lines[li].html, { level: lines[li].level });
+                    if (banner) {
+                        callout += '<div style="margin-top:4px;">' + banner + '</div>';
                     }
-                    var flvl = (state === 'FAULTED' || state === 'SUSPENDED'
-                        || state === 'UNAVAIL' || state === 'DEGRADED') ? 'bad' : 'warn';
-                    var fverb = faulted.length > 1
-                        ? ANAS.t('have faulted') : ANAS.t('has faulted');
-                    callout = gfx.callout(
-                        '<b>' + encHtml(ANAS.t('Degraded')) + '</b> — '
-                        + fnames.join(', ') + ' ' + encHtml(fverb) + '. '
-                        + encHtml(ANAS.t('Replace the affected device; '
-                            + 'a resilver rebuilds redundancy automatically.')),
-                        { level: flvl });
-                } else if (warned.length || state === 'DEGRADED') {
-                    var wnames = [];
-                    var wi;
-                    for (wi = 0; wi < warned.length; wi++) {
-                        wnames.push('<b>' + encHtml(shortDiskId(warned[wi])) + '</b>');
-                    }
-                    var wmsg = wnames.length
-                        ? (encHtml(ANAS.t('Attention')) + ' — ' + wnames.join(', ')
-                            + ' ' + encHtml(ANAS.t('reporting errors.')))
-                        : encHtml(ANAS.t('Pool is degraded.'));
-                    callout = gfx.callout(wmsg, { level: 'warn' });
-                } else if (unknownIds.length) {
-                    // cr3: never "healthy" over a member whose state is unknown.
-                    var unames = [];
-                    for (var ui = 0; ui < unknownIds.length; ui++) {
-                        unames.push('<b>' + encHtml(shortDiskId(unknownIds[ui])) + '</b>');
-                    }
-                    callout = gfx.callout(encHtml(ANAS.t('State unknown')) + ' — ' + unames.join(', ')
-                        + ' ' + encHtml(ANAS.t('— the state or error counters could not be read.')), { level: 'warn' });
-                } else if (state === 'ONLINE') {
-                    callout = gfx.callout(encHtml(ANAS.t('Pool is healthy.')),
-                        { level: 'ok' });
                 }
             } catch (eC) {
                 callout = '';
-            }
-            if (callout) {
-                callout = '<div style="margin-top:4px;">' + callout + '</div>';
             }
 
             return '<div class="anas-pool-topo">'
@@ -520,6 +596,7 @@
         addVdevs: 1,
         removeVdev: 1,
         attachDisk: 1,
+        detachDisk: 1,
         modifyProps: 1,
     };
 
@@ -759,6 +836,103 @@
         ANAS.alertMsg('Not managed by ANAS', unmanagedMessage(u));
         return true;
     }
+
+    // ---- Shared per-vdev action window (cr5.zv) ---------------------------
+    //
+    // The modal the Remove vdev and Online disk actions both open: load
+    // GET /pools/:name, show one row per pickable leaf/vdev, hand the picked
+    // row to the action. `spec`:
+    //   cls, title (window), gridItemId, gridCls, emptyText,
+    //   noteItemId, noteCls, note (the refusal sentence the daemon owns),
+    //   submitText, submitCls, fields, columns,
+    //   rows(detail) -> row objects,
+    //   onPick(win, node, grid, poolName) -> runs the job for the selection.
+    // One implementation, so the two actions differ only in their rows and
+    // their job — never in a second copy of the window plumbing.
+    function openVdevActionWindow(node, grid, poolName, spec) {
+        var store = Ext.create('Ext.data.Store', {
+            fields: spec.fields,
+            data: [],
+        });
+        var win;
+        try {
+            win = Ext.create('Ext.window.Window', {
+                cls: spec.cls,
+                // A window title is HTML; the name is data (cr3, L8).
+                title: ANAS.t(spec.title) + ': ' + ANAS.enc(poolName),
+                modal: true,
+                width: 680,
+                height: 380,
+                minWidth: 460,
+                minHeight: 260,
+                resizable: true,
+                layout: { type: 'vbox', align: 'stretch' },
+                items: [
+                    {
+                        xtype: 'grid',
+                        itemId: spec.gridItemId,
+                        cls: spec.gridCls,
+                        border: false,
+                        flex: 1,
+                        emptyText: ANAS.t(spec.emptyText),
+                        store: store,
+                        selModel: { mode: 'SINGLE' },
+                        columns: spec.columns,
+                    },
+                    {
+                        xtype: 'component',
+                        itemId: spec.noteItemId,
+                        cls: spec.noteCls,
+                        html: Ext.String.htmlEncode(ANAS.t(spec.note)),
+                    },
+                ],
+                buttons: [
+                    {
+                        text: ANAS.t('Cancel'),
+                        handler: function () {
+                            win.close();
+                        },
+                    },
+                    {
+                        text: ANAS.t(spec.submitText),
+                        cls: spec.submitCls,
+                        handler: function () {
+                            try {
+                                spec.onPick(win, node, grid, poolName);
+                            } catch (e) {
+                                ANAS.warn('vdev action submit failed: ' + ANAS.errText(e));
+                            }
+                        },
+                    },
+                ],
+            });
+        } catch (e) {
+            ANAS.warn('vdev action window failed: ' + ANAS.errText(e));
+            return;
+        }
+        win.show();
+        var vdevGrid = win.down('#' + spec.gridItemId);
+        if (!vdevGrid) {
+            return;
+        }
+        vdevGrid.setLoading(true);
+        ANAS.api.get(node, '/pools/' + encodeURIComponent(poolName)).then(function (res) {
+            if (win.destroyed || win.destroying) {
+                return;
+            }
+            vdevGrid.setLoading(false);
+            vdevGrid.getStore().loadData(spec.rows(res && res.data));
+        }, function (err) {
+            if (win.destroyed || win.destroying) {
+                return;
+            }
+            vdevGrid.setLoading(false);
+            ANAS.warn('pool vdev read failed: ' + ANAS.errText(err));
+            ANAS.alertMsg('Error', ANAS.t('Failed to read the pool topology')
+                + ': ' + ANAS.errText(err));
+        });
+    }
+    ANAS.pools.openVdevActionWindow = openVdevActionWindow;
 
     // The node-level "ZFS is not available here" sentence from a list
     // envelope (GET /pools, GET /pools/import) or the /v1/status summary, or
@@ -1043,6 +1217,12 @@
     ANAS.pools.diskHealthLevel = diskHealthLevel;
     ANAS.pools.topologyGfxHtml = topologyGfxHtml;
     ANAS.pools.summaryHtml = summaryHtml;
+    // cr5.zv seams for the harness: the Save list text, the Clear errors rule
+    // and the topology callouts, driven without an ExtJS window.
+    ANAS.pools.damagedFilesText = damagedFilesText;
+    ANAS.pools.damagedListFilename = damagedListFilename;
+    ANAS.pools.canClearErrors = canClearErrors;
+    ANAS.pools.poolCallouts = poolCallouts;
     ANAS.pools.propsHtml = propsHtml;
     ANAS.pools.showPoolDetail = showPoolDetail;
 
@@ -1363,6 +1543,109 @@
             + enc(label) + '</td><td style="padding:2px 0;">' + value + '</td></tr>';
     }
 
+    // ---- Permanent-error (damaged-file) list (cr5.zv) ----------------------
+    //
+    // `errorList` is a modelled state: none / files (which may be EMPTY while
+    // `errorCount` > 0) / unavailable (ZFS's own reason it could not list
+    // them). The panel shows the first DAMAGED_ROWS paths and the Save list
+    // button saves them ALL from the same read; the file is built and saved in
+    // the operator's browser, nothing is written on the node.
+    var DAMAGED_ROWS = 200;
+
+    // The damaged paths of a detail, or null (no list: none/unavailable/absent).
+    function damagedFilesOf(d) {
+        var el = d && d.errorList;
+        if (!el || el.kind !== 'files' || !isArray(el.files)) {
+            return null;
+        }
+        return el.files;
+    }
+
+    // The Summary block under the Errors row. '' for none / an older daemon.
+    function damagedFilesHtml(d) {
+        var enc = ANAS.enc;
+        var el = d && d.errorList;
+        if (!el || !el.kind || el.kind === 'none') {
+            return '';
+        }
+        var head = '<div class="anas-pool-damaged" style="margin-top:10px;">';
+        if (el.kind === 'files') {
+            var files = damagedFilesOf(d) || [];
+            if (!files.length) {
+                // ZFS counts permanent errors it cannot name: the count stands
+                // until a scrub finishes, and Clear errors does not touch it.
+                // An empty list with no count ZFS gave says nothing: never a
+                // zero the read did not make.
+                if (!(typeof d.errorCount === 'number' && isFinite(d.errorCount) && d.errorCount > 0)) {
+                    return '';
+                }
+                var n = d.errorCount;
+                return head
+                    + '<div class="anas-pool-damaged-count">'
+                    + enc(ANAS.t('ZFS counts')) + ' ' + n + ' '
+                    + enc(ANAS.t(n === 1 ? 'permanent error' : 'permanent errors')) + ' '
+                    + enc(ANAS.t('and lists no file for them. The count clears when a scrub has finished.'))
+                    + '</div></div>';
+            }
+            var shown = Math.min(files.length, DAMAGED_ROWS);
+            var lines = '';
+            var i;
+            for (i = 0; i < shown; i++) {
+                lines += '<div>' + enc(files[i]) + '</div>';
+            }
+            if (files.length > shown) {
+                lines += '<div class="anas-pool-damaged-more" '
+                    + 'style="margin-top:4px;font-style:italic;">'
+                    + enc(ANAS.t('and')) + ' ' + (files.length - shown) + ' '
+                    + enc(ANAS.t('more: use Save list for all of them')) + '</div>';
+            }
+            return head
+                + '<div class="anas-pool-damaged-head" style="font-weight:600;">'
+                + enc(ANAS.t('Damaged files')) + ' (' + files.length + ')</div>'
+                + '<div class="anas-pool-damaged-list" style="max-height:160px;overflow:auto;'
+                + 'font-family:monospace;font-size:11px;padding:6px;margin-top:4px;'
+                + 'border:1px solid var(--anas-line,#ccc);border-radius:4px;">' + lines + '</div>'
+                + '<div class="anas-pool-damaged-note" style="margin-top:6px;">'
+                + enc(ANAS.t('ZFS keeps this list until you restore or delete the damaged '
+                    + 'files, and any snapshot that holds them, and a scrub has finished. '
+                    + 'Clear errors does not remove it.'))
+                + '</div></div>';
+        }
+        if (el.kind === 'unavailable') {
+            var reason = (typeof el.reason === 'string' && el.reason)
+                ? el.reason : ANAS.t('the reason was not given');
+            return head
+                + '<div class="anas-pool-damaged-unavailable">'
+                + enc(ANAS.t('ZFS could not list the damaged files')) + ': '
+                + enc(reason) + '.' + '</div></div>';
+        }
+        return '';
+    }
+
+    /** The Save list filename: `<pool>-damaged-files-<YYYY-MM-DD>.txt` (local date). */
+    function damagedListFilename(poolName) {
+        var now = new Date();
+        function two(n) {
+            return n < 10 ? '0' + n : '' + n;
+        }
+        return ('' + poolName) + '-damaged-files-' + now.getFullYear() + '-'
+            + two(now.getMonth() + 1) + '-' + two(now.getDate()) + '.txt';
+    }
+
+    /** The Save list file: a header, a blank line, then EVERY damaged path. */
+    function damagedFilesText(poolName, files, errorCount) {
+        var n = (typeof errorCount === 'number' && isFinite(errorCount)) ? errorCount : 'unknown';
+        var list = isArray(files) ? files : [];
+        var out = 'Pool: ' + ('' + poolName) + '\n'
+            + 'Read: ' + new Date().toISOString() + '\n'
+            + 'Permanent errors: ' + n + '\n'
+            + '\n';
+        for (var i = 0; i < list.length; i++) {
+            out += ('' + list[i]) + '\n';
+        }
+        return out;
+    }
+
     function summaryHtml(d) {
         var enc = ANAS.enc;
         // cr4 (P-3): a value the `zpool list -j` read did not return is the same
@@ -1408,7 +1691,8 @@
                 rows += kv(ANAS.t('Action'), enc(d.health.action));
             }
         }
-        return '<table style="border-collapse:collapse;">' + rows + '</table>';
+        return '<table style="border-collapse:collapse;">' + rows + '</table>'
+            + damagedFilesHtml(d);
     }
 
     function propsHtml(p) {
@@ -1535,13 +1819,43 @@
         } catch (e) {
             topoGfx = '';
         }
+        // Summary body, plus the Save list button under the damaged-file list
+        // (cr5.zv) when ZFS listed one. Both read the SAME detail: the on-screen
+        // box is capped, the saved file holds every path.
+        var summaryBody = [{
+            xtype: 'component',
+            itemId: 'summaryBody',
+            html: summaryHtml(d),
+        }];
+        var damaged = damagedFilesOf(d) || [];
+        if (damaged.length) {
+            var poolLabel = d.name || win._poolName || '';
+            summaryBody.push({
+                xtype: 'button',
+                itemId: 'saveDamagedList',
+                cls: 'anas-btn-pool-save-damaged',
+                text: ANAS.t('Save list'),
+                iconCls: 'fa fa-download',
+                margin: '8 0 0 0',
+                handler: function () {
+                    var started = ANAS.downloadTextFile(
+                        damagedListFilename(poolLabel),
+                        damagedFilesText(poolLabel, damaged, d.errorCount));
+                    if (!started) {
+                        ANAS.alertMsg('Save list', ANAS.t('The browser did not start '
+                            + 'the download. Allow downloads for this site, then '
+                            + 'use Save list again.'));
+                    }
+                },
+            });
+        }
         var items = [
             {
                 xtype: 'panel',
                 title: ANAS.t('Summary'),
                 bodyPadding: 10,
                 border: false,
-                html: summaryHtml(d),
+                items: summaryBody,
             },
         ];
         if (topoGfx) {
@@ -1632,6 +1946,101 @@
         content.add(items);
     }
 
+    // ---- Clear errors (cr5.zv) --------------------------------------------
+    //
+    // The detail's Clear errors verb (POST /pools/:name/clear). It is NOT
+    // behind the PVE hands-off rule — the operator's ruling: the daemon accepts
+    // it on every pool. Offered only when it can act: a leaf with a nonzero
+    // counter, a FAULTED leaf, or a suspended pool. A not-managed pool offers
+    // no verb (cr3), so it stays off there.
+    function canClearErrors(d) {
+        if (!d || poolUnmanaged(d)) {
+            return false;
+        }
+        if (('' + (d.state || '')).toUpperCase() === 'SUSPENDED') {
+            return true;
+        }
+        var groups = d.vdevGroups || [];
+        for (var g = 0; g < groups.length; g++) {
+            var vdevs = (groups[g] && groups[g].vdevs) || [];
+            for (var v = 0; v < vdevs.length; v++) {
+                var disks = (vdevs[v] && vdevs[v].disks) || [];
+                for (var k = 0; k < disks.length; k++) {
+                    var disk = disks[k] || {};
+                    if (('' + (disk.state || '')).toUpperCase() === 'FAULTED'
+                        || errCounter(disk.readErrors) > 0
+                        || errCounter(disk.writeErrors) > 0
+                        || errCounter(disk.checksumErrors) > 0) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // The completed sentence, from the job result's cleared list. A clear that
+    // reset no counter (a faulted or suspended pool with clean counters) says
+    // so without a count of zero.
+    function clearedSentence(n, poolName) {
+        if (!n) {
+            return ANAS.t('Cleared the errors on pool') + ' ' + poolName + '.';
+        }
+        return ANAS.t('Cleared the error counters of') + ' ' + n + ' '
+            + ANAS.t(n === 1 ? 'disk' : 'disks') + ' ' + ANAS.t('on pool') + ' '
+            + poolName + '.';
+    }
+
+    // The pools grid behind the detail window, or null (a standalone render).
+    function visiblePoolsGrid() {
+        try {
+            return (Ext && Ext.ComponentQuery && Ext.ComponentQuery.query('#poolsGrid')[0]) || null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    // The Pools grid and the open detail behind a job, after either outcome.
+    function refreshViews(node, grid, poolName) {
+        if (grid) {
+            try {
+                ANAS.pools.reload(grid, node);
+            } catch (e) {
+                ANAS.warn('pools reload failed: ' + ANAS.errText(e));
+            }
+        }
+        try {
+            ANAS.pools.reloadDetail(poolName);
+        } catch (e2) {
+            ANAS.warn('pool detail reload failed: ' + ANAS.errText(e2));
+        }
+    }
+    ANAS.pools.refreshViews = refreshViews;
+
+    // Clear errors, through the shared job helper. A completed job's own
+    // warnings (cr5.jw) are raised once by ANAS.runJob; this door does not
+    // repeat them — onComplete here runs after the operator dismisses them.
+    function clearPoolErrors(win, node, grid, poolName) {
+        ANAS.runJob({
+            node: node,
+            method: 'post',
+            path: '/pools/' + encodeURIComponent(poolName) + '/clear',
+            view: win,
+            what: ANAS.t('Clear errors'),
+            failTitle: 'Clear errors failed',
+            onComplete: function (job) {
+                var result = job && job.result;
+                var n = (result && isArray(result.cleared))
+                    ? result.cleared.length : 0;
+                ANAS.toast(clearedSentence(n, poolName));
+                refreshViews(node, grid, poolName);
+            },
+            onFailed: function () {
+                refreshViews(node, grid, poolName);
+            },
+        });
+    }
+
     // Whether a mountpoint value is a real directory path the pool can move
     // (the mounted-pool flow — story 3.27). ZFS legacy/none, an empty value, or
     // an unmounted device path are out of scope, so Change mount stays disabled.
@@ -1685,6 +2094,28 @@
                         iconCls: 'fa fa-refresh',
                         handler: function () {
                             loadDetail();
+                        },
+                    },
+                    {
+                        // cr5.zv: resets the leaf counters and brings a FAULTED
+                        // leaf back. Works on every pool (operator ruling) — not
+                        // behind the PVE hands-off rule. Offered only when the
+                        // detail shows something to clear (canClearErrors).
+                        text: ANAS.t('Clear errors'),
+                        itemId: 'clearErrors',
+                        cls: 'anas-btn-pool-clear-errors',
+                        iconCls: 'fa fa-undo',
+                        disabled: true,
+                        handler: function () {
+                            var d = win._poolDetail;
+                            if (!d || !canClearErrors(d)) {
+                                return;
+                            }
+                            try {
+                                clearPoolErrors(win, node, visiblePoolsGrid(), poolName);
+                            } catch (eClear) {
+                                ANAS.warn('clear errors failed: ' + ANAS.errText(eClear));
+                            }
                         },
                     },
                     {
@@ -1758,12 +2189,40 @@
                 } catch (eg) {
                     // non-fatal — the button simply stays disabled
                 }
+                // cr5.zv: Clear errors follows the loaded detail, not pool
+                // ownership. A not-managed detail offers no verb (cr3), so its
+                // sentence is the tooltip; otherwise the rule is the counters.
+                try {
+                    var cbtn = win.down('#clearErrors');
+                    if (cbtn) {
+                        var umClear = d ? poolUnmanaged(d) : null;
+                        var canClear = !!d && canClearErrors(d);
+                        cbtn.setDisabled(!canClear);
+                        cbtn.setTooltip(umClear
+                            ? ANAS.enc(unmanagedMessage(umClear))
+                            : (canClear ? '' : ANAS.t('No error counters to clear.')));
+                    }
+                } catch (ec) {
+                    // non-fatal — the button simply stays disabled
+                }
             }, function (err) {
                 if (win.destroyed || win.destroying) {
                     return;
                 }
                 win.setLoading(false);
                 ANAS.warn('pool detail load failed: ' + ANAS.errText(err));
+                // The detail behind the verbs is gone with the failed read:
+                // Clear errors must not act on a stale one (cr5.zv).
+                win._poolDetail = null;
+                try {
+                    var cbtnFail = win.down('#clearErrors');
+                    if (cbtnFail) {
+                        cbtnFail.setDisabled(true);
+                        cbtnFail.setTooltip(ANAS.t('No error counters to clear.'));
+                    }
+                } catch (eCf) {
+                    // non-fatal — the button simply stays disabled
+                }
                 var content = win.down('#content');
                 if (content) {
                     content.removeAll();

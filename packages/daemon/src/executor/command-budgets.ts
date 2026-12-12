@@ -102,6 +102,11 @@ export const COMMAND_BUDGETS: readonly CommandBudget[] = Object.freeze([
   // On the request path `zpool import` is always the device SCAN (the import
   // itself is a job). 145 ms on 6 disks (P01), scales with disk count.
   { id: 'zpool import (scan)', budgetMs: 12_000, matches: (c, a) => c === ZPOOL_BIN && a[0] === 'import' },
+  // cr5.zv: `zpool clear` runs in a JOB, and on a SUSPENDED pool it can wait
+  // on I/O that never returns (the captured failure was rc 1, but a pool whose
+  // disk is pulled is the exact state that hangs a kernel path). 12 s is far
+  // above the clear of any pool's counters; the point is that it ends.
+  { id: 'zpool clear', budgetMs: 12_000, allLanes: true, matches: (c, a) => c === ZPOOL_BIN && a[0] === 'clear' },
   // `zfs list|get -t snapshot`: 34 ms on the stunt node, scales with
   // snapshot count (10k+ snapshots on a real node is ordinary).
   { id: 'zfs snapshot list', budgetMs: 12_000, matches: (c, a) => c === ZFS_BIN && (a[0] === 'list' || a[0] === 'get') && typesIncludeSnapshots(a) },

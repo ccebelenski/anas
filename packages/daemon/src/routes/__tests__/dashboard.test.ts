@@ -979,3 +979,97 @@ describe('GET /v1/status — cr.51r: an unparseable schedule unit cards by file 
     assert.ok(existsSync(join(dir, 'anas-snap-good.service')))
   })
 })
+
+// cr5.zv: permanent data errors ZFS has not forgotten get their own critical
+// card, beside the scan card — over the CAPTURED `zpool status -jv` of a pool
+// with permanent errors (PVE 9.3 / zfs-2.4.4-pve1, 2026-12-12).
+describe('GET /v1/status — permanent data errors card (cr5.zv)', () => {
+  const zfsDir = join(dirname(fileURLToPath(import.meta.url)), '../../fixtures/zfs')
+  const ok = (stdout: string) => ({ stdout, stderr: '', exitCode: 0 })
+  const LIST = JSON.stringify({ pools: { zt2: { name: 'zt2', state: 'ONLINE', properties: {} } } })
+
+  let server: ReturnType<typeof Fastify> | undefined
+  let dir: string | undefined
+
+  afterEach(async () => {
+    await server?.close()
+    server = undefined
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true })
+      dir = undefined
+    }
+  })
+
+  async function serverWithStatus(status: string, list = LIST): Promise<ReturnType<typeof Fastify>> {
+    dir = mkdtempSync(join(tmpdir(), 'anas-cr5zv-dash-'))
+    mkdirSync(join(dir, 'systemd'), { recursive: true })
+    const executor = new MockExecutor()
+    // A readable mount table (cr3: an unread one cards the mounts section).
+    executor.addFixture({ command: '/usr/bin/findmnt', args: ['--json'], result: ok('{"filesystems":[]}') })
+    executor.addFixture({ command: '/usr/sbin/zpool', args: ['list', '-j'], result: ok(list) })
+    executor.addFixture({ command: '/usr/sbin/zpool', args: ['status', '-jv'], result: ok(status) })
+    const srv = Fastify({ logger: false })
+    await srv.register(dashboardRoutes, {
+      prefix: '/v1',
+      executor,
+      jobQueue: new JobQueue(),
+      diskIdentityCache: new DiskIdentityCache(executor),
+      smbConfPath: join(dir, 'smb.conf'),
+      exportsPath: join(dir, 'exports'),
+      mdadmConfPath: join(dir, 'mdadm.conf'),
+      systemdDir: join(dir, 'systemd'),
+      fstabPath: join(dir, 'fstab'),
+    })
+    return srv
+  }
+
+  function capturedStatus(): string {
+    return readFileSync(join(zfsDir, 'zpool-status-permanent-errors.json'), 'utf-8')
+  }
+
+  it('names the pool and the file list\'s door, and the scan card sits BESIDE it', async () => {
+    server = await serverWithStatus(capturedStatus())
+    const res = await server.inject({ method: 'GET', url: '/v1/status', headers: IDENTITY_HEADERS })
+    assert.equal(res.statusCode, 200)
+    const summary = (res.json() as { data: StatusSummary }).data
+
+    assert.equal(summary.pools.find(p => p.name === 'zt2')?.errorCount, 297)
+    const cards = summary.warnings.filter(w => w.ref === 'zt2')
+    const errors = cards.filter(w => w.message.startsWith(`Pool 'zt2' has`))
+    assert.equal(errors.length, 1)
+    assert.deepEqual(errors[0], {
+      level: 'critical',
+      category: 'pool',
+      message: `Pool 'zt2' has 297 permanent data errors. Open the pool in ZFS Pools to see the damaged files.`,
+      ref: 'zt2',
+    })
+    // TWO cards for this pool: the scan card and the permanent-error card.
+    // The scan card is the last pass's error count; the permanent-error card
+    // is what `zpool clear` does not reset.
+    const scrub = cards.filter(w => w.category === 'scrub')
+    assert.equal(scrub.length, 1)
+    assert.equal(scrub[0].message, `Pool 'zt2' last scan found 297 errors`)
+    // The pool itself is ONLINE, so no state card.
+    assert.equal(cards.filter(w => w.message.includes('is ONLINE')).length, 0)
+  })
+
+  it('a single permanent error reads singular', async () => {
+    const doc = JSON.parse(capturedStatus()) as { pools: Record<string, { error_count: string, errlist: string[] }> }
+    doc.pools.zt2.error_count = '1'
+    doc.pools.zt2.errlist = ['/zt2/victim1']
+    server = await serverWithStatus(JSON.stringify(doc))
+    const res = await server.inject({ method: 'GET', url: '/v1/status', headers: IDENTITY_HEADERS })
+    const summary = (res.json() as { data: StatusSummary }).data
+    const card = summary.warnings.find(w => w.message.startsWith(`Pool 'zt2' has`))
+    assert.equal(card?.message, `Pool 'zt2' has 1 permanent data error. Open the pool in ZFS Pools to see the damaged files.`)
+  })
+
+  it('a pool whose status could not be read raises no permanent-error card (null is not 0)', async () => {
+    server = await serverWithStatus('not json at all')
+    const res = await server.inject({ method: 'GET', url: '/v1/status', headers: IDENTITY_HEADERS })
+    assert.equal(res.statusCode, 200)
+    const summary = (res.json() as { data: StatusSummary }).data
+    assert.equal(summary.pools.find(p => p.name === 'zt2')?.errorCount, null)
+    assert.equal(summary.warnings.filter(w => w.message.startsWith(`Pool 'zt2' has`)).length, 0)
+  })
+})

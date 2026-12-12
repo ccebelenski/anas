@@ -117,55 +117,8 @@
         return rows;
     }
 
-    /** Pools grid + the pool-detail window behind it, after a job either way. */
-    function refreshViews(node, grid, poolName) {
-        try {
-            ANAS.pools.reload(grid, node);
-        } catch (e) {
-            ANAS.warn('pools reload failed: ' + ANAS.errText(e));
-        }
-        try {
-            if (typeof ANAS.pools.reloadDetail === 'function') {
-                ANAS.pools.reloadDetail(poolName);
-            }
-        } catch (e2) {
-            ANAS.warn('pool detail reload failed: ' + ANAS.errText(e2));
-        }
-    }
-
-    function load(win, node, poolName) {
-        var vdevGrid = win.down('#removableVdevs');
-        if (!vdevGrid) {
-            return;
-        }
-        vdevGrid.setLoading(true);
-        ANAS.api.get(node, '/pools/' + encodeURIComponent(poolName)).then(function (res) {
-            if (win.destroyed || win.destroying) {
-                return;
-            }
-            vdevGrid.setLoading(false);
-            vdevGrid.getStore().loadData(removableRows(res && res.data));
-        }, function (err) {
-            if (win.destroyed || win.destroying) {
-                return;
-            }
-            vdevGrid.setLoading(false);
-            ANAS.warn('pool vdev read failed: ' + ANAS.errText(err));
-            ANAS.alertMsg('Error', t('Failed to read the pool topology') + ': ' + ANAS.errText(err));
-        });
-    }
-
-    function submit(win, node, grid, poolName) {
-        var vdevGrid = win.down('#removableVdevs');
-        if (!vdevGrid) {
-            return;
-        }
-        var sel = vdevGrid.getSelection() || [];
-        if (!sel.length) {
-            ANAS.alertMsg('Invalid input', 'Select a vdev to remove.');
-            return;
-        }
-        var vdev = sel[0].get('vdev');
+    function submit(win, node, grid, poolName, row) {
+        var vdev = row.get('vdev');
 
         ANAS.runJob({
             node: node,
@@ -181,7 +134,7 @@
                 if (!win.destroyed && !win.destroying) {
                     win.close();
                 }
-                refreshViews(node, grid, poolName);
+                ANAS.pools.refreshViews(node, grid, poolName);
             },
             onFailed: function () {
                 if (!win.destroyed && !win.destroying) {
@@ -190,102 +143,61 @@
                 // A refused or failed removal still moves the ground under the
                 // view (a partial state, a pool reimported elsewhere): reload on
                 // failure too, so the screen is never stale on a refusal.
-                refreshViews(node, grid, poolName);
+                ANAS.pools.refreshViews(node, grid, poolName);
             },
         });
     }
 
     function openRemoveWindow(node, grid, poolName) {
-        var store = Ext.create('Ext.data.Store', {
+        ANAS.pools.openVdevActionWindow(node, grid, poolName, {
+            cls: 'anas-win-vdev-remove',
+            title: 'Remove vdev',
+            gridItemId: 'removableVdevs',
+            gridCls: 'anas-grid-vdev-remove',
+            emptyText: 'This pool carries no cache, log or spare vdev to remove.',
+            noteItemId: 'vdevRemoveNote',
+            noteCls: 'anas-note anas-note-vdev-remove',
+            note: 'Data, special and dedup vdevs cannot be removed here.',
+            submitText: 'Remove',
+            submitCls: 'anas-btn-vdev-remove-submit',
             fields: ['role', 'roleLabel', 'vdev', 'state', 'leaves'],
-            data: [],
+            columns: [
+                {
+                    text: t('Role'),
+                    dataIndex: 'roleLabel',
+                    width: 100,
+                    renderer: Ext.String.htmlEncode,
+                },
+                {
+                    text: t('Vdev'),
+                    dataIndex: 'vdev',
+                    flex: 1,
+                    renderer: Ext.String.htmlEncode,
+                },
+                {
+                    text: t('State'),
+                    dataIndex: 'state',
+                    width: 110,
+                    renderer: ANAS.renderState || Ext.String.htmlEncode,
+                },
+                {
+                    text: t('Devices'),
+                    dataIndex: 'leaves',
+                    flex: 1,
+                    renderer: Ext.String.htmlEncode,
+                },
+            ],
+            rows: removableRows,
+            onPick: function (win, node2, grid2, poolName2) {
+                var vgrid = win.down('#removableVdevs');
+                var sel = vgrid ? (vgrid.getSelection() || []) : [];
+                if (!sel.length) {
+                    ANAS.alertMsg('Invalid input', 'Select a vdev to remove.');
+                    return;
+                }
+                submit(win, node2, grid2, poolName2, sel[0]);
+            },
         });
-
-        var win;
-        try {
-            win = Ext.create('Ext.window.Window', {
-                cls: 'anas-win-vdev-remove',
-                // A window title is HTML; the name is data (cr3, POOLS-PANEL-L8).
-                title: t('Remove vdev') + ': ' + ANAS.enc(poolName),
-                modal: true,
-                width: 680,
-                height: 380,
-                minWidth: 460,
-                minHeight: 260,
-                resizable: true,
-                layout: { type: 'vbox', align: 'stretch' },
-                items: [
-                    {
-                        xtype: 'grid',
-                        itemId: 'removableVdevs',
-                        cls: 'anas-grid-vdev-remove',
-                        border: false,
-                        flex: 1,
-                        emptyText: t('This pool carries no cache, log or spare vdev to remove.'),
-                        store: store,
-                        selModel: { mode: 'SINGLE' },
-                        columns: [
-                            {
-                                text: t('Role'),
-                                dataIndex: 'roleLabel',
-                                width: 100,
-                                renderer: Ext.String.htmlEncode,
-                            },
-                            {
-                                text: t('Vdev'),
-                                dataIndex: 'vdev',
-                                flex: 1,
-                                renderer: Ext.String.htmlEncode,
-                            },
-                            {
-                                text: t('State'),
-                                dataIndex: 'state',
-                                width: 110,
-                                renderer: ANAS.renderState || Ext.String.htmlEncode,
-                            },
-                            {
-                                text: t('Devices'),
-                                dataIndex: 'leaves',
-                                flex: 1,
-                                renderer: Ext.String.htmlEncode,
-                            },
-                        ],
-                    },
-                    {
-                        xtype: 'component',
-                        itemId: 'vdevRemoveNote',
-                        cls: 'anas-note anas-note-vdev-remove',
-                        html: Ext.String.htmlEncode(
-                            t('Data, special and dedup vdevs cannot be removed here.')),
-                    },
-                ],
-                buttons: [
-                    {
-                        text: t('Cancel'),
-                        handler: function () {
-                            win.close();
-                        },
-                    },
-                    {
-                        text: t('Remove'),
-                        cls: 'anas-btn-vdev-remove-submit',
-                        handler: function () {
-                            try {
-                                submit(win, node, grid, poolName);
-                            } catch (e) {
-                                ANAS.warn('vdev remove submit failed: ' + ANAS.errText(e));
-                            }
-                        },
-                    },
-                ],
-            });
-        } catch (e) {
-            ANAS.warn('vdev remove window failed: ' + ANAS.errText(e));
-            return;
-        }
-
-        win.show();
-        load(win, node, poolName);
     }
 
     // PVE-managed pools must not be reshaped → itemId is in 30-pools' PVE_HANDS_OFF.

@@ -94,26 +94,15 @@ export type VdevLookup = ResolvedVdev | VdevRefusal | null
  * as a device argument, so the leaf is always the removable unit.
  */
 export function resolveVdev(status: ParsedPoolStatus, name: string): VdevLookup {
-  // Every leaf the spares section lists, by device path — the one spelling that
-  // is unique per leaf (`id` collides across partitions of one disk).
-  const sparePaths = new Set<string>()
-  for (const group of status.vdevGroups) {
-    if (group.role !== 'spare')
-      continue
-    for (const vdev of group.vdevs) {
-      for (const disk of vdev.disks) sparePaths.add(disk.path)
-    }
-  }
-
   const matches: ResolvedVdev[] = []
   const seen = new Set<string>()
   let inUseSpareHost: string | null = null
 
   for (const { role, vdev, disk } of matchPoolLeaves(status, name)) {
-    // The same leaf under a data vdev AND in the spares section: an active
-    // spare. Remember what it is standing in for, and do not read it as a
-    // member of the vdev it is patching.
-    if (role !== 'spare' && sparePaths.has(disk.path)) {
+    // The hot spare inside a `spare-N` (the parser's slot fact, cr5.zv (b)):
+    // an active spare. Remember what it is standing in for, and do not read
+    // it as a member of the vdev it is patching.
+    if (disk.slot?.hotSpare) {
       inUseSpareHost ??= vdev.name
       continue
     }

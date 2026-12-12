@@ -84,6 +84,23 @@ export type ScanState = z.infer<typeof ScanState>
 
 // --- Read models (API responses) ---
 
+/**
+ * Where a leaf sits when ZFS nests it one level inside a `spare-N` (a hot
+ * spare standing in for it) or a `replacing-N` (a replace in progress)
+ * (cr5.zv (b)). The parser lists such leaves in their top-level vdev's
+ * `disks`; this keeps the nesting as a fact. Ground truth (zfs-2.4.4,
+ * 2026-12-12): ZFS gives the hot spare inside a `spare-N` the class `spare`
+ * and the leaf it stands in for the class of the vdev (`normal`).
+ */
+export const LeafSlot = z.object({
+  /** The nested vdev as ZFS names it: `spare-1`, `replacing-0`. */
+  vdev: z.string(),
+  type: z.enum(['spare', 'replacing']),
+  /** True only for the hot spare inside a `spare-N`. */
+  hotSpare: z.boolean(),
+})
+export type LeafSlot = z.infer<typeof LeafSlot>
+
 /** A leaf disk within a pool's vdev topology */
 export const PoolDisk = z.object({
   /** by-id identifier, e.g. "scsi-0QEMU_QEMU_HARDDISK_ANAS_HOT1" */
@@ -95,6 +112,8 @@ export const PoolDisk = z.object({
   writeErrors: z.number().int().nonnegative(),
   checksumErrors: z.number().int().nonnegative(),
   slowIos: z.number().int().nonnegative(),
+  /** Absent: the leaf is a direct child of its top-level vdev. */
+  slot: LeafSlot.optional(),
 })
 export type PoolDisk = z.infer<typeof PoolDisk>
 
@@ -224,6 +243,30 @@ export const PoolUnmanaged = z.object({
 })
 export type PoolUnmanaged = z.infer<typeof PoolUnmanaged>
 
+/**
+ * The pool's permanent-error list as `zpool status -jv` reports it (cr5.zv) —
+ * a modelled state, never one field with two meanings. ZFS's `errlist` is an
+ * ARRAY of damaged dataset/snapshot paths when it has permanent errors, a
+ * STRING when it cannot read the list at all, and absent/null when there are
+ * none:
+ *
+ *  - `none`        ZFS listed no errors (the field was absent or null);
+ *  - `files`       the field was an array. `files` may be EMPTY while
+ *                  `errorCount` is still above 0: ZFS keeps the permanent-error
+ *                  count until the damaged files (and any snapshot holding
+ *                  them) are deleted and a scrub has finished — `zpool clear`
+ *                  does not reset it;
+ *  - `unavailable` the field was a string — ZFS could not read the list, and
+ *                  the string is its own reason (under a SUSPENDED pool:
+ *                  "Resource temporarily unavailable").
+ */
+export const PoolErrorList = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('none') }),
+  z.object({ kind: z.literal('files'), files: z.array(z.string()) }),
+  z.object({ kind: z.literal('unavailable'), reason: z.string() }),
+])
+export type PoolErrorList = z.infer<typeof PoolErrorList>
+
 /** Pool summary for list views (GET /v1/pools) */
 export const PoolSummary = z.object({
   /**
@@ -250,6 +293,12 @@ export const PoolSummary = z.object({
   capacity: z.number().min(0).max(100).nullable(),
   /** Dedup ratio as a float (1.0 = no dedup). `null` = unknown (cr4, P-3: the `zpool list -j` pool did not carry the field), never 0. */
   dedupRatio: z.number().nonnegative().nullable(),
+  /**
+   * ZFS's count of permanent data errors, from the SAME parsed `zpool status
+   * -jv` the scanner facts come from (cr5.zv). `null` = unknown: the status
+   * could not be read, or did not report this pool.
+   */
+  errorCount: z.number().int().nonnegative().nullable(),
   /**
    * Whether a scan (scrub/resilver) is currently running. `null` = unknown:
    * `zpool status` could not be read, or did not report this pool (cr3, the
@@ -357,8 +406,13 @@ export const PoolDetail = z.object({
   health: PoolHealthMessage.optional(),
   /** Total error count for the pool */
   errorCount: z.number().int().nonnegative(),
-  /** Error details from zpool status -v (file list or error message) */
-  errorDetail: z.string().optional(),
+  /**
+   * The permanent-error list from the same `zpool status -jv` read (cr5.zv):
+   * no errors listed, the damaged files, or ZFS's own reason it could not list
+   * them. Replaces the old `errorDetail` string, which held the array or the
+   * reason without saying which it was.
+   */
+  errorList: PoolErrorList,
   /** Vdevs grouped by role */
   vdevGroups: z.array(VdevGroup),
   /** Last or current scan status, null if no scan has ever run */
@@ -626,22 +680,26 @@ export function isRemovableVdevRole(role: VdevRole): boolean {
 }
 
 /**
- * Remove a cache, log or spare vdev (POST /v1/pools/:name/vdevs/remove).
- *
- * `vdev` names ONE vdev the pool carries, as `zpool status` shows it: a leaf
- * (a by-id name such as `ata-…_WD-1234`, a by-id partition basename, or a
- * short kernel name such as `sdb3`) or a top-level vdev name (`mirror-1`, for
- * a mirrored log). The daemon resolves the name against the pool's parsed
- * status and answers for what the pool actually carries — the character class
- * here is the same one {@link DiskId} uses and only keeps whitespace and path
- * separators out of the argv; it is not the authority on what exists.
+ * A request that names ONE vdev of a pool (cr5.zv): the one shape every door
+ * that acts on a single vdev shares, never a per-route copy. `vdev` names the
+ * vdev as `zpool status` shows it: a leaf (a by-id name such as
+ * `ata-…_WD-1234`, a by-id partition basename, or a short kernel name such as
+ * `sdb3`) or a top-level vdev name (`mirror-1`, for a mirrored log). The
+ * daemon resolves the name against the pool's parsed status and answers for
+ * what the pool actually carries — the character class here is the same one
+ * {@link DiskId} uses and only keeps whitespace and path separators out of the
+ * argv; it is not the authority on what exists.
  */
-export const RemoveVdevRequest = z.object({
+export const VdevRequest = z.object({
   vdev: z
     .string()
     .min(1)
     .regex(/^[\w.-]+$/, 'Invalid vdev name — a leaf name, a by-id name, or a vdev name such as mirror-1'),
 })
+export type VdevRequest = z.infer<typeof VdevRequest>
+
+/** Remove a cache, log or spare vdev (POST /v1/pools/:name/vdevs/remove) — the same one-vdev request. */
+export const RemoveVdevRequest = VdevRequest
 export type RemoveVdevRequest = z.infer<typeof RemoveVdevRequest>
 
 /**
@@ -690,6 +748,136 @@ export const AttachDiskRequest = z
     }
   })
 export type AttachDiskRequest = z.infer<typeof AttachDiskRequest>
+
+// --- cr5.zv: Clear errors and Online job results ----------------------------
+
+/**
+ * One leaf whose READ/WRITE/CKSUM counters Clear errors resets (cr5.zv). Only
+ * leaves carrying a nonzero counter are listed; `device` is the leaf's own
+ * device path as ZFS reports it (the spelling `zpool` itself uses).
+ */
+export const PoolClearCounter = z.object({
+  device: z.string(),
+  readErrors: z.number().int().nonnegative(),
+  writeErrors: z.number().int().nonnegative(),
+  checksumErrors: z.number().int().nonnegative(),
+})
+export type PoolClearCounter = z.infer<typeof PoolClearCounter>
+
+/**
+ * What `POST /v1/pools/:name/clear`'s job (`zpool.clear`) reports (cr5.zv).
+ *
+ * `zpool clear <pool>` resets the device counters ONLY: it does not remove the
+ * permanent-error list, which ZFS keeps until the damaged files (and any
+ * snapshot holding them) are deleted and a scrub has finished. So
+ * `permanentErrors`/`files` are read BACK after the clear, and a count still
+ * above 0 rides as a job warning (see `warnings`).
+ */
+export const PoolClearResult = z.object({
+  pool: z.string(),
+  /** The pool state the guard read before the clear. */
+  stateBefore: PoolState,
+  /** The pool state ZFS reports after the clear. */
+  stateAfter: PoolState,
+  /** The leaves whose counters the clear reset, as read before it ran. */
+  cleared: z.array(PoolClearCounter),
+  /** ZFS's permanent-error count after the clear (it may be unchanged). */
+  permanentErrors: z.number().int().nonnegative(),
+  /**
+   * The damaged paths ZFS lists after the clear. `null` = the list could not
+   * be read (ZFS gave a reason instead, e.g. while the pool is still
+   * suspended); an empty array is ZFS listing no paths.
+   */
+  files: z.array(z.string()).nullable(),
+  /** Operator sentences for the completed job (`job.result.warnings`, cr5.jw). */
+  warnings: z.array(z.string()).optional(),
+})
+export type PoolClearResult = z.infer<typeof PoolClearResult>
+
+/**
+ * What `POST /v1/pools/:name/vdevs/online`'s job (`zpool.online`) reports
+ * (cr5.zv). The job succeeds only when ZFS reports the leaf ONLINE afterwards,
+ * so `state` is always ONLINE on a success.
+ */
+export const VdevOnlineResult = z.object({
+  pool: z.string(),
+  /** The leaf as the request named it. */
+  vdev: z.string(),
+  /** The leaf's state in the read-back: ONLINE, the one state a success has. */
+  state: z.literal('ONLINE'),
+  /**
+   * A resilver is scanning now, or one finished AFTER the job started. ZFS
+   * resumes/rebuilds a member brought back online, so the operator sees that
+   * the pool is working on it.
+   */
+  resilver: z.boolean(),
+})
+export type VdevOnlineResult = z.infer<typeof VdevOnlineResult>
+
+/**
+ * The three detaches ANAS offers (cr5.zv (b), operator ruling 2026-12-12):
+ *  - `failed-leg`   a mirror leg ZFS reports FAULTED, REMOVED, UNAVAIL or
+ *                   OFFLINE, while the mirror keeps a healthy leg;
+ *  - `keep-spare`   the leaf a hot spare stands in for: the spare becomes a
+ *                   permanent member and leaves the spare list;
+ *  - `return-spare` the hot spare, once the leaf it stands in for is ONLINE
+ *                   again: the spare goes back to the spare list.
+ */
+export const VdevDetachCase = z.enum(['failed-leg', 'keep-spare', 'return-spare'])
+export type VdevDetachCase = z.infer<typeof VdevDetachCase>
+
+/**
+ * Why ANAS refuses a detach (the refusal's `reason`, cr5.zv (b)). Every rule
+ * has one sentence that names the way out.
+ */
+export const VdevDetachRule = z.enum([
+  /** A resilver or a raidz-expansion reflow runs: an ONLINE leaf may not hold a full copy yet. */
+  'busy',
+  /** The name is a vdev (`mirror-0`, `spare-1`), not a disk. */
+  'not-a-disk',
+  /** A spare the pool has not put to work: Remove takes it off. */
+  'standby-spare',
+  /** Not in a mirror or a spare slot: a raidz member, a single-disk vdev, a cache or log device. */
+  'not-in-mirror',
+  /** Part of a `replacing-N`. */
+  'replacing',
+  /** A leg ZFS still reads from (ONLINE, DEGRADED) while another leg is healthy: shrinking a working mirror stays a hand act. */
+  'leg-in-service',
+  /** No other leg is healthy: the leg may hold the last good copy. */
+  'last-good-copy',
+  /** The hot spare, while the leaf it stands in for is not healthy: the spare holds the good copy. */
+  'original-not-healthy',
+  /** The leaf a spare stands in for, while it is ONLINE again: detach the spare instead. */
+  'original-healthy',
+  /** The leaf a spare stands in for, while the spare is not ONLINE. */
+  'spare-not-healthy',
+  /** A `spare-N` that does not hold one leaf and one hot spare. */
+  'unusual-shape',
+])
+export type VdevDetachRule = z.infer<typeof VdevDetachRule>
+
+/**
+ * What `POST /v1/pools/:name/vdevs/detach`'s job (`zpool.detach`) reports
+ * (cr5.zv (b)), read BACK from `zpool status -jv` after the command.
+ */
+export const VdevDetachResult = z.object({
+  pool: z.string(),
+  /** The leaf as the request named it. */
+  vdev: z.string(),
+  outcome: VdevDetachCase,
+  /** The device `zpool detach` was handed, as ZFS reports it. */
+  detached: z.string(),
+  /** The top-level vdev the disks that stayed sit in now (a two-way mirror that lost a leg is a single disk). */
+  now: z.object({
+    name: z.string(),
+    type: VdevType,
+    state: VdevState,
+    disks: z.array(z.object({ device: z.string(), state: VdevState })),
+  }),
+  /** The hot spare of a spare case: back on the spare list, or a member of the vdev for good. */
+  spare: z.object({ device: z.string(), now: z.enum(['available', 'member']) }).optional(),
+})
+export type VdevDetachResult = z.infer<typeof VdevDetachResult>
 
 // --- Story 3.31: full pool expansion — eligibility/verdict read models -------
 

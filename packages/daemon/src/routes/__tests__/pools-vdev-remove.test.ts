@@ -1,4 +1,4 @@
-import type { Job, JobAccepted, VdevGroup, VdevState, VdevType } from '@anas/shared'
+import type { Job, JobAccepted, PoolDisk, VdevGroup, VdevState, VdevType } from '@anas/shared'
 import type { MockExecutor } from '../../executor/mock.js'
 import type { ExecResult } from '../../executor/types.js'
 import type { ParsedPoolStatus } from '../../parsers/zpool-status.js'
@@ -455,7 +455,7 @@ function leaf(name: string, path: string, state: VdevState = 'ONLINE') {
   return { id: name, path: path as `/dev/${string}`, state, readErrors: 0, writeErrors: 0, checksumErrors: 0, slowIos: 0 }
 }
 
-function container(name: string, type: VdevType, disks: ReturnType<typeof leaf>[], state: VdevState = 'ONLINE') {
+function container(name: string, type: VdevType, disks: PoolDisk[], state: VdevState = 'ONLINE') {
   return { name, type, state, readErrors: 0, writeErrors: 0, checksumErrors: 0, disks }
 }
 
@@ -469,7 +469,7 @@ function sixClassStatus(): ParsedPoolStatus {
     { role: 'special', vdevs: [container('special', 'disk', [leaf('sdb5', '/dev/sdb5')])] },
     { role: 'dedup', vdevs: [container('dedup', 'disk', [leaf('sdb6', '/dev/sdb6')])] },
   ]
-  return { name: 'gtvdev', state: 'ONLINE', guid: '1', errorCount: 0, vdevGroups: groups, scan: null }
+  return { name: 'gtvdev', state: 'ONLINE', guid: '1', errorCount: 0, errorList: { kind: 'none' }, vdevGroups: groups, scan: null }
 }
 
 /** The same pool after a mirrored log has been added by CLI. */
@@ -567,7 +567,7 @@ function splitSsdStatus(): ParsedPoolStatus {
     { role: 'log', vdevs: [container('logs', 'disk', [leaf(SSD, SSD_PART(1))])] },
     { role: 'cache', vdevs: [container('cache', 'disk', [leaf(SSD, SSD_PART(2))])] },
   ]
-  return { name: 'tank', state: 'ONLINE', guid: '1', errorCount: 0, vdevGroups: groups, scan: null }
+  return { name: 'tank', state: 'ONLINE', guid: '1', errorCount: 0, errorList: { kind: 'none' }, vdevGroups: groups, scan: null }
 }
 
 describe('remove-vdev: a token that names two leaves of one disk is refused', () => {
@@ -614,18 +614,20 @@ const SPARE_IN_USE = 'ata-SPARE_0001'
 
 function inUseSpareStatus(): ParsedPoolStatus {
   const spareLeaf = () => leaf(SPARE_IN_USE, `/dev/disk/by-id/${SPARE_IN_USE}-part1`, 'INUSE')
+  // cr5.zv (b): the parser marks the hot spare inside `spare-N` (ZFS's class
+  // `spare`); the copy in the spares section carries no slot.
   const groups: VdevGroup[] = [
     {
       role: 'data',
       vdevs: [container('mirror-0', 'mirror', [
         leaf('ata-DATA_0001', '/dev/disk/by-id/ata-DATA_0001-part1'),
-        leaf('ata-DATA_0002', '/dev/disk/by-id/ata-DATA_0002-part1', 'REMOVED'),
-        spareLeaf(),
+        { ...leaf('ata-DATA_0002', '/dev/disk/by-id/ata-DATA_0002-part1', 'REMOVED'), slot: { vdev: 'spare-1', type: 'spare', hotSpare: false } },
+        { ...spareLeaf(), slot: { vdev: 'spare-1', type: 'spare', hotSpare: true } },
       ], 'DEGRADED')],
     },
     { role: 'spare', vdevs: [container('spares', 'spare', [spareLeaf()], 'INUSE')] },
   ]
-  return { name: 'tank', state: 'DEGRADED', guid: '1', errorCount: 0, vdevGroups: groups, scan: null }
+  return { name: 'tank', state: 'DEGRADED', guid: '1', errorCount: 0, errorList: { kind: 'none' }, vdevGroups: groups, scan: null }
 }
 
 describe('remove-vdev: an in-use spare gets its own sentence', () => {

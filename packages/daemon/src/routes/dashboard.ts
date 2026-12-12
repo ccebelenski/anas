@@ -374,6 +374,9 @@ export async function dashboardRoutes(
         size: pool.size,
         allocated: pool.allocated,
         free: pool.free,
+        // cr5.zv: the permanent-error count from the SAME parsed status the
+        // scan facts come from; unknown when it did not report this pool.
+        errorCount: s ? s.errorCount : null,
         // Unknown when status did not report this pool (cr3) — never idle.
         scanRunning: s ? s.scan?.state === 'SCANNING' : null,
         ...(unmanaged && { unmanaged }),
@@ -1010,6 +1013,21 @@ function buildWarnings(
         level: 'critical',
         category: 'scrub',
         message: `Pool '${pool.name}' last scan found ${errs} error${errs === 1 ? '' : 's'}`,
+        ref: pool.name,
+      })
+    }
+    // cr5.zv: permanent data errors ZFS has not forgotten. A DIFFERENT fact
+    // from the scan card above: the scan card is the last pass's error count,
+    // while `errorCount`/the file list stays until the damaged files, and any
+    // snapshot holding them, are deleted and a scrub has finished — Clear
+    // errors does not reset it. category `pool`: it is a fact about the pool,
+    // and the panel already carries a glyph for it. A count nobody read
+    // (null) raises nothing.
+    if (pool.errorCount !== null && pool.errorCount > 0) {
+      warnings.push({
+        level: 'critical',
+        category: 'pool',
+        message: `Pool '${pool.name}' has ${pool.errorCount} permanent data error${pool.errorCount === 1 ? '' : 's'}. Open the pool in ZFS Pools to see the damaged files.`,
         ref: pool.name,
       })
     }

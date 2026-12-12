@@ -266,7 +266,7 @@ export function unmanagedPoolName(name: string): PoolUnmanaged | null {
  * pool whose `properties` bag is absent entirely reads all six as unknown
  * instead of throwing on the first lookup (the R2 probe's NOFIELD_ALL shape).
  */
-export function parseZpoolList(json: string | ZpoolListOutput): Omit<PoolSummary, 'scanRunning' | 'scanFunction' | 'trimSupported' | 'upgradeAvailable' | 'health' | 'pveStorages'>[] {
+export function parseZpoolList(json: string | ZpoolListOutput): Omit<PoolSummary, 'errorCount' | 'scanRunning' | 'scanFunction' | 'trimSupported' | 'upgradeAvailable' | 'health' | 'pveStorages'>[] {
   // cr3: zpool's no-pools sentence (not JSON) is the honest empty — callers
   // ask zpoolListUnreadable first, which refuses a document with no `pools`.
   if (typeof json === 'string' && zpoolJsonShape(json) === 'other' && zpoolSaysNoPools({ stdout: json, stderr: '' }))

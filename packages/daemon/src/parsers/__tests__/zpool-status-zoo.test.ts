@@ -49,7 +49,8 @@ interface PoolExpected {
   scan?: string
   health?: boolean
   errorCount?: number
-  errorDetail?: boolean
+  /** The `errlist` state the capture carries (cr5.zv); absent pins `none`. */
+  errorList?: 'none' | 'files' | 'unavailable'
 }
 
 const STATUS_ZOO: Record<string, readonly PoolExpected[]> = {
@@ -208,15 +209,52 @@ const STATUS_ZOO: Record<string, readonly PoolExpected[]> = {
   // A real SUSPENDED pool under ZFS 2.4.4 and the daemon's `-jv` argv (the two
   // files below are the March 2.4 captures this one re-takes). One dm-error
   // leaf, FAULTED under a CANT_OPEN root; the ZFS-8000-HC health block; five
-  // errors. `errorDetail` is true because `-jv` emits an `errlist` — on a
-  // suspended pool it is not a list but the errno string libzfs got back.
+  // errors. The `errlist` is `unavailable` (cr5.zv) because `-jv` emits it as
+  // the errno STRING libzfs got back, not a list.
   'zpool-status-suspended-2.4.4.json': [{
     name: 'gtvdev',
     state: 'SUSPENDED',
     errorCount: 5,
     health: true,
-    errorDetail: true,
+    errorList: 'unavailable',
     roles: [['data', 1, 1]],
+  }],
+  // cr5.zv: a real ONLINE pool with PERMANENT errors (ZFS-8000-8A). `errlist`
+  // is an ARRAY of damaged dataset/snapshot paths here, not the errno string a
+  // suspended pool gives — the two shapes that broke the old `errorDetail:
+  // string` typing. The single data disk carries 642 checksum errors.
+  'zpool-status-permanent-errors.json': [{
+    name: 'zt2',
+    state: 'ONLINE',
+    errorCount: 297,
+    health: true,
+    errorList: 'files',
+    scan: 'SCRUB/FINISHED',
+    roles: [['data', 1, 1]],
+  }],
+  // cr5.zv: checksum errors ZFS repaired from the other mirror leg — the pool
+  // stays ONLINE (ZFS-8000-9P), the leaf keeps 392 checksum errors, and
+  // `error_count` is 0 with no `errlist`: repaired errors are NOT permanent.
+  'zpool-status-checksum-errors.json': [{
+    name: 'zt1',
+    state: 'ONLINE',
+    errorCount: 0,
+    health: true,
+    errorList: 'none',
+    scan: 'SCRUB/FINISHED',
+    roles: [['data', 1, 2]],
+  }],
+  // cr5.zv: a FAULTED mirror leg (aux EXTERNAL) under a DEGRADED pool — the
+  // shape Clear errors brings back (Online leaves it FAULTED). No errors
+  // listed: faulted state is not a permanent-error count.
+  'zpool-status-faulted-external.json': [{
+    name: 'zt1',
+    state: 'DEGRADED',
+    errorCount: 0,
+    health: true,
+    errorList: 'none',
+    scan: 'SCRUB/FINISHED',
+    roles: [['data', 1, 2]],
   }],
   'zpool-status-suspended.json': [{
     name: 'testpool',
@@ -231,7 +269,7 @@ const STATUS_ZOO: Record<string, readonly PoolExpected[]> = {
     state: 'SUSPENDED',
     errorCount: 4,
     health: true,
-    errorDetail: true,
+    errorList: 'unavailable',
     scan: 'RESILVER/FINISHED',
     roles: [['data', 1, 2]],
   }],
@@ -239,6 +277,145 @@ const STATUS_ZOO: Record<string, readonly PoolExpected[]> = {
     name: 'testpool',
     state: 'ONLINE',
     errorCount: 0,
+    roles: [['data', 1, 2], ['spare', 1, 1]],
+  }],
+  // cr5.zv (b) Detach ground truth (zfs-2.4.4, 2026-12-12, t/zcap g1-g3):
+  // a spare-N in a mirror and in a raidz (its leaves listed in the parent's
+  // disks, the hot spare ALSO in the spares section), the pool after each
+  // detach, a three-way mirror, a resilver and a replacing-N caught running,
+  // a paused scrub.
+  'zpool-status-mirror-detached-to-disk-2.4.4.json': [{
+    name: 'zt5',
+    state: 'ONLINE',
+    errorCount: 0,
+    errorList: 'none',
+    scan: 'SCRUB/FINISHED',
+    roles: [['data', 1, 1]],
+  }],
+  'zpool-status-mirror-offline-2.4.4.json': [{
+    name: 'zt5',
+    state: 'DEGRADED',
+    errorCount: 0,
+    health: true,
+    errorList: 'none',
+    scan: 'SCRUB/FINISHED',
+    roles: [['data', 1, 2]],
+  }],
+  'zpool-status-mirror3-detached-2.4.4.json': [{
+    name: 'zt3',
+    state: 'ONLINE',
+    errorCount: 0,
+    errorList: 'none',
+    roles: [['data', 1, 2]],
+  }],
+  'zpool-status-mirror3-offline-2.4.4.json': [{
+    name: 'zt3',
+    state: 'DEGRADED',
+    errorCount: 0,
+    health: true,
+    errorList: 'none',
+    roles: [['data', 1, 3]],
+  }],
+  'zpool-status-raidz-spare-inuse-2.4.4.json': [{
+    name: 'zt6',
+    state: 'DEGRADED',
+    errorCount: 0,
+    health: true,
+    errorList: 'none',
+    scan: 'RESILVER/FINISHED',
+    roles: [['data', 1, 4], ['spare', 1, 1]],
+  }],
+  'zpool-status-raidz-spare-inuse-online-2.4.4.json': [{
+    name: 'zt6',
+    state: 'ONLINE',
+    errorCount: 0,
+    errorList: 'none',
+    scan: 'RESILVER/FINISHED',
+    roles: [['data', 1, 4], ['spare', 1, 1]],
+  }],
+  'zpool-status-raidz-spare-kept-2.4.4.json': [{
+    name: 'zt6',
+    state: 'ONLINE',
+    errorCount: 0,
+    errorList: 'none',
+    scan: 'RESILVER/FINISHED',
+    roles: [['data', 1, 3]],
+  }],
+  'zpool-status-raidz-spare-returned-2.4.4.json': [{
+    name: 'zt6',
+    state: 'ONLINE',
+    errorCount: 0,
+    errorList: 'none',
+    scan: 'RESILVER/FINISHED',
+    roles: [['data', 1, 3], ['spare', 1, 1]],
+  }],
+  'zpool-status-replacing-2.4.4.json': [{
+    name: 'zt4',
+    state: 'ONLINE',
+    errorCount: 0,
+    health: true,
+    errorList: 'none',
+    scan: 'RESILVER/SCANNING',
+    roles: [['data', 1, 3]],
+  }],
+  'zpool-status-resilver-attach-2.4.4.json': [{
+    name: 'zt4',
+    state: 'DEGRADED',
+    errorCount: 0,
+    health: true,
+    errorList: 'none',
+    scan: 'RESILVER/SCANNING',
+    roles: [['data', 1, 3]],
+  }],
+  'zpool-status-scrub-paused-2.4.4.json': [{
+    name: 'zt5',
+    state: 'DEGRADED',
+    errorCount: 0,
+    health: true,
+    errorList: 'none',
+    scan: 'SCRUB/SCANNING',
+    roles: [['data', 1, 3]],
+  }],
+  'zpool-status-spare-inuse-faulted-2.4.4.json': [{
+    name: 'zt1',
+    state: 'DEGRADED',
+    errorCount: 0,
+    health: true,
+    errorList: 'none',
+    scan: 'RESILVER/FINISHED',
+    roles: [['data', 1, 3], ['spare', 1, 1]],
+  }],
+  'zpool-status-spare-inuse-offline-2.4.4.json': [{
+    name: 'zt2',
+    state: 'DEGRADED',
+    errorCount: 0,
+    health: true,
+    errorList: 'none',
+    scan: 'RESILVER/FINISHED',
+    roles: [['data', 1, 3], ['spare', 1, 1]],
+  }],
+  'zpool-status-spare-inuse-online-2.4.4.json': [{
+    name: 'zt2',
+    state: 'ONLINE',
+    errorCount: 0,
+    errorList: 'none',
+    scan: 'RESILVER/FINISHED',
+    roles: [['data', 1, 3], ['spare', 1, 1]],
+  }],
+  'zpool-status-spare-kept-2.4.4.json': [{
+    name: 'zt1',
+    state: 'ONLINE',
+    errorCount: 0,
+    errorList: 'none',
+    scan: 'RESILVER/FINISHED',
+    roles: [['data', 1, 2]],
+  }],
+  'zpool-status-spare-returned-2.4.4.json': [{
+    name: 'zt2',
+    state: 'ONLINE',
+    errorCount: 0,
+    errorList: 'none',
+    scan: 'RESILVER/FINISHED',
     roles: [['data', 1, 2], ['spare', 1, 1]],
   }],
 }
@@ -283,7 +460,7 @@ describe('zpool-status zoo — every fixture, one stable shape', () => {
       for (const [i, exp] of expected.entries()) {
         const pool = poolsOf()[i]
 
-        it(`${exp.name}: state, error count, health${exp.errorDetail ? ' + error detail' : ''}`, () => {
+        it(`${exp.name}: state, error count, health${exp.errorList && exp.errorList !== 'none' ? ` + errlist ${exp.errorList}` : ''}`, () => {
           assert.equal(pool.state, exp.state)
           assert.equal(pool.errorCount, exp.errorCount ?? 0)
           // CROSS-FIXTURE FACT the zoo exposes: the older fixtures carry the
@@ -296,7 +473,7 @@ describe('zpool-status zoo — every fixture, one stable shape', () => {
           // never as type.
           assert.ok(pool.guid != null && String(pool.guid).length > 0, 'no pool guid')
           assert.equal(!!pool.health, exp.health ?? false)
-          assert.equal(!!pool.errorDetail, exp.errorDetail ?? false)
+          assert.equal(pool.errorList.kind, exp.errorList ?? 'none')
         })
 
         it(`${exp.name}: vdevGroups roles in the fixed order, vdev/leaf counts as pinned`, () => {

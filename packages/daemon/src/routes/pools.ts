@@ -1,6 +1,6 @@
-import type { Disk, ExpansionTarget, PoolDetail, PoolExpansionReport, PoolSummary, PveOwnership, VdevRole, VdevSpec } from '@anas/shared'
+import type { Disk, ExpansionTarget, PoolClearResult, PoolDetail, PoolExpansionReport, PoolSummary, PveOwnership, VdevOnlineResult, VdevRole, VdevSpec } from '@anas/shared'
 import type { FastifyInstance } from 'fastify'
-import type { CommandExecutor } from '../executor/types.js'
+import type { CommandExecutor, ExecResult } from '../executor/types.js'
 import type { LockClaim, LockMode } from '../jobs/locks.js'
 import type { JobQueue } from '../jobs/queue.js'
 import type { PoolMount } from '../parsers/zfs-list.js'
@@ -10,8 +10,11 @@ import type { Advisory, Gate, GuardReads, GuardSpec, ObjectView, Refusal } from 
 import type { IscsiPaths } from '../services/iscsi.js'
 import type { PoolReferenceStores } from '../services/pool-references.js'
 import type { PveFootprint } from '../services/pve-footprint.js'
+import type { PoolClearPlan } from '../services/zfs-pool-clear.js'
+import type { DetachLookup } from '../services/zfs-vdev-detach.js'
+import type { ResolvedLeaf } from '../services/zfs-vdev-leaf.js'
 import type { ResolvedVdev } from '../services/zfs-vdev-remove.js'
-import { AddVdevRequest, AttachDiskRequest, CreatePoolRequest, DestroyPoolQuery, ExportPoolRequest, ImportPoolRequest, isComposableDisk, isRemovableVdevRole, PoolMountpointRequest, PoolName, pveStoragePath, RemoveVdevRequest, ScrubRequest, TrimPoolRequest, UpdatePoolPropertiesRequest } from '@anas/shared'
+import { AddVdevRequest, AttachDiskRequest, CreatePoolRequest, DestroyPoolQuery, ExportPoolRequest, ImportPoolRequest, isComposableDisk, isRemovableVdevRole, PoolMountpointRequest, PoolName, pveStoragePath, RemoveVdevRequest, ScrubRequest, TrimPoolRequest, UpdatePoolPropertiesRequest, VdevRequest } from '@anas/shared'
 import { CommandTimeoutError } from '../executor/deadline.js'
 import { parseByIdToKernel, parseByIdToKernelFull, parseDiskByIdListing, wholeDiskKernel } from '../parsers/disk-by-id.js'
 import { parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
@@ -36,7 +39,10 @@ import { poolReferenceKey, poolReferenceWarning, poolUnreadableWarning, readPool
 import { loadPveFootprint, systemPoolRefusalFrom } from '../services/pve-footprint.js'
 import { buildCapability, buildExpansionTargets, busyDetail, detectLocalZfsVersion, RAIDZ_EXPANSION_FEATURE, raidzDegradedDetail, raidzParity } from '../services/zfs-expansion.js'
 import { bootImportAfterImport, syncZfsImportUnit } from '../services/zfs-import-unit.js'
+import { clearFailedMessage, clearReadBackMessage, clearStillListsMessage, planPoolClear } from '../services/zfs-pool-clear.js'
+import { detachFailedMessage, detachReadBack, detachReadBackMessage, detachScope, planDetach } from '../services/zfs-vdev-detach.js'
 import { isVdevRefusal, resolveLeafDevice, unknownVdevMessage } from '../services/zfs-vdev-leaf.js'
+import { onlineFailedMessage, onlineLeafRefusal, onlineLeafUnknownMessage, onlineReadBackMessage, onlineStillNotMessage, resilverAfterOnline } from '../services/zfs-vdev-online.js'
 import { NON_REMOVABLE_VDEV_MESSAGE, resolveVdev, stillPresentMessage, unreadablePoolMessage, vdevStillPresent } from '../services/zfs-vdev-remove.js'
 import { collectDiskInventory, collectDisks, inventoryUnreadableFor, resolveLeafKernel } from './disks.js'
 import { requireIdentity } from './identity.js'
@@ -79,6 +85,7 @@ export const POOL_UPGRADE_PRESENTATION_ONLY: Record<string, string> = {}
 export const POOL_MOUNTPOINT_PRESENTATION_ONLY: Record<string, string> = {}
 export const POOL_CREATE_PRESENTATION_ONLY: Record<string, string> = {}
 export const POOL_IMPORT_PRESENTATION_ONLY: Record<string, string> = {}
+export const POOL_DETACH_PRESENTATION_ONLY: Record<string, string> = {}
 
 /** A destroyed pool's vdev leaf, resolved for disk hygiene (story 3.14). */
 interface PoolLeaf {
@@ -1290,6 +1297,40 @@ export async function poolRoutes(
   }
 
   /**
+   * A `zpool status -jv` answer for ONE pool: the parsed pool, or why it is
+   * not there (a non-zero exit, or an answer without the pool). The one rule
+   * for every door that reads one pool's status, the guard lookups and the
+   * jobs' read-backs alike (cr5.zv (b)).
+   */
+  function poolStatusOf(result: ExecResult, poolName: string): { status: ParsedPoolStatus } | { why: string } {
+    const status = result.exitCode === 0 ? parseZpoolStatusPool(result.stdout, poolName) : null
+    if (status)
+      return { status }
+    return { why: result.exitCode === 0 ? 'zpool status no longer reports the pool' : result.stderr.trim() || `zpool status exited with code ${result.exitCode}` }
+  }
+
+  /** A job's read-back of one pool's status after its command ({@link poolStatusOf}). */
+  async function statusNow(poolName: string): Promise<{ status: ParsedPoolStatus } | { why: string }> {
+    return poolStatusOf(await executor.exec(ZPOOL, ['status', '-jv']), poolName)
+  }
+
+  /**
+   * The guard's `zpool status -jv` read of one pool for a vdev lookup
+   * (cr.36r): the parsed pool and the raw answer (the busy state reads it),
+   * or the 409 `unreadable` every lookup answers. A truly absent pool was
+   * already 404'd by the object view (the `zpool list` read), so a status
+   * that fails here is never "not found": it fails CLOSED, and `refusing`
+   * ends the sentence for the verb.
+   */
+  async function guardStatus(reads: GuardReads, poolName: string, refusing: string): Promise<{ status: ParsedPoolStatus, stdout: string } | { refusal: Refusal }> {
+    const result = await poolReads.status(reads)
+    const read = poolStatusOf(result, poolName)
+    if ('why' in read)
+      return { refusal: { status: 409, code: 'CONFLICT', reason: 'unreadable', message: `pool ${poolName}'s status could not be read (${read.why}); ${refusing}` } }
+    return { status: read.status, stdout: result.stdout }
+  }
+
+  /**
    * The existing leaf a mirror-attach or replace names, resolved against the
    * pool's own `zpool status` (story vdevs.1 fix batch) — and, for an attach,
    * the BUSY gate first (3.31: never a second resilver-inducing op mid
@@ -1299,23 +1340,15 @@ export async function poolRoutes(
    * request-time path). An unread status fails CLOSED (vdevs.2).
    */
   async function lookupLeaf(reads: GuardReads, poolName: string, existingDiskId: string, replace: boolean): Promise<{ path: string } | { refusal: Refusal }> {
-    const statusResult = await poolReads.status(reads)
-    if (!replace && statusResult.exitCode === 0) {
-      const busy = parsePoolBusyState(statusResult.stdout, poolName)
+    const read = await guardStatus(reads, poolName, `refusing to ${replace ? 'replace' : 'attach to'} a device it cannot identify`)
+    if ('refusal' in read)
+      return read
+    if (!replace) {
+      const busy = parsePoolBusyState(read.stdout, poolName)
       if (busy.busy)
         return { refusal: { status: 409, code: 'CONFLICT', reason: 'busy', message: busyDetail(busy, poolName) } }
     }
-    const leafStatus = statusResult.exitCode === 0
-      ? parseZpoolStatusPool(statusResult.stdout, poolName)
-      : null
-    if (!leafStatus) {
-      const detail = statusResult.exitCode === 0
-        ? `zpool status no longer reports the pool`
-        : statusResult.stderr.trim() || `zpool status exited with code ${statusResult.exitCode}`
-      const verb = replace ? 'replace' : 'attach to'
-      return { refusal: { status: 409, code: 'CONFLICT', reason: 'unreadable', message: `pool ${poolName}'s status could not be read (${detail}); refusing to ${verb} a device it cannot identify` } }
-    }
-    const leaf = resolveLeafDevice(leafStatus, existingDiskId)
+    const leaf = resolveLeafDevice(read.status, existingDiskId)
     if (!leaf)
       return { refusal: { status: 400, code: 'VALIDATION_ERROR', message: unknownVdevMessage(poolName, existingDiskId) } }
     if (isVdevRefusal(leaf))
@@ -1331,22 +1364,10 @@ export async function poolRoutes(
    * NOW, never the request-time one).
    */
   async function lookupRemoval(reads: GuardReads, poolName: string, requested: string): Promise<{ resolved: ResolvedVdev } | { refusal: Refusal }> {
-    const statusResult = await poolReads.status(reads)
-    const status = statusResult.exitCode === 0
-      ? parseZpoolStatusPool(statusResult.stdout, poolName)
-      : null
-    // cr.36r: a status that FAILS is not "pool not found" — a truly-absent
-    // pool is 404'd by the object view (the `zpool list` read) before this
-    // lookup ever runs. Reaching here means the pool is in `zpool list` but
-    // its own status could not be read: fail CLOSED with a 409, exactly as
-    // lookupLeaf answers (vdevs.2), never a 404 that reads like a typo.
-    if (!status) {
-      const detail = statusResult.exitCode === 0
-        ? 'zpool status no longer reports the pool'
-        : statusResult.stderr.trim() || `zpool status exited with code ${statusResult.exitCode}`
-      return { refusal: { status: 409, code: 'CONFLICT', reason: 'unreadable', message: `pool ${poolName}'s status could not be read (${detail}); refusing to remove a vdev it cannot identify` } }
-    }
-    const lookup = resolveVdev(status, requested)
+    const read = await guardStatus(reads, poolName, 'refusing to remove a vdev it cannot identify')
+    if ('refusal' in read)
+      return read
+    const lookup = resolveVdev(read.status, requested)
     if (!lookup)
       return { refusal: { status: 400, code: 'VALIDATION_ERROR', message: unknownVdevMessage(poolName, requested) } }
     // A name the pool carries but must not act on: it fits more than one leaf
@@ -1359,6 +1380,48 @@ export async function poolRoutes(
   }
 
   /**
+   * What Clear errors is about to reset, read from the guard's own
+   * `zpool status -jv` (cr5.zv): the pool state, the permanent-error count and
+   * list, and every leaf carrying a nonzero counter. A status that cannot be
+   * read fails CLOSED with the same 409 the vdev lookups answer — a clear
+   * whose counters and file list cannot be journalled is not run blind.
+   */
+  async function lookupClearPlan(reads: GuardReads, poolName: string): Promise<{ plan: PoolClearPlan } | { refusal: Refusal }> {
+    const read = await guardStatus(reads, poolName, 'refusing to clear errors it cannot list')
+    return 'refusal' in read ? read : { plan: planPoolClear(read.status) }
+  }
+
+  /**
+   * The leaf Online names, resolved against the pool's own `zpool status` by
+   * the owner the Replace door uses ({@link resolveLeafDevice}, cr5.zv) —
+   * shaped like {@link lookupLeaf}, WITHOUT the busy gate: bringing a member
+   * back is not a second resilver-inducing op the operator can postpone. The
+   * resolution carries the leaf's state, which the gate refuses by. A status
+   * that cannot be read fails CLOSED, as every vdev lookup does.
+   */
+  async function lookupOnlineLeaf(reads: GuardReads, poolName: string, requested: string): Promise<{ leaf: ResolvedLeaf } | { refusal: Refusal }> {
+    const read = await guardStatus(reads, poolName, 'refusing to online a device it cannot identify')
+    if ('refusal' in read)
+      return read
+    const leaf = resolveLeafDevice(read.status, requested)
+    if (!leaf)
+      return { refusal: { status: 400, code: 'VALIDATION_ERROR', message: unknownVdevMessage(poolName, requested) } }
+    if (isVdevRefusal(leaf))
+      return { refusal: { status: 400, code: 'VALIDATION_ERROR', message: leaf.message } }
+    return { leaf }
+  }
+
+  /**
+   * The detach Detach names, decided by its owner ({@link planDetach},
+   * cr5.zv (b)) from the guard's own status read: the gate, the confirm text,
+   * the bound scope and the job body all ask this one answer.
+   */
+  async function lookupDetach(reads: GuardReads, poolName: string, requested: string): Promise<DetachLookup> {
+    const read = await guardStatus(reads, poolName, 'refusing to detach a device it cannot identify')
+    return 'refusal' in read ? read : planDetach(read.status, parsePoolBusyState(read.stdout, poolName), requested)
+  }
+
+  /**
    * The RAIDZ-EXPANSION gates (story 3.31) as one gate, in their order: the
    * target is an existing raidz DATA vdev, the module is OpenZFS ≥ 2.3.0,
    * `feature@raidz_expansion` is enabled, and no resilver or reflow runs.
@@ -1366,22 +1429,14 @@ export async function poolRoutes(
   function raidzExpandGate(targetVdev: string): Gate<PoolObject> {
     return async (pool, reads) => {
       const poolName = pool.name
-      const [statusResult, getResult, version] = await Promise.all([
-        poolReads.status(reads),
+      const [read, getResult, version] = await Promise.all([
+        guardStatus(reads, poolName, 'refusing to expand a vdev it cannot identify'),
         poolReads.getAll(reads),
         poolReads.zfsVersion(reads),
       ])
-      const status = statusResult.exitCode === 0 ? parseZpoolStatusPool(statusResult.stdout, poolName) : null
-      // cr.36r: a status that FAILS is not "pool not found" — the object
-      // view already 404'd a truly-absent pool. Here the pool IS in `zpool
-      // list` but its status could not be read: a 409 CONFLICT, as
-      // lookupLeaf answers, never a 404 that invites a retry of the name.
-      if (!status) {
-        const detail = statusResult.exitCode === 0
-          ? 'zpool status no longer reports the pool'
-          : statusResult.stderr.trim() || `zpool status exited with code ${statusResult.exitCode}`
-        return { status: 409, code: 'CONFLICT', reason: 'unreadable', message: `pool ${poolName}'s status could not be read (${detail}); refusing to expand a vdev it cannot identify` }
-      }
+      if ('refusal' in read)
+        return read.refusal
+      const status = read.status
 
       // The target must be an existing raidz DATA vdev.
       const dataGroup = status.vdevGroups.find(g => g.role === 'data')
@@ -1400,7 +1455,7 @@ export async function poolRoutes(
       if (!capability.featureEnabled)
         return { status: 409, code: 'CONFLICT', reason: 'flag', message: `Pool '${poolName}' has feature@raidz_expansion ${capability.featureState}. Enable it first with: zpool upgrade ${poolName}` }
       // GATE 2 (busy): no new expansion while a resilver/reflow runs.
-      const busy = parsePoolBusyState(statusResult.stdout, poolName)
+      const busy = parsePoolBusyState(read.stdout, poolName)
       if (busy.busy)
         return { status: 409, code: 'CONFLICT', reason: 'busy', message: busyDetail(busy, poolName) }
       // GATE 3 (degraded, cr3 review POOLS-DISKS-M6): the read model refuses a
@@ -1575,11 +1630,15 @@ export async function poolRoutes(
     mode?: LockMode
     /** Fixed claims, or claims read from the door's own reads (the new device's disk key, cr.57). */
     locks?: LockClaim[] | ((reads: GuardReads) => Promise<LockClaim[]>)
+    /** What the confirm binds beside the guid, read from the object at both doors (cr5.zv (b)), with how its keys read. */
+    scope?: { read: (object: PoolObject & X) => Record<string, string>, labels: Record<string, string> }
   }): GuardSpec<PoolObject & X> {
     const extra = opts.locks
+    const view = poolObjectView(poolName, opts.noun, opts.extend)
+    const scope = opts.scope
     return {
       operation: opts.operation,
-      object: poolObjectView(poolName, opts.noun, opts.extend),
+      object: scope ? { ...view, scope: async object => scope.read(object), scopeLabels: scope.labels } : view,
       gates: opts.gates ?? [],
       locks: async (pool, bound, reads) => [
         ...poolClaims(pool.name, bound.id.guid, opts.mode ?? 'exclusive'),
@@ -1856,6 +1915,10 @@ export async function poolRoutes(
       return {
         ...pool,
         state: status?.state ?? pool.state,
+        // cr5.zv: the permanent-error count, from the SAME parsed status the
+        // scan facts come from. Unknown when status could not be read or did
+        // not report the pool — never 0 from a read nobody made.
+        errorCount: status?.errorCount ?? null,
         // Unknown when status could not be read or did not report the pool.
         scanRunning: status ? scanning : null,
         // scanFunction is meaningful only while a scan is actually running — the
@@ -1964,7 +2027,7 @@ export async function poolRoutes(
       dedupRatio: listPool.dedupRatio,
       ...(status.health && { health: status.health }),
       errorCount: status.errorCount,
-      ...(status.errorDetail && { errorDetail: status.errorDetail }),
+      errorList: status.errorList,
       vdevGroups: status.vdevGroups,
       scan: status.scan,
       properties,
@@ -2068,6 +2131,276 @@ export async function poolRoutes(
           throw new Error(result.stderr.trim() || `zpool trim exited with code ${result.exitCode}`)
         }
         return null
+      }),
+      { locks: pre.locks },
+    )
+
+    reply.code(202)
+    return { job }
+  })
+
+  // Clear a pool's error counters (cr5.zv) — `zpool clear <pool>`. It resets
+  // every leaf's READ/WRITE/CKSUM counters; it does NOT remove the
+  // permanent-error list (ZFS keeps it until the damaged files, and any
+  // snapshot holding them, are deleted and a scrub has finished), and the job
+  // says so when a count survives. The operator ruled it works on EVERY pool:
+  // it changes no topology, so it carries none of the topology gates
+  // (RESHAPE_GATES / ATTACH_FAMILY_GATES). It still runs the house guard —
+  // the pool exists, the job re-reads the SAME pool (guid), and the guid key
+  // is held EXCLUSIVE: a clear can bring a FAULTED leg back with a resilver,
+  // so it serialises with the structural verbs that touch the pool's shape.
+  server.post<{ Params: { name: string } }>('/pools/:name/clear', async (request, reply) => {
+    const nameParsed = PoolName.safeParse(request.params.name)
+    if (!nameParsed.success) {
+      reply.code(400)
+      return { error: { code: 'VALIDATION_ERROR', message: `Invalid pool name: ${nameParsed.error.issues[0]?.message}` } }
+    }
+    const poolName = nameParsed.data
+
+    const identity = requireIdentity(request, reply)
+    if (!identity)
+      return
+
+    const spec = poolVerbSpec(poolName, {
+      operation: 'zpool.clear',
+      noun: 'a clear',
+      extend: async reads => ({ clear: await lookupClearPlan(reads, poolName) }),
+      gates: [async pool => 'refusal' in pool.clear ? pool.clear.refusal : null],
+    })
+    const pre = await guardCheck(spec)
+    if ('refusal' in pre)
+      return sendRefusal(reply, pre.refusal)
+
+    const job = jobQueue.submit(
+      'zpool.clear',
+      { ...identity, params: { pool: poolName } },
+      guarded(spec, pre, async (pool) => {
+        // The plan is the job door's OWN re-read (cr.36): the counters and the
+        // file list journalled below are what ZFS reports now, never the
+        // route's snapshot.
+        const plan = 'refusal' in pool.clear ? refused(pool.clear.refusal) : pool.clear.plan
+
+        // (b) ONE journal entry — journald is the audit log; no file of ours.
+        // It carries the pool, the counters about to be reset and the FULL
+        // damaged-file list (or the reason ZFS could not list it), so the
+        // record survives whatever ZFS reports after the clear.
+        server.log.info(
+          {
+            event: 'zpool.clear',
+            pool: poolName,
+            state: plan.state,
+            errorCount: plan.errorCount,
+            cleared: plan.counters,
+            ...(plan.errorList.kind === 'files' ? { files: plan.errorList.files } : {}),
+            ...(plan.errorList.kind === 'unavailable' ? { filesUnavailable: plan.errorList.reason } : {}),
+          },
+          `zpool clear ${poolName}: resetting ${plan.counters.length} device counter${plan.counters.length === 1 ? '' : 's'}; ${plan.errorCount} permanent error${plan.errorCount === 1 ? '' : 's'} listed`,
+        )
+
+        // (c) `zpool clear` under the executor's `zpool clear` budget (a
+        // suspended pool must not hold the job for ever).
+        const result = await executor.exec(ZPOOL, ['clear', '--', poolName])
+        if (result.exitCode !== 0) {
+          throw new Error(clearFailedMessage(
+            poolName,
+            plan.state,
+            result.stderr.trim() || `zpool clear exited with code ${result.exitCode}`,
+          ))
+        }
+
+        // (e) Read the status BACK: the counters and the file list the result
+        // reports are ZFS's answer after the clear, never the exit code's
+        // promise. A read that fails is a failure that says the clear ran.
+        const after = await statusNow(poolName)
+        if ('why' in after)
+          throw new Error(clearReadBackMessage(poolName, after.why))
+        const afterStatus = after.status
+
+        // (f)+(g) The result, then a job WARNING when permanent errors survive
+        // (cr5.jw: a completed job's operator sentences ride `warnings`).
+        const clearResult: PoolClearResult = {
+          pool: poolName,
+          stateBefore: plan.state,
+          stateAfter: afterStatus.state,
+          cleared: plan.counters,
+          permanentErrors: afterStatus.errorCount,
+          // 'none' is an EMPTY list (ZFS lists no damaged files); only an
+          // unreadable errlist is null — "could not read" never stands in for
+          // "none" (states, not strings / result code, not None).
+          files: afterStatus.errorList.kind === 'unavailable'
+            ? null
+            : afterStatus.errorList.kind === 'files' ? afterStatus.errorList.files : [],
+        }
+        if (afterStatus.errorCount > 0)
+          clearResult.warnings = [clearStillListsMessage(poolName, afterStatus.errorCount)]
+        return clearResult
+      }),
+      { locks: pre.locks },
+    )
+
+    reply.code(202)
+    return { job }
+  })
+
+  // Bring a pool member back online (cr5.zv) — `zpool online <pool> <leaf>`.
+  // The request names ONE vdev (the same {@link VdevRequest} remove takes); it
+  // is resolved against the pool's own status by the Replace door's owner, so
+  // the argv carries the leaf path ZFS itself reports, never the request's
+  // spelling. Works on EVERY pool (the operator's ruling: it changes no
+  // topology), so no topology gate; the house guard still binds the pool (the
+  // job re-reads the SAME guid) and holds the guid key exclusive. Refusals by
+  // the leaf's STATE run at both doors: ONLINE and FAULTED are 409s naming the
+  // way out, a spare is a 400, and OFFLINE/REMOVED/UNAVAIL are allowed. The
+  // job succeeds only when the read-back shows the leaf ONLINE.
+  server.post<{ Params: { name: string } }>('/pools/:name/vdevs/online', async (request, reply) => {
+    const nameParsed = PoolName.safeParse(request.params.name)
+    if (!nameParsed.success) {
+      reply.code(400)
+      return { error: { code: 'VALIDATION_ERROR', message: `Invalid pool name: ${nameParsed.error.issues[0]?.message}` } }
+    }
+    const poolName = nameParsed.data
+
+    const bodyParsed = VdevRequest.safeParse(request.body ?? {})
+    if (!bodyParsed.success) {
+      reply.code(400)
+      return { error: { code: 'VALIDATION_ERROR', message: `Invalid online request: ${bodyParsed.error.issues[0]?.message}` } }
+    }
+    const requestedVdev = bodyParsed.data.vdev
+
+    const identity = requireIdentity(request, reply)
+    if (!identity)
+      return
+
+    const spec = poolVerbSpec(poolName, {
+      operation: 'zpool.online',
+      noun: 'an online',
+      extend: async reads => ({ online: await lookupOnlineLeaf(reads, poolName, requestedVdev) }),
+      gates: [async pool => 'refusal' in pool.online
+        ? pool.online.refusal
+        : onlineLeafRefusal(poolName, requestedVdev, pool.online.leaf.state)],
+    })
+    const pre = await guardCheck(spec)
+    if ('refusal' in pre)
+      return sendRefusal(reply, pre.refusal)
+
+    const job = jobQueue.submit(
+      'zpool.online',
+      { ...identity, params: { pool: poolName, vdev: requestedVdev } },
+      guarded(spec, pre, async (pool) => {
+        // The leaf the JOB's own re-read resolved (cr.36): the argv carries the
+        // path ZFS reports now, and the gate above refused a leaf that changed
+        // state while the job waited.
+        const leaf = 'refusal' in pool.online ? refused(pool.online.refusal) : pool.online.leaf
+        const jobStartedAt = Date.now()
+
+        const result = await executor.exec(ZPOOL, ['online', '--', poolName, leaf.path])
+        if (result.exitCode !== 0) {
+          throw new Error(onlineFailedMessage(
+            poolName,
+            requestedVdev,
+            result.stderr.trim() || `zpool online exited with code ${result.exitCode}`,
+          ))
+        }
+
+        // `zpool online` exits 0 even when it only warns that a faulted leaf
+        // stays faulted (G3), so the exit code is never the answer: read the
+        // pool back and look at THAT leaf.
+        const after = await statusNow(poolName)
+        if ('why' in after)
+          throw new Error(onlineReadBackMessage(poolName, after.why))
+        const afterStatus = after.status
+        const afterLeaf = resolveLeafDevice(afterStatus, leaf.path)
+        if (!afterLeaf || isVdevRefusal(afterLeaf))
+          throw new Error(onlineLeafUnknownMessage(poolName, requestedVdev))
+        if (afterLeaf.state !== 'ONLINE')
+          throw new Error(onlineStillNotMessage(poolName, requestedVdev, afterLeaf.state))
+
+        const onlineResult: VdevOnlineResult = {
+          pool: poolName,
+          vdev: requestedVdev,
+          state: 'ONLINE',
+          resilver: resilverAfterOnline(afterStatus.scan, jobStartedAt),
+        }
+        return onlineResult
+      }),
+      { locks: pre.locks },
+    )
+
+    reply.code(202)
+    return { job }
+  })
+
+  // Detach a disk from a mirror or a spare slot (cr5.zv (b)) — `zpool detach
+  // <pool> <leaf>`. Narrowed by the operator's ruling (2026-12-12): Replace
+  // alone swaps a failed disk, so ANAS detaches only a mirror leg ZFS reports
+  // FAULTED, REMOVED, UNAVAIL or OFFLINE while the mirror keeps a healthy leg,
+  // the leaf a hot spare stands in for (the spare stays), and the hot spare
+  // once that leaf is ONLINE again (it goes back to the spare list). Never a
+  // working leg, never the last good copy, never during a resilver; no force.
+  // Replace's pool rule: refused on a pool PVE manages (ATTACH_FAMILY_GATES).
+  // Confirm-gated: the code binds the pool's guid and, as the scope, the disk
+  // and what remains, so a pool that changed between the confirm and the job
+  // is refused, never acted on. The job proves the result from the read-back.
+  server.post<{ Params: { name: string } }>('/pools/:name/vdevs/detach', async (request, reply) => {
+    const nameParsed = PoolName.safeParse(request.params.name)
+    if (!nameParsed.success) {
+      reply.code(400)
+      return { error: { code: 'VALIDATION_ERROR', message: `Invalid pool name: ${nameParsed.error.issues[0]?.message}` } }
+    }
+    const poolName = nameParsed.data
+
+    const bodyParsed = VdevRequest.safeParse(request.body ?? {})
+    if (!bodyParsed.success) {
+      reply.code(400)
+      return { error: { code: 'VALIDATION_ERROR', message: `Invalid detach request: ${bodyParsed.error.issues[0]?.message}` } }
+    }
+    const requestedVdev = bodyParsed.data.vdev
+
+    const identity = requireIdentity(request, reply)
+    if (!identity)
+      return
+
+    const spec = poolVerbSpec(poolName, {
+      operation: 'zpool.detach',
+      noun: 'a detach',
+      extend: async reads => ({ detach: await lookupDetach(reads, poolName, requestedVdev) }),
+      gates: [...ATTACH_FAMILY_GATES, async pool => 'refusal' in pool.detach ? pool.detach.refusal : null],
+      scope: { read: pool => detachScope(pool.detach), labels: { device: 'the disk', outcome: 'what happens' } },
+    })
+    const pre = await guardCheck(spec)
+    if ('refusal' in pre)
+      return sendRefusal(reply, pre.refusal)
+
+    const routePlan = 'refusal' in pre.object.detach ? refused(pre.object.detach.refusal) : pre.object.detach.plan
+    if (!guardConfirm(confirmStore, request, reply, spec, pre, {
+      validated: { pool: poolName, vdev: requestedVdev },
+      address: ['pool'],
+      presentationOnly: POOL_DETACH_PRESENTATION_ONLY,
+      message: routePlan.message,
+      warnings: [routePlan.remains],
+    })) {
+      return reply
+    }
+
+    const job = jobQueue.submit(
+      'zpool.detach',
+      { ...identity, params: { pool: poolName, vdev: requestedVdev } },
+      guarded(spec, pre, async (pool) => {
+        // The plan the JOB's own re-read decided, bound to what the operator
+        // confirmed (the scope): the argv carries the path ZFS reports now.
+        const plan = 'refusal' in pool.detach ? refused(pool.detach.refusal) : pool.detach.plan
+        const result = await executor.exec(ZPOOL, ['detach', '--', poolName, plan.path])
+        if (result.exitCode !== 0)
+          throw new Error(detachFailedMessage(poolName, plan, result.stderr.trim() || `zpool detach exited with code ${result.exitCode}`))
+        // `zpool detach` returns once the change is synced (captured: the
+        // read straight after shows it), so one read decides.
+        const after = await statusNow(poolName)
+        if ('why' in after)
+          throw new Error(detachReadBackMessage(poolName, plan, after.why))
+        const back = detachReadBack(after.status, plan, requestedVdev)
+        if ('failure' in back)
+          throw new Error(back.failure)
+        return back.result
       }),
       { locks: pre.locks },
     )
@@ -2920,19 +3253,12 @@ export async function poolRoutes(
         // that answers and no longer carries the token completes the job.
         const deadline = Date.now() + vdevRemoveSettleMs
         for (;;) {
-          const after = await executor.exec(ZPOOL, ['status', '-jv'])
-          let failure: string
-          if (after.exitCode !== 0) {
-            failure = unreadablePoolMessage(poolName, after.stderr.trim() || `zpool status exited with code ${after.exitCode}`)
-          }
-          else {
-            const parsed = parseZpoolStatusPool(after.stdout, poolName)
-            if (parsed && !vdevStillPresent(parsed, resolved))
-              return { pool: poolName, vdev: requestedVdev, role }
-            failure = parsed
-              ? stillPresentMessage(poolName, requestedVdev)
-              : unreadablePoolMessage(poolName, 'zpool status no longer reports the pool')
-          }
+          const after = await statusNow(poolName)
+          if ('status' in after && !vdevStillPresent(after.status, resolved))
+            return { pool: poolName, vdev: requestedVdev, role }
+          const failure = 'status' in after
+            ? stillPresentMessage(poolName, requestedVdev)
+            : unreadablePoolMessage(poolName, after.why)
           if (Date.now() >= deadline)
             throw new Error(failure)
           await new Promise(resolve => setTimeout(resolve, VDEV_REMOVE_POLL_MS))

@@ -80,6 +80,8 @@ describe('cr.35 §6.3 per-command budgets: the table, against the argv the call 
       ['ssh-keyscan', '/usr/bin/ssh-keyscan', ['-T', '10', '-p', '22', '--', 'host'], rowMs('ssh-keyscan')],
       ['proxmox-backup-client', PBC, buildSnapshotListArgs('vm/100'), rowMs('proxmox-backup-client')],
       ['zpool import (scan)', ZPOOL, ['import'], rowMs('zpool import (scan)')],
+      // cr5.zv: POST /v1/pools/:name/clear's job (routes/pools.ts).
+      ['zpool clear', ZPOOL, ['clear', '--', 'tank'], rowMs('zpool clear')],
       ['zfs snapshot list', ZFS, zfsSnapshotListArgs('tank/a'), rowMs('zfs snapshot list')],
       ['zfs snapshot list', ZFS, zfsTreeSnapshotListArgs('tank/a'), rowMs('zfs snapshot list')],
       ['zfs snapshot list', ZFS, zfsStampSourceArgs('tank/a'), rowMs('zfs snapshot list')],

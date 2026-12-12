@@ -142,8 +142,9 @@ describe('parseZpoolStatus', () => {
     const result = parseZpoolStatus(loadFixture('zpool-status-suspended-verbose.json'))
     const pool = result[0]
     assert.equal(pool.errorCount, 4)
-    assert.ok(pool.errorDetail)
-    assert.ok(pool.errorDetail.length > 0)
+    // A suspended pool's `errlist` is the errno STRING, not a list (cr5.zv):
+    // the model says the list could not be read, and carries ZFS's reason.
+    assert.deepEqual(pool.errorList, { kind: 'unavailable', reason: 'Resource temporarily unavailable' })
   })
 
   it('parses ONLINE raidz pool', () => {
@@ -452,6 +453,62 @@ describe('parseZpoolStatus', () => {
     const disk = pool.vdevGroups[0].vdevs[0].disks[0]
     assert.equal(disk.id, 'scsi-0QEMU_QEMU_HARDDISK_ANAS_HOT1')
     assert.notEqual(disk.id, 'sdb')
+  })
+})
+
+// cr5.zv — `zpool status -jv`'s `errlist` has three shapes (captured, PVE 9.3 /
+// zfs-2.4.4-pve1): an ARRAY of damaged paths, a STRING when ZFS could not read
+// the list, and absent/null when there are none. The old `errorDetail: string`
+// field held two of them without saying which.
+describe('parseZpoolStatus — the permanent-error list as a state (cr5.zv)', () => {
+  it('an ARRAY of damaged paths is `files`, with the paths in ZFS\'s own order', () => {
+    const [pool] = parseZpoolStatus(loadFixture('zpool-status-permanent-errors.json'))
+    assert.equal(pool.name, 'zt2')
+    assert.equal(pool.errorCount, 297)
+    assert.deepEqual(pool.errorList, { kind: 'files', files: ['/zt2/victim1', 'zt2@s1:/victim1'] })
+  })
+
+  it('the hurt leaf\'s checksum counter survives; repaired errors do not raise errorCount', () => {
+    const [pool] = parseZpoolStatus(loadFixture('zpool-status-checksum-errors.json'))
+    assert.equal(pool.state, 'ONLINE')
+    assert.equal(pool.errorCount, 0)
+    assert.deepEqual(pool.errorList, { kind: 'none' })
+    const disk = pool.vdevGroups[0].vdevs[0].disks.find(d => d.id === 'scsi-0QEMU_QEMU_HARDDISK_ANAS_HOT22')
+    assert.ok(disk)
+    assert.equal(disk.checksumErrors, 392)
+  })
+
+  it('a FAULTED leg (aux EXTERNAL) is a leaf state, not an error list', () => {
+    const [pool] = parseZpoolStatus(loadFixture('zpool-status-faulted-external.json'))
+    assert.equal(pool.state, 'DEGRADED')
+    assert.equal(pool.errorCount, 0)
+    assert.deepEqual(pool.errorList, { kind: 'none' })
+    const faulted = pool.vdevGroups[0].vdevs[0].disks.find(d => d.id === 'scsi-0QEMU_QEMU_HARDDISK_ANAS_HOT22')
+    assert.ok(faulted)
+    assert.equal(faulted.state, 'FAULTED')
+  })
+
+  it('a SUSPENDED pool\'s STRING is `unavailable` with ZFS\'s reason — under both captures', () => {
+    for (const file of ['zpool-status-suspended-2.4.4.json', 'zpool-status-suspended-verbose.json']) {
+      const [pool] = parseZpoolStatus(loadFixture(file))
+      assert.equal(pool.state, 'SUSPENDED', file)
+      assert.deepEqual(pool.errorList, { kind: 'unavailable', reason: 'Resource temporarily unavailable' }, file)
+    }
+  })
+
+  it('a list that holds anything but text is `unavailable`, never paths (review of cr5.zv)', () => {
+    const doc = structuredClone(loadFixture('zpool-status-suspended-2.4.4.json')) as unknown as { pools: Record<string, { errlist?: unknown }> }
+    for (const pool of Object.values(doc.pools))
+      pool.errlist = ['a', 5, null]
+    const [pool] = parseZpoolStatus(JSON.stringify(doc))
+    assert.deepEqual(pool.errorList, { kind: 'unavailable', reason: 'ZFS printed a damaged-file list that ANAS could not read' })
+  })
+
+  it('no errlist at all is `none` — including a suspended capture that carries none', () => {
+    for (const file of ['zpool-status-suspended.json', 'zpool-status-online.json']) {
+      const [pool] = parseZpoolStatus(loadFixture(file))
+      assert.deepEqual(pool.errorList, { kind: 'none' }, file)
+    }
   })
 })
 

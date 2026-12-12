@@ -32,6 +32,12 @@ function eq(label, actual, expected) {
     `got ${JSON.stringify(actual)}, want ${JSON.stringify(expected)}`)
 }
 const settle = () => new Promise(r => setImmediate(r))
+// Drain a promise chain that crosses several then() layers (fetch → text →
+// JSON, the confirm window): enough microtask turns, then one macrotask.
+async function flush() {
+  for (let i = 0; i < 50; i++) await Promise.resolve()
+  await settle()
+}
 
 // ---- A stub DOM element (enough for gfx's injected styles and the composer) --
 
@@ -81,6 +87,9 @@ function loadPanels(files, extra = {}) {
     clearInterval: () => {},
     gettext: s => s,
   }
+  // 10-api.js's doFetch reads the global `fetch` at call time; a block that
+  // drives the confirm flow supplies its own (the cr3-core pattern).
+  if (extra.fetch) { sandbox.fetch = extra.fetch }
   window.window = window
   vm.createContext(sandbox)
   vm.runInContext(readFileSync(join(SRC, '00-core.js'), 'utf8'), sandbox, { filename: '00-core.js' })
@@ -1500,6 +1509,471 @@ const POOL = (extra = {}) => ({ name: 'tank', state: 'ONLINE', scanRunning: fals
   ok('P-4: a failed read closes the window with Save still disabled and nothing sent',
     closed2 === true && sb2.disabled === true && jobs2.length === 0 && alerts2.some(m => m.includes('socket hang up')),
     JSON.stringify({ closed2, disabled: sb2.disabled, jobs: jobs2.length, alerts: alerts2 }))
+}
+
+// =============================================================================
+// cr5.zv — damaged files, Clear errors, Online disk, true callouts
+// =============================================================================
+
+const ZV_BASE = {
+  name: 'tank', state: 'ONLINE', size: 1, allocated: 0, free: 1, capacity: 0,
+  fragmentation: 0, dedupRatio: 1, errorCount: 0, guid: '1',
+}
+const zvLeaf = (id, state, r, w, c) => ({
+  id, path: '/dev/disk/by-id/' + id + '-part1', state,
+  readErrors: r || 0, writeErrors: w || 0, checksumErrors: c || 0,
+})
+const zvDetail = (state, disks) => ({
+  state,
+  vdevGroups: [{ role: 'data', vdevs: [{ name: 'mirror-0', state: 'ONLINE', disks }] }],
+})
+
+// --- (2) the damaged-file list in the Summary area ---------------------------
+{
+  const { ANAS } = loadPanels(['30-pools.js'])
+  ok('zv-s2: no errorList adds nothing', !ANAS.pools.summaryHtml({ ...ZV_BASE }).includes('anas-pool-damaged'))
+  ok('zv-s2: kind none adds nothing',
+    !ANAS.pools.summaryHtml({ ...ZV_BASE, errorList: { kind: 'none' } }).includes('anas-pool-damaged'))
+  const evil = '/tank/data/<script>alert("x")</script>&more'
+  const files = ANAS.pools.summaryHtml({
+    ...ZV_BASE, errorCount: 2,
+    errorList: { kind: 'files', files: [evil, '/tank/data/b'] },
+  })
+  ok('zv-s2: the heading carries the file count', files.includes('Damaged files (2)'), files)
+  ok('zv-s2: a damaged path is encoded, never markup',
+    !files.includes('<script>') && files.includes('&lt;script&gt;')
+      && files.includes('&amp;more'), files)
+  ok('zv-s2: the note says Clear errors does not remove the list',
+    files.includes('Clear errors does not remove it.'), files)
+  const empty = ANAS.pools.summaryHtml({
+    ...ZV_BASE, errorCount: 5, errorList: { kind: 'files', files: [] },
+  })
+  ok('zv-s2: an empty list with a count says so',
+    empty.includes('ZFS counts 5 permanent errors')
+      && empty.includes('lists no file for them. The count clears when a scrub has finished.'),
+    empty)
+  const one = ANAS.pools.summaryHtml({
+    ...ZV_BASE, errorCount: 1, errorList: { kind: 'files', files: [] },
+  })
+  ok('zv-s2: one permanent error is singular', one.includes('ZFS counts 1 permanent error '), one)
+  const noCount = ANAS.pools.summaryHtml({
+    ...ZV_BASE, errorCount: undefined, errorList: { kind: 'files', files: [] },
+  })
+  ok('zv-s2: an empty list with no count the read made claims no zero (review)',
+    !noCount.includes('ZFS counts') && !noCount.includes('anas-pool-damaged'), noCount)
+  ok('zv-s2: the Save list says unknown for a count the read did not make (review)',
+    ANAS.pools.damagedFilesText('tank', ['/a'], undefined).includes('Permanent errors: unknown\n'))
+  const una = ANAS.pools.summaryHtml({
+    ...ZV_BASE, errorList: { kind: 'unavailable', reason: 'Resource <temporarily> unavailable' },
+  })
+  ok('zv-s2: unavailable carries ZFS\'s reason, encoded',
+    una.includes('ZFS could not list the damaged files:')
+      && una.includes('&lt;temporarily&gt;') && !una.includes('<temporarily>'), una)
+}
+
+// --- (2) Save list: the header, every path, and the 200-row screen cap ------
+{
+  const { ANAS } = loadPanels(['30-pools.js'])
+  const three = ANAS.pools.damagedFilesText('tank', ['/a', '/b', '/c'], 3)
+  const lines = three.split('\n')
+  eq('zv-s2: Save list line 1 names the pool', lines[0], 'Pool: tank')
+  ok('zv-s2: Save list line 2 is the read time (ISO)',
+    /^Read: \d{4}-\d\d-\d\dT/.test(lines[1]), lines[1])
+  eq('zv-s2: Save list line 3 is the permanent-error count', lines[2], 'Permanent errors: 3')
+  eq('zv-s2: Save list is a blank line then the three paths', lines.slice(3),
+    ['', '/a', '/b', '/c', ''])
+  ok('zv-s2: the filename carries the pool and the date',
+    /^tank-damaged-files-\d{4}-\d\d-\d\d\.txt$/.test(ANAS.pools.damagedListFilename('tank')),
+    ANAS.pools.damagedListFilename('tank'))
+  const many = []
+  for (let i = 0; i < 250; i++) { many.push('/tank/damaged-' + i) }
+  const big = ANAS.pools.damagedFilesText('tank', many, 250)
+  eq('zv-s2: Save list holds ALL 250 paths',
+    big.split('\n').filter(l => l.startsWith('/tank/damaged-')).length, 250)
+  const html = ANAS.pools.summaryHtml({
+    ...ZV_BASE, errorCount: 250, errorList: { kind: 'files', files: many },
+  })
+  eq('zv-s2: the on-screen box shows 200 paths',
+    (html.match(/<div>\/tank\/damaged-/g) || []).length, 200)
+  ok('zv-s2: ...and names the other 50 with the way to save them',
+    html.includes('and 50 more: use Save list for all of them'), html.slice(-300))
+}
+
+// --- (3) the Clear errors enabled/disabled rule ------------------------------
+{
+  const { ANAS } = loadPanels(['30-pools.js'])
+  const clean = zvDetail('ONLINE', [zvLeaf('ata-A', 'ONLINE', 0, 0, 0), zvLeaf('ata-B', 'ONLINE', 0, 0, 0)])
+  const counters = zvDetail('ONLINE', [zvLeaf('ata-A', 'ONLINE', 0, 2, 0), zvLeaf('ata-B', 'ONLINE', 0, 0, 0)])
+  const faulted = zvDetail('DEGRADED', [zvLeaf('ata-A', 'FAULTED', 0, 0, 0), zvLeaf('ata-B', 'ONLINE', 0, 0, 0)])
+  const suspended = zvDetail('SUSPENDED', [zvLeaf('ata-A', 'ONLINE', 0, 0, 0)])
+  ok('zv-s3: a clean ONLINE pool offers nothing to clear',
+    ANAS.pools.canClearErrors(clean) === false)
+  ok('zv-s3: a nonzero counter enables Clear errors',
+    ANAS.pools.canClearErrors(counters) === true)
+  ok('zv-s3: a FAULTED leaf enables Clear errors',
+    ANAS.pools.canClearErrors(faulted) === true)
+  ok('zv-s3: a SUSPENDED pool enables Clear errors',
+    ANAS.pools.canClearErrors(suspended) === true)
+  ok('zv-s3: PVE ownership does not gate Clear errors (works on every pool)',
+    ANAS.pools.canClearErrors({ ...counters, pveStorages: [{ storage: 'local-zfs', type: 'zfspool' }] }) === true)
+  ok('zv-s3: a not-managed detail offers no verb',
+    ANAS.pools.canClearErrors({
+      ...counters, unmanaged: { reason: 'pool-name', message: 'not managed' },
+    }) === false)
+}
+
+// --- (4) the Online disk picker's rows --------------------------------------
+{
+  const { ANAS } = loadPanels(['30-pools.js', '34-pool-vdev-online.js'])
+  const detail = {
+    name: 'tank', state: 'DEGRADED',
+    vdevGroups: [
+      {
+        role: 'data',
+        vdevs: [{
+          name: 'mirror-0', state: 'DEGRADED',
+          disks: [
+            zvLeaf('ata-A', 'OFFLINE'),
+            zvLeaf('ata-B', 'REMOVED'),
+            zvLeaf('ata-C', 'ONLINE'),
+            zvLeaf('ata-D', 'UNAVAIL'),
+          ],
+        }],
+      },
+      {
+        role: 'spare',
+        vdevs: [{ name: 'spares', state: 'AVAIL', disks: [zvLeaf('ata-S', 'AVAIL')] }],
+      },
+    ],
+  }
+  const rows = ANAS.pools.onlineRows(detail)
+  eq('zv-s4: the picker lists OFFLINE, REMOVED and UNAVAIL in topology order',
+    rows.map(r => [r.device, r.state]),
+    [['ata-A-part1', 'OFFLINE'], ['ata-B-part1', 'REMOVED'], ['ata-D-part1', 'UNAVAIL']])
+  eq('zv-s4: the row shows the full device path, never truncated',
+    rows[0].id, '/dev/disk/by-id/ata-A-part1')
+  ok('zv-s4: an ONLINE leaf is not offered', !rows.some(r => r.device === 'ata-C-part1'))
+  ok('zv-s4: a spare is not offered', !rows.some(r => r.device === 'ata-S-part1'))
+  eq('zv-s4: the request body uses the leaf name', rows[0].device, 'ata-A-part1')
+  eq('zv-s4: nothing offline → no rows', ANAS.pools.onlineRows({ vdevGroups: [] }), [])
+}
+
+// --- (5) the topology callouts, by state ------------------------------------
+{
+  const { ANAS } = loadPanels(['30-pools.js'])
+  const suspended = ANAS.pools.poolCallouts(zvDetail('SUSPENDED', [
+    zvLeaf('ata-A', 'FAULTED'), zvLeaf('ata-B', 'ONLINE'),
+  ]))
+  eq('zv-s5: a suspended pool shows one line', suspended.length, 1)
+  ok('zv-s5: ...the Suspended line, and it wins over the faulted member',
+    suspended[0].level === 'bad'
+      && suspended[0].html.includes('<b>Suspended</b>')
+      && suspended[0].html.includes('Reconnect the disks, then use Clear errors.')
+      && !suspended[0].html.includes('Degraded'), suspended[0].html)
+  const f = ANAS.pools.poolCallouts(zvDetail('DEGRADED', [zvLeaf('ata-A', 'FAULTED')]))
+  ok('zv-s5: a faulted member says Degraded, Clear errors and the resilver',
+    f[0].html.includes('<b>Degraded</b> — <b>ata-A</b> has faulted.')
+      && f[0].html.includes('use Clear errors if you repaired it; '
+        + 'a resilver rebuilds redundancy automatically.'), f[0].html)
+  const fp = ANAS.pools.poolCallouts(zvDetail('DEGRADED', [
+    zvLeaf('ata-A', 'FAULTED'), zvLeaf('ata-B', 'UNAVAIL'),
+  ]))
+  ok('zv-s5: two faulted members use the plural verb', fp[0].html.includes('have faulted'), fp[0].html)
+  const r = ANAS.pools.poolCallouts(zvDetail('DEGRADED', [zvLeaf('ata-A', 'REMOVED')]))
+  ok('zv-s5: a removed member says reconnect / Online disk / Replace',
+    r[0].html.includes('<b>ata-A</b> was removed.')
+      && r[0].html.includes('ZFS brings it back by itself.')
+      && r[0].html.includes('Use Online disk if it stays removed, or Replace it.'), r[0].html)
+  const o = ANAS.pools.poolCallouts(zvDetail('DEGRADED', [
+    zvLeaf('ata-A', 'OFFLINE'), zvLeaf('ata-B', 'OFFLINE'),
+  ]))
+  ok('zv-s5: offline members are plural and name the administrator',
+    o[0].html.includes('are offline:')
+      && o[0].html.includes('an administrator took the disk offline.')
+      && o[0].html.includes('Use Online disk to bring it back, or Replace it.'), o[0].html)
+  const a = ANAS.pools.poolCallouts(zvDetail('ONLINE', [zvLeaf('ata-A', 'ONLINE', 0, 3, 0)]))
+  ok('zv-s5: counters on an ONLINE member are Attention',
+    a[0].html.includes('<b>Attention</b> — <b>ata-A</b> is reporting errors.')
+      && a[0].html.includes('Check the disk; use Clear errors to reset the counters once you have.'),
+    a[0].html)
+  const many = ANAS.pools.poolCallouts(zvDetail('DEGRADED', [
+    zvLeaf('ata-A', 'REMOVED'), zvLeaf('ata-B', 'OFFLINE'), zvLeaf('ata-C', 'ONLINE', 1, 0, 0),
+  ]))
+  eq('zv-s5: every applicable line is shown', many.length, 3)
+  ok('zv-s5: ...most severe first (removed, offline, counters)',
+    many[0].html.includes('was removed') && many[1].html.includes('is offline')
+      && many[2].html.includes('Attention'), JSON.stringify(many.map(x => x.html)))
+  const evil = ANAS.pools.poolCallouts(zvDetail('DEGRADED', [zvLeaf('ata<A>&', 'REMOVED')]))
+  ok('zv-s5: a hostile device id is encoded',
+    !evil[0].html.includes('<A>') && evil[0].html.includes('ata&lt;A&gt;&amp;'), evil[0].html)
+  const healthy = ANAS.pools.poolCallouts(zvDetail('ONLINE', [zvLeaf('ata-A', 'ONLINE')]))
+  ok('zv-s5: a clean ONLINE pool still says healthy',
+    healthy.length === 1 && healthy[0].level === 'ok'
+      && healthy[0].html.includes('Pool is healthy.'), healthy[0].html)
+  const unk = ANAS.pools.poolCallouts({
+    state: 'ONLINE',
+    vdevGroups: [{ role: 'data', vdevs: [{ name: 'mirror-0', state: 'ONLINE', disks: [{ id: 'ata-A', path: '/dev/x' }] }] }],
+  })
+  ok('zv-s5: an unread member still says State unknown',
+    unk.some(x => x.html.includes('State unknown')), JSON.stringify(unk))
+}
+
+// --- (6) the Detach disk picker, the confirm flow and the result sentences --
+//
+// Loads the REAL files (10-api.js is the confirm flow, 30-pools.js the action
+// registry and the PVE hands-off gate, 34-pool-vdev-detach.js the action).
+
+const detachLeaf = (id, state, slot) => ({
+  id, path: '/dev/disk/by-id/' + id + '-part1', state,
+  readErrors: 0, writeErrors: 0, checksumErrors: 0,
+  ...(slot ? { slot } : {}),
+})
+const detachVdev = (name, type, disks) => ({ name, type, state: 'DEGRADED', disks })
+const detachDetail = vdevs => ({ name: 'tank', state: 'DEGRADED', vdevGroups: [{ role: 'data', vdevs }] })
+const SPARE_SLOT = [
+  detachLeaf('ata-O', 'FAULTED', { vdev: 'spare-0', type: 'spare', hotSpare: false }),
+  detachLeaf('ata-S', 'ONLINE', { vdev: 'spare-0', type: 'spare', hotSpare: true }),
+]
+
+{
+  const { ANAS } = loadPanels(['30-pools.js', '34-pool-vdev-detach.js'])
+
+  // (a) a two-way mirror with one OFFLINE leg
+  const mirror = ANAS.pools.detachRows(detachDetail([
+    detachVdev('mirror-0', 'mirror', [detachLeaf('ata-A', 'OFFLINE'), detachLeaf('ata-B', 'ONLINE')]),
+  ]))
+  eq('zv-s6: a mirror lists its OFFLINE leg as a failed mirror leg',
+    mirror.map(r => [r.id, r.device, r.state, r.reason]),
+    [['/dev/disk/by-id/ata-A-part1', 'ata-A-part1', 'OFFLINE', 'failed mirror leg']])
+  eq('zv-s6: the row shows the full device path, never truncated',
+    mirror[0].id, '/dev/disk/by-id/ata-A-part1')
+  ok('zv-s6: the ONLINE mirror leg is not offered',
+    !mirror.some(r => r.device === 'ata-B-part1'), JSON.stringify(mirror))
+
+  // (b) a mirror WITH a spare slot: original FAULTED, hot spare ONLINE
+  const spares = ANAS.pools.detachRows(detachDetail([detachVdev('mirror-0', 'mirror', SPARE_SLOT)]))
+  eq('zv-s6: a spare slot lists the disk it stands in for and the hot spare',
+    spares.map(r => [r.device, r.reason]),
+    [['ata-O-part1', 'disk the spare stands in for'], ['ata-S-part1', 'hot spare at work']])
+
+  // (c) a raidz with a spare slot: the slot's two leaves, not the members
+  const raidz = ANAS.pools.detachRows(detachDetail([
+    detachVdev('raidz1-0', 'raidz', [...SPARE_SLOT, detachLeaf('ata-R1', 'ONLINE'), detachLeaf('ata-R2', 'ONLINE')]),
+  ]))
+  eq('zv-s6: a raidz spare slot lists its two leaves',
+    raidz.map(r => [r.device, r.reason]),
+    [['ata-O-part1', 'disk the spare stands in for'], ['ata-S-part1', 'hot spare at work']])
+  ok('zv-s6: a plain raidz member is not offered',
+    !raidz.some(r => r.device === 'ata-R1-part1' || r.device === 'ata-R2-part1'), JSON.stringify(raidz))
+
+  // (d) a healthy mirror: no rows
+  eq('zv-s6: a healthy mirror offers no row',
+    ANAS.pools.detachRows(detachDetail([
+      detachVdev('mirror-0', 'mirror', [detachLeaf('ata-A', 'ONLINE'), detachLeaf('ata-B', 'ONLINE')]),
+    ])), [])
+
+  // (e) a replacing slot: never listed
+  eq('zv-s6: a replacing slot is not listed',
+    ANAS.pools.detachRows(detachDetail([
+      detachVdev('mirror-0', 'mirror', [
+        detachLeaf('ata-A', 'FAULTED', { vdev: 'replacing-0', type: 'replacing', hotSpare: false }),
+        detachLeaf('ata-B', 'ONLINE'),
+      ]),
+    ])), [])
+
+  // (f) a standby spare in the spare group: Remove takes it off, not Detach
+  eq('zv-s6: a standby spare is not listed',
+    ANAS.pools.detachRows({
+      name: 'tank', state: 'ONLINE',
+      vdevGroups: [
+        { role: 'data', vdevs: [detachVdev('mirror-0', 'mirror', [detachLeaf('ata-A', 'ONLINE'), detachLeaf('ata-B', 'ONLINE')])] },
+        { role: 'spare', vdevs: [detachVdev('spares', 'spare', [detachLeaf('ata-Z', 'AVAIL')])] },
+      ],
+    }), [])
+}
+
+// --- (6) the picker window's empty sentence and note ------------------------
+{
+  const captured = []
+  const store = { rows: null, loadData(rows) { this.rows = rows } }
+  const Ext = {
+    String: { htmlEncode }, on() {}, un() {},
+    Msg: { alert() {}, confirm() {} },
+    create(cls, cfg) {
+      captured.push(cfg)
+      return {
+        destroyed: false, destroying: false, show() {}, close() {},
+        down: sel => (sel === '#detachableVdevs'
+          ? { setLoading() {}, getStore: () => store } : null),
+      }
+    },
+  }
+  const { ANAS } = loadPanels(['30-pools.js', '34-pool-vdev-detach.js'], { Ext })
+  const healthy = {
+    name: 'tank', state: 'ONLINE',
+    vdevGroups: [{ role: 'data', vdevs: [detachVdev('mirror-0', 'mirror', [detachLeaf('ata-A', 'ONLINE'), detachLeaf('ata-B', 'ONLINE')])] }],
+  }
+  ANAS.api = { get: () => Promise.resolve({ data: healthy }) }
+  const action = ANAS.pools.actions.find(a => a.itemId === 'detachDisk')
+  ok('zv-s6: the Detach disk action is registered', !!action)
+  action.handler('pve2', {}, 'tank')
+  await settle(); await settle()
+  // The first create is the picker's data store; the window is the one with items.
+  const cfg = captured.find(c => c && c.items) || {}
+  eq('zv-s6: the empty picker says what Detach settles',
+    (cfg.items || [])[0] && cfg.items[0].emptyText,
+    'No disk of this pool can be detached. ANAS detaches a failed mirror leg, or settles a hot spare that is at work.')
+  eq('zv-s6: the note sends a swap to Replace',
+    (cfg.items || [])[1] && cfg.items[1].html,
+    htmlEncode('Detach takes a disk out of its mirror for good. To swap a failed disk for a new one, use Replace instead.'))
+  eq('zv-s6: a healthy mirror loads no picker rows', store.rows, [])
+}
+
+// --- (6) the submission: the request body and the daemon's confirm text -----
+async function detachHarness(answer) {
+  const calls = []
+  const windows = []
+  const alerts = []
+  const dismiss = []
+  const Ext = {
+    String: { htmlEncode }, on() {}, un() {},
+    // The refusal alert rides its dismiss callback (jobRejected): record it so
+    // a check can play the operator acknowledging the sentence.
+    Msg: { alert(title, msg, cb) { alerts.push(msg); if (cb) { dismiss.push(cb) } }, confirm() {} },
+    create(cls, cfg) {
+      windows.push(cfg)
+      return { destroyed: false, destroying: false, show() {}, close() {}, down: () => null, on() {} }
+    },
+  }
+  const fetchFn = (url, opts) => {
+    calls.push({ url, opts })
+    return Promise.resolve({
+      status: answer.status,
+      statusText: answer.statusText || 'Conflict',
+      headers: { get: name => (name === 'x-anas-confirm-code' ? (answer.code || null) : null) },
+      text: () => Promise.resolve(JSON.stringify(answer.body)),
+    })
+  }
+  const { ANAS } = loadPanels(['10-api.js', '30-pools.js', '34-pool-vdev-detach.js'], { Ext, fetch: fetchFn })
+  return { ANAS, calls, windows, alerts, dismiss }
+}
+
+const DETACH_ROW = {
+  get: k => ({
+    device: 'ata-A-part1',
+    id: '/dev/disk/by-id/ata-A-part1',
+  })[k],
+}
+
+{
+  const MSG = "Detaching 'ata-A' takes the FAULTED disk out of mirror-0 of pool 'tank' for good"
+  const W1 = 'Afterwards mirror-0 becomes the single disk \'ata-B\', with no redundancy.'
+  const W2 = 'Disk \'ata<B>\' <b>stays</b> readable.'
+  const { ANAS, calls, windows } = await detachHarness({
+    status: 409,
+    code: 'CODE-1',
+    body: { error: { code: 'CONFIRMATION_REQUIRED', message: MSG, warnings: [W1, W2] } },
+  })
+  const win = { destroyed: false, close() { this.destroyed = true } }
+  ANAS.pools.detachSubmit(win, 'pve2', null, 'tank', DETACH_ROW)
+  await flush()
+  eq('zv-s6: the request names the leaf basename', JSON.parse(calls[0].opts.body), { vdev: 'ata-A-part1' })
+  ok('zv-s6: the request goes to the detach route',
+    /\/v1\/pools\/tank\/vdevs\/detach$/.test(calls[0].url), calls[0].url)
+  const cfg = windows[0] || {}
+  const body = ((cfg.items || [])[0] || {}).html || ''
+  eq('zv-s6: the confirm opens the destructive verbs\' window', cfg.title, 'Detach disk')
+  ok('zv-s6: the confirm shows the daemon\'s message', body.includes(htmlEncode(MSG)), body)
+  ok('zv-s6: ...and each warning verbatim',
+    body.includes(htmlEncode(W1)) && body.includes(htmlEncode(W2)), body)
+  ok('zv-s6: ...the warning markup is encoded, never live',
+    !body.includes('<b>stays</b>') && body.includes('&lt;b&gt;stays&lt;/b&gt;'), body)
+  eq('zv-s6: the confirm button reads Detach',
+    (cfg.buttons || [])[1] && cfg.buttons[1].text, 'Detach')
+}
+
+{
+  const REFUSAL = 'No other leg of mirror-0 in pool \'tank\' is healthy, so \'ata-A\' may hold the last good copy of its data, and ANAS will not detach it.'
+  const { ANAS, calls, windows, alerts, dismiss } = await detachHarness({
+    status: 409,
+    body: { error: { code: 'CONFLICT', message: REFUSAL } },
+  })
+  const win = { destroyed: false, close() { this.destroyed = true } }
+  ANAS.pools.detachSubmit(win, 'pve2', null, 'tank', DETACH_ROW)
+  await flush()
+  ok('zv-s6: a 409 without a code shows the daemon\'s sentence',
+    alerts.some(m => m.includes(htmlEncode(REFUSAL))), JSON.stringify(alerts))
+  ok('zv-s6: ...and opens no confirm window', windows.length === 0)
+  eq('zv-s6: ...and sends nothing more', calls.length, 1)
+  // The reload (and the picker's close) rides the refusal's dismiss callback.
+  dismiss.forEach(cb => cb())
+  await settle()
+  ok('zv-s6: ...and closes the picker when the refusal is dismissed', win.destroyed === true)
+}
+
+// --- (6) the three completion sentences -------------------------------------
+{
+  const { ANAS } = loadPanels(['30-pools.js', '34-pool-vdev-detach.js'])
+  eq('zv-s6: failed-leg says what left and from where',
+    ANAS.pools.detachSentence({
+      pool: 'tank', vdev: 'ata-A-part1', outcome: 'failed-leg',
+      detached: '/dev/disk/by-id/ata-A-part1',
+    }, 'x', 'y'),
+    'Detached /dev/disk/by-id/ata-A-part1 from pool tank.')
+  eq('zv-s6: keep-spare names the spare that stays',
+    ANAS.pools.detachSentence({
+      pool: 'tank', outcome: 'keep-spare', detached: '/dev/disk/by-id/ata-O-part1',
+      spare: { device: '/dev/disk/by-id/ata-S-part1', now: 'member' },
+    }, 'x', 'y'),
+    'Detached /dev/disk/by-id/ata-O-part1 from pool tank. The spare /dev/disk/by-id/ata-S-part1 is now a permanent member.')
+  eq('zv-s6: return-spare says the spare is back on the list',
+    ANAS.pools.detachSentence({
+      pool: 'tank', outcome: 'return-spare', detached: '/dev/disk/by-id/ata-S-part1',
+      spare: { device: '/dev/disk/by-id/ata-S-part1', now: 'available' },
+    }, 'x', 'y'),
+    'Detached the spare /dev/disk/by-id/ata-S-part1 from pool tank. It is back on the spare list.')
+}
+
+// --- (6) the PVE hands-off gate ---------------------------------------------
+{
+  const { ANAS } = loadPanels(['10-api.js', '30-pools.js', '34-pool-vdev-detach.js'])
+  const mkGrid = rec => {
+    const btns = {}
+    return {
+      _btns: btns,
+      _anasZfsUnavailable: null,
+      getSelection: () => (rec ? [rec] : []),
+      down(sel) {
+        const id = sel.replace('#', '')
+        if (!btns[id]) {
+          btns[id] = {
+            disabled: false, tip: '',
+            setDisabled(v) { this.disabled = !!v },
+            setTooltip(v) { this.tip = v || '' },
+            setText(t) { this.text = t },
+          }
+        }
+        return btns[id]
+      },
+    }
+  }
+  const rec = fields => ({ get: k => fields[k] })
+  const anasPool = rec({ name: 'tank', state: 'ONLINE', scanRunning: false, trimSupported: false, upgradeAvailable: false })
+  const grid = mkGrid(anasPool)
+  ANAS.pools.updateButtons(grid)
+  ok('zv-s6: an ANAS pool enables Detach disk', grid._btns.detachDisk.disabled === false)
+  const pvePool = rec({
+    name: 'pvepool', state: 'ONLINE', scanRunning: false, trimSupported: false, upgradeAvailable: false,
+    pveStorages: [{ storage: 'local-zfs', type: 'zfspool' }],
+  })
+  const pveGrid = mkGrid(pvePool)
+  ANAS.pools.updateButtons(pveGrid)
+  ok('zv-s6: a PVE-managed pool disables Detach disk', pveGrid._btns.detachDisk.disabled === true)
+  ok('zv-s6: ...and says why',
+    /PVE manages this pool/.test(pveGrid._btns.detachDisk.tip), pveGrid._btns.detachDisk.tip)
+  const none = mkGrid(null)
+  ANAS.pools.updateButtons(none)
+  ok('zv-s6: no selection keeps Detach disk disabled', none._btns.detachDisk.disabled === true)
 }
 
 // =============================================================================

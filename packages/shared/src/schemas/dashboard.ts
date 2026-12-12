@@ -55,6 +55,13 @@ export const PoolStatusBrief = z.object({
   /** Free space in bytes. `null` = unknown (cr4, P-3). */
   free: z.number().nonnegative().nullable(),
   /**
+   * ZFS's permanent-error count, from the same parsed `zpool status -jv`
+   * (cr5.zv). `null` = unknown: the status could not be read, or did not
+   * report this pool — the card that counts permanent errors is not raised on
+   * a value nobody read.
+   */
+  errorCount: z.number().int().nonnegative().nullable(),
+  /**
    * A scan is running. `null` = unknown (cr3): `zpool status` could not be
    * read or did not report this pool; the `pools` section is then also listed
    * in `StatusSummary.unavailable`.
