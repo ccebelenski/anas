@@ -479,7 +479,7 @@ function pool(extra) {
   // too: it does, through its shared system-path gate. Pin that it still does.
   const mutate = readFileSync(join(REPO, 'packages', 'daemon', 'src', 'routes', 'ahr-mutate.ts'), 'utf8')
   const spec = mutate.slice(mutate.indexOf('function createSpec('), mutate.indexOf('function createSpec(') + 4000)
-  ok('F4: the AHR create spec still runs mountTargetGate on the typed mountpoint', /mountTargetGate<NewAhrPool>\(req\.mountpoint\)/.test(spec))
+  ok('F4: the AHR create spec still runs mountTargetGate on the typed mountpoint', /mountTargetGate<NewAhrPool>\(req\.mountpoint, boundedPathLinkDeps\(executor\)\)/.test(spec))
 }
 
 // ---- M2 -------------------------------------------------------------------------
