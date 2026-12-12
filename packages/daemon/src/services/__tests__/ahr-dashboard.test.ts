@@ -1,4 +1,4 @@
-import type { AhrCapacity, AhrDisk, AhrExpansionIntent, AhrPool, AhrPoolBrief } from '@anas/shared'
+import type { AhrCapacity, AhrDisk, AhrExpansionIntent, AhrNotAssembled, AhrPool, AhrPoolBrief } from '@anas/shared'
 import type { CommandExecutor } from '../../executor/types.js'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -14,7 +14,7 @@ import { LVS_ARGS, VGS_ARGS } from '../../parsers/lvm-report.js'
 import { mdadmDetailExportArgs } from '../../parsers/mdadm-detail.js'
 import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
 import { writeIntent } from '../ahr-intent.js'
-import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS, AhrTopologyUnreadableError, buildAhrCapacityWarnings, buildAhrPoolBriefs, buildAhrWarnings, collectAhrPoolBriefs, collectAhrWarnings, readAhrPools } from '../ahr-topology.js'
+import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS, AhrTopologyUnreadableError, buildAhrCapacityWarnings, buildAhrPoolBriefs, buildAhrWarnings, collectAhrPoolBriefs, collectAhrWarnings, notMountedAdvisory, readAhrPools } from '../ahr-topology.js'
 import { TWO_POOL_CONF, twoPoolExecutor } from './ahr-test-support.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -180,7 +180,7 @@ describe('buildAhrWarnings (story 11.10, AHR-DESIGN §10)', () => {
     assert.ok(warnings[0].message.includes('is OFFLINE'))
     assert.ok(warnings[0].message.includes(`the logical volume 'ahr0-vol' is not active`), warnings[0].message)
     assert.ok(warnings[0].message.includes('its data is unavailable'), warnings[0].message)
-    assert.ok(warnings[0].message.includes('see the Hybrid RAID view'))
+    assert.ok(warnings[0].message.includes('Use Bring online in the Hybrid RAID view'))
   })
 
   it('halted expansion: exactly one card naming the Resume/Abandon verbs', async () => {
@@ -219,6 +219,86 @@ describe('buildAhrWarnings (story 11.10, AHR-DESIGN §10)', () => {
     // states card (spare-consumed/snapshot advisories stay view-level).
     const pool: AhrPool = { ...(await healthyPool()), advisories: ['spare consumed', 'flat-layout snapshot advisory'] }
     assert.deepEqual(buildAhrWarnings([pool]), [])
+  })
+})
+
+describe('buildAhrWarnings — the not-mounted clause and the not-assembled card (cr5.on R6)', () => {
+  it('an UNMOUNTED pool cards WARNING, in the same voice as the halted-expansion clause', async () => {
+    const pool: AhrPool = {
+      ...(await healthyPool()),
+      mounted: false,
+      state: 'unmounted',
+      mountpoint: '/dev/ahr0/ahr0-vol',
+      advisories: [notMountedAdvisory('ahr0')],
+    }
+    const warnings = buildAhrWarnings([pool])
+    assert.equal(warnings.length, 1)
+    assert.equal(warnings[0].level, 'warning')
+    assert.equal(warnings[0].category, 'ahr')
+    assert.equal(warnings[0].ref, 'ahr0')
+    assert.equal(warnings[0].message, `AHR pool 'ahr0' is not mounted, so it serves nothing. Use Bring online in the Hybrid RAID view`)
+  })
+
+  it('degraded + unmounted: ONE card, both clauses', async () => {
+    const base = await healthyPool()
+    const pool: AhrPool = {
+      ...base,
+      mounted: false,
+      state: 'degraded',
+      advisories: [notMountedAdvisory(base.name)],
+      arrays: [{ ...base.arrays[0], state: 'degraded' }, base.arrays[1]],
+    }
+    const warnings = buildAhrWarnings([pool])
+    assert.equal(warnings.length, 1)
+    assert.ok(warnings[0].message.includes('is degraded'))
+    assert.ok(warnings[0].message.includes('is not mounted, so it serves nothing'))
+  })
+
+  it('a pool ANAS is still creating (building, advisory dropped by the overlay) does NOT card not-mounted (R2)', async () => {
+    const base = await healthyPool()
+    // What withAhrCreateStatus leaves: state `building`, the not-mounted
+    // advisory stripped — the exact record the dashboard decorates with.
+    const pool: AhrPool = { ...base, mounted: false, state: 'building', advisories: [] }
+    assert.deepEqual(buildAhrWarnings([pool]), [])
+  })
+
+  it('failed / offline / unknown pools keep their own verdict, no extra not-mounted clause', async () => {
+    const base = await healthyPool()
+    for (const state of ['failed', 'offline', 'unknown'] as const) {
+      const pool: AhrPool = { ...base, mounted: false, state, advisories: [notMountedAdvisory(base.name)] }
+      const cards = buildAhrWarnings([pool])
+      assert.equal(cards.length, 1, state)
+      assert.ok(!cards[0].message.includes('is not mounted, so it serves nothing'), state)
+    }
+  })
+
+  it('one CRITICAL card per notAssembled entry, naming the pinned band count', async () => {
+    const entry: AhrNotAssembled = {
+      name: 'gtonline',
+      bands: [
+        { band: 1, device: '/dev/md/gtonline-r1', uuid: 'ecb89235:d80cb00c:cbafbee6:23e0aeba', shape: 'absent', members: [] },
+        { band: 2, device: '/dev/md/gtonline-r2', uuid: '596b55ba:985b6124:24a87fad:a40a78cb', shape: 'absent', members: [] },
+      ],
+    }
+    const warnings = buildAhrWarnings([], [entry])
+    assert.equal(warnings.length, 1)
+    assert.equal(warnings[0].level, 'critical')
+    assert.equal(warnings[0].category, 'ahr')
+    assert.equal(warnings[0].ref, 'gtonline')
+    assert.equal(
+      warnings[0].message,
+      `AHR pool 'gtonline' is not assembled: mdadm.conf pins 2 bands and none is running, so its data is unavailable. Use Bring online in the Hybrid RAID view`,
+    )
+    const one = buildAhrWarnings([], [{ ...entry, bands: [entry.bands[0]!] }])
+    assert.match(one[0]!.message, /pins 1 band and none is running/)
+  })
+
+  it('a healthy pool beside a not-assembled one: the pool adds nothing, the entry cards', async () => {
+    const warnings = buildAhrWarnings([await healthyPool()], [{
+      name: 'gtonline',
+      bands: [{ band: 1, device: '/dev/md/gtonline-r1', uuid: 'ecb89235:d80cb00c:cbafbee6:23e0aeba', shape: 'inactive', members: ['/dev/sde1'] }],
+    }])
+    assert.deepEqual(warnings.map(w => w.ref), ['gtonline'])
   })
 })
 
@@ -276,6 +356,19 @@ describe('collectAhrWarnings (fail-open source for GET /v1/status)', () => {
     writeFileSync(join(dir, 'ahr0.json'), '{ not json', 'utf-8')
     // The pool itself still reads healthy → no card, and no throw.
     assert.deepEqual(await collectAhrWarnings(healthyExecutor(), dir), [])
+  })
+
+  it('a pinned pool the read built no row for cards CRITICAL from the live read (cr5.on R6)', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'anas-on-a-'))
+    const conf = join(dir, 'mdadm.conf')
+    writeFileSync(conf, 'ARRAY /dev/md/gtonline-r1 metadata=1.2 UUID=ecb89235:d80cb00c:cbafbee6:23e0aeba\n')
+    const mock = new MockExecutor()
+    mock.addFixture({ command: '/usr/bin/cat', args: MDSTAT_CAT_ARGS, result: ok('unused devices: <none>\n') })
+    const warnings = await collectAhrWarnings(mock, undefined, p => p, conf)
+    assert.equal(warnings.length, 1)
+    assert.equal(warnings[0].level, 'critical')
+    assert.equal(warnings[0].category, 'ahr')
+    assert.equal(warnings[0].ref, 'gtonline')
   })
 })
 

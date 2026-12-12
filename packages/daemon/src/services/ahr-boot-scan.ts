@@ -11,17 +11,16 @@ import { guardCheck, guarded, GuardRefusalError } from '../safety/guard.js'
 import { IdentityMismatchError } from '../safety/stable-id.js'
 import { cachedVgNames, notifyCacheHeldByConf, notifyCacheRecoveryFailed, recoverFailedAhrCache } from './ahr-cache.js'
 import { resumeExpansion } from './ahr-expand-resume.js'
-import { isSubvolLayoutMount, mountAhrPool, readAhrPoolLine } from './ahr-fstab.js'
+import { mountAhrPoolOwnLine } from './ahr-fstab.js'
 import { ahrGuard } from './ahr-guard.js'
 import { isIntentStale, isOwnedArray, normalizeMdUuid, pinnedUuids, poolPvNames, readAhrPoolIdentity, readNamedMdArrays } from './ahr-identity.js'
 import { defaultAhrIntentDir, listIntents, writeIntent } from './ahr-intent.js'
 import { mdadmChangeRefusal } from './ahr-mdadm-conf.js'
+import { BRING_ONLINE_CLAUSE } from './ahr-online.js'
 import { AhrTopologyUnreadableError, readAhrPools } from './ahr-topology.js'
-import { mountOptionTokens } from './fstab-entry.js'
 import { fstabFile } from './fstab-file.js'
 import { mdadmFile } from './mdadm-conf-file.js'
 import { ANAS_MD_EVENT_HOOK, mdadmConf } from './mdadm-conf-owner.js'
-import { mountTargetRefusal } from './mounts.js'
 import { pveNotify } from './pve-notify.js'
 import { UDEVADM, UDEVADM_SETTLE_BUDGET_MS, udevSettleArgs } from './udev-settle.js'
 
@@ -595,55 +594,48 @@ export async function ahrBootScan(executor: CommandExecutor, opts: BootScanOptio
           // never "could not drop the cache". And an fstab that could not be
           // READ is said so (P1), never reported as "no line".
           const fstabPath = opts.fstabPath ?? fstabFile.configuredPath()
-          const line = await readAhrPoolLine(executor, fstabPath, target.name)
           const leftUnmounted = async (why: string): Promise<void> => {
             await pveNotify(
               executor,
               'warning',
               `AHR pool not re-mounted: ${target.name}`,
               `ANAS dropped the failed read cache of pool '${target.name}' at start-up (the pool now runs uncached), but did not mount the pool: ${why} `
-              + `The pool's data is intact; it serves nothing until it is mounted — check its line in ${fstabPath} and mount it from the Hybrid RAID view.`,
+              + `The pool's data is intact; it serves nothing until it is mounted. Check its line in ${fstabPath}. ${BRING_ONLINE_CLAUSE} once the line is right.`,
             )
           }
-          if (line.kind === 'unreadable') {
-            log(`ahr.boot pool=${target.name} rung=mount result=skipped fstab=unreadable read=${line.detail}`)
-            await leftUnmounted(`${fstabPath} could not be read (${line.detail}), so the pool's configured mountpoint is unknown.`)
-          }
-          else if (line.kind === 'none') {
-            log(`ahr.boot pool=${target.name} rung=mount result=no-fstab-entry`)
-            await leftUnmounted(`${fstabPath} has no active line for the pool, and ANAS never invents a mount.`)
-          }
-          else if (line.kind === 'unresolved') {
-            // A line that could be the pool's and could not be resolved is
-            // never mounted — the boot never guesses — and the read says what
-            // it saw: a line it could not resolve, never "no line".
-            log(`ahr.boot pool=${target.name} rung=mount result=fstab-line-unresolved`)
-            await leftUnmounted(`${fstabPath} has no active line that resolves to the pool, and the device of one line could not be resolved (${line.entry.spec}), so ANAS does not mount on a guess.`)
-          }
-          else {
-            const entry = line.entry
-            const refusal = await mountTargetRefusal(entry.mountpoint)
-            if (refusal) {
-              log(`ahr.boot pool=${target.name} rung=mount result=refused detail=${refusal.message}`)
-              await leftUnmounted(`${refusal.message}.`)
-            }
-            else {
-              try {
-                // cr.52s-a: the line AS STORED rides the argv (its spec, type and
-                // every option the operator gave it), never ANAS's rebuilt defaults.
-                await mountAhrPool(executor, {
-                  name: target.name,
-                  mountpoint: entry.mountpoint,
-                  subvolLayout: isSubvolLayoutMount(mountOptionTokens(entry)),
-                }, entry)
-                log(`ahr.boot pool=${target.name} rung=mount result=ok`)
-              }
-              catch (err) {
-                const detail = err instanceof Error ? err.message : String(err)
-                log(`ahr.boot pool=${target.name} rung=mount result=failed detail=${detail}`)
-                await leftUnmounted(`mounting it at '${entry.mountpoint}' failed: ${detail}.`)
-              }
-            }
+          // The ONE mount step the Bring online act shares (cr5.on A1). Every
+          // outcome is logged and kept here — nothing it does throws into the
+          // cache-recover catch below.
+          const mount = await mountAhrPoolOwnLine(executor, fstabPath, target.name)
+          switch (mount.code) {
+            case 'fstab-unreadable':
+              log(`ahr.boot pool=${target.name} rung=mount result=skipped fstab=unreadable read=${mount.detail}`)
+              await leftUnmounted(`${fstabPath} could not be read (${mount.detail}), so the pool's configured mountpoint is unknown.`)
+              break
+            case 'no-line':
+              log(`ahr.boot pool=${target.name} rung=mount result=no-fstab-entry`)
+              await leftUnmounted(`${fstabPath} has no active line for the pool, and ANAS never invents a mount.`)
+              break
+            case 'line-unresolved':
+              // A line that could be the pool's and could not be resolved is
+              // never mounted — the boot never guesses — and the read says what
+              // it saw: a line it could not resolve, never "no line".
+              log(`ahr.boot pool=${target.name} rung=mount result=fstab-line-unresolved`)
+              await leftUnmounted(`${fstabPath} has no active line that resolves to the pool, and the device of one line could not be resolved (${mount.spec}), so ANAS does not mount on a guess.`)
+              break
+            case 'refused':
+              log(`ahr.boot pool=${target.name} rung=mount result=refused detail=${mount.message}`)
+              await leftUnmounted(`${mount.message}.`)
+              break
+            case 'mount-failed':
+              log(`ahr.boot pool=${target.name} rung=mount result=failed detail=${mount.detail}`)
+              await leftUnmounted(`mounting it at '${mount.mountpoint}' failed: ${mount.detail}.`)
+              break
+            case 'mounted':
+              // cr.52s-a: the line AS STORED rides the argv (its spec, type and
+              // every option the operator gave it), never ANAS's rebuilt defaults.
+              log(`ahr.boot pool=${target.name} rung=mount result=ok`)
+              break
           }
         }
         log(`ahr.boot pool=${target.name} rung=cache-recover uncached=${outcome.uncached} vgreduced=${outcome.vgReduced}`)

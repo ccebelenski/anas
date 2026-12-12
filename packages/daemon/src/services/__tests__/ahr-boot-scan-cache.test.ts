@@ -441,7 +441,7 @@ describe('ahr-boot-scan branch (d) — a cached pool whose cache PV is missing',
     const fstabPath = process.env.ANAS_FSTAB_PATH!
     const notice = notices(executor).find(n => n[1] === 'AHR pool not re-mounted: tank')
     assert.ok(notice, 'the operator is told')
-    assert.equal(notice![2], `ANAS dropped the failed read cache of pool 'tank' at start-up (the pool now runs uncached), but did not mount the pool: ${fstabPath} has no active line that resolves to the pool, and the device of one line could not be resolved (/dev/other/other-vol), so ANAS does not mount on a guess. The pool's data is intact; it serves nothing until it is mounted — check its line in ${fstabPath} and mount it from the Hybrid RAID view.`)
+    assert.equal(notice![2], `ANAS dropped the failed read cache of pool 'tank' at start-up (the pool now runs uncached), but did not mount the pool: ${fstabPath} has no active line that resolves to the pool, and the device of one line could not be resolved (/dev/other/other-vol), so ANAS does not mount on a guess. The pool's data is intact; it serves nothing until it is mounted. Check its line in ${fstabPath}. Use Bring online in the Hybrid RAID view once the line is right.`)
   })
 
   it('P-3 (fold 2) — a readable fstab whose only line could NOT be resolved logs fstab-line-unresolved, names the spec, and mounts nothing', async () => {
@@ -468,7 +468,7 @@ describe('ahr-boot-scan branch (d) — a cached pool whose cache PV is missing',
     const notice = notices(executor).find(n => n[1] === 'AHR pool not re-mounted: tank')
     assert.ok(notice, 'the operator is told')
     const fstabPath = process.env.ANAS_FSTAB_PATH!
-    assert.equal(notice![2], `ANAS dropped the failed read cache of pool 'tank' at start-up (the pool now runs uncached), but did not mount the pool: ${fstabPath} has no active line that resolves to the pool, and the device of one line could not be resolved (UUID=gone), so ANAS does not mount on a guess. The pool's data is intact; it serves nothing until it is mounted — check its line in ${fstabPath} and mount it from the Hybrid RAID view.`)
+    assert.equal(notice![2], `ANAS dropped the failed read cache of pool 'tank' at start-up (the pool now runs uncached), but did not mount the pool: ${fstabPath} has no active line that resolves to the pool, and the device of one line could not be resolved (UUID=gone), so ANAS does not mount on a guess. The pool's data is intact; it serves nothing until it is mounted. Check its line in ${fstabPath}. Use Bring online in the Hybrid RAID view once the line is right.`)
   })
 
   it('notifies that the pool came up uncached', async () => {

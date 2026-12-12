@@ -97,6 +97,17 @@ export const AhrPoolState = z.enum([
    */
   'unknown',
   'healthy',
+  /**
+   * An assembled, ACTIVE pool whose filesystem is not mounted (cr5.on, decision
+   * A): every band runs and the LV is active, but the kernel mount table — read
+   * — has no entry, so the pool serves nothing. It takes the place of `healthy`
+   * and ONLY of `healthy`: every rung above it (`failed`, `offline`, `unknown`,
+   * `readonly`, `degraded`, `expanding`, `building`, `rebuilding`, `scrubbing`)
+   * still wins and such a pool keeps its not-mounted advisory. A pool whose
+   * mount table could not be read is `unknown`, never this. Additive: an older
+   * panel renders the word as given.
+   */
+  'unmounted',
   'building',
   'degraded',
   'expanding',
@@ -549,6 +560,48 @@ export const AhrConfUnreadable = z.object({
 })
 export type AhrConfUnreadable = z.infer<typeof AhrConfUnreadable>
 
+/**
+ * One band mdadm.conf PINS that md is not running (cr5.on, decision B) — the
+ * evidence behind a {@link AhrNotAssembled} entry. `inactive`: an array with
+ * this UUID exists in /proc/mdstat and md did not start it (an inactive array
+ * lists every member it holds as a spare, GT-8); `members` are the device paths
+ * md lists there. `absent`: no array md lists carries this UUID at all. Never
+ * invented: a pin with no (well-formed) UUID makes no claim, and a UUID that
+ * was not found while ANY array read failed makes none either — the unread one
+ * may be that band.
+ */
+export const AhrNotAssembledBand = z.object({
+  /** Band index (1-based, from the ARRAY line's `<pool>-r<N>` name). */
+  band: z.number().int().positive(),
+  /** The device the ARRAY line pins, e.g. "/dev/md/tank-r1". */
+  device: DevicePath,
+  /** The pinned md array UUID (canonical lowercase form — the identity compared). */
+  uuid: MdUuid,
+  /** `inactive` = md assembled it but did not start it; `absent` = md lists no such array. */
+  shape: z.enum(['inactive', 'absent']),
+  /** Device paths md lists for an inactive band; empty for an absent one. */
+  members: z.array(DevicePath),
+})
+export type AhrNotAssembledBand = z.infer<typeof AhrNotAssembledBand>
+
+/**
+ * A pool mdadm.conf PINS that the read built NO pool row for (cr5.on, decision
+ * B): at least one pinned band is not running and no row explains the pool —
+ * every band of it is stopped or assembled-but-not-started, so the pool list
+ * hides it while its pins vouch it exists. It rides the GET /v1/ahr list
+ * beside `ahrConfUnreadable`, additive; it is NEVER a pool row (a row would
+ * claim a state, sizes and arrays the read does not have). A pool named in
+ * `unreadable` is NOT also listed here: a read that could not see the pool
+ * makes no "none is running" claim.
+ */
+export const AhrNotAssembled = z.object({
+  /** The pool the pins name. */
+  name: PoolName,
+  /** The pinned bands md is not running, bands ascending (at least one). */
+  bands: z.array(AhrNotAssembledBand).min(1),
+})
+export type AhrNotAssembled = z.infer<typeof AhrNotAssembled>
+
 /** An AHR pool (GET /v1/ahr/:name — the full §3 structure). */
 export const AhrPool = z.object({
   /** Pool name — also the VG name and the md-name prefix. */
@@ -607,13 +660,14 @@ export const AhrPool = z.object({
    * are unavailable; there is NO migration verb (destroy/recreate is the
    * migration). Read live from the mount's `subvol=` option — the system is the
    * source of truth (§5.3); an unmounted pool cannot advertise the layout and
-   * reports `false`.
+   * reports `null`.
    *
-   * `null` (cr3 review 3): the kernel mount table could not be read, so the
-   * mount's `subvol=` option is unknown — never `false`, which told the
-   * operator a snapshot-layout pool "uses the pre-snapshot flat layout" and to
-   * destroy it. Comes with `state: 'unknown'`. Additive: an older panel reads
-   * null as falsy (no snapshot verbs), the safe side.
+   * `null` in the two shapes that read nothing: the kernel mount table could
+   * not be read (comes with `state: 'unknown'`), or the pool is not mounted
+   * (cr4 D-30: a flat pool and an unmounted one are indistinguishable without
+   * a mount). Never `false`, which told the operator a snapshot-layout pool
+   * "uses the pre-snapshot flat layout" and to destroy it. Additive: an older
+   * panel reads null as falsy (no snapshot verbs), the safe side.
    */
   subvolLayout: z.boolean().nullable(),
   /**

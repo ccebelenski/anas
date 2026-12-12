@@ -11,6 +11,7 @@ import { PRUNED_NAMES_PER_DATASET, ScheduleId, snapshotFireShapeIssues, Snapshot
 import { readZpoolNames, zfsUnavailableRefusal } from '../parsers/zpool-list.js'
 import { ConfirmStore } from '../safety/confirm.js'
 import { guardCheck, guardConfirm, guarded, scheduleClaim, sendRefusal } from '../safety/guard.js'
+import { BRING_ONLINE_CLAUSE } from '../services/ahr-online.js'
 import { readAhrPools } from '../services/ahr-topology.js'
 import { loadPveFootprint, ownershipRefusal, pveDescendantsUnlistedMessage, pveRecursiveRefusalMessage } from '../services/pve-footprint.js'
 import { notifyScheduleRun } from '../services/snapshot-notify.js'
@@ -317,7 +318,7 @@ export async function scheduleRoutes(server: FastifyInstance, opts: ScheduleRout
     // cr4 D-30: an UNMOUNTED pool's layout reads null as well, and it is not
     // the flat layout — point at the mount before anything else.
     if (!pool.mounted) {
-      reply.code(409).send({ error: { code: 'CONFLICT', message: `AHR pool '${target.pool}' is not mounted, so its layout cannot be read. Mount it from the Hybrid RAID view, then try again - nothing was changed` } })
+      reply.code(409).send({ error: { code: 'CONFLICT', message: `AHR pool '${target.pool}' is not mounted, so ANAS cannot read its layout. ${BRING_ONLINE_CLAUSE}, then try again - nothing was changed` } })
       return false
     }
     // cr3 (merge): null is "the mount table could not be read", not the flat layout.

@@ -1,5 +1,6 @@
 import type { CommandExecutor } from '../executor/types.js'
 import type { MdadmArrayPin, MdadmConfDoc } from '../parsers/mdadm-conf.js'
+import type { AhrArrayName } from '../parsers/mdadm-detail.js'
 import type { ReloadReport } from './service-reload.js'
 import { getArrays, getProgram, MdadmConfValueError, parseMdadmConfDoc, removeArray, removeProgram, serializeMdadmConfDoc, upsertArray, upsertProgram } from '../parsers/mdadm-conf.js'
 import { matchAhrArrayName } from '../parsers/mdadm-detail.js'
@@ -46,16 +47,23 @@ export const ANAS_MD_EVENT_HOOK = '/usr/local/bin/anas-md-event'
 const PIN_DEVICE_RE = /^\/dev\/md\/(.+)$/
 
 /**
- * The AHR pool an ARRAY line names — device `/dev/md/<pool>-r<N>` (the form
+ * The AHR array an ARRAY line names — device `/dev/md/<pool>-r<N>` (the form
  * ANAS pins), falling back to a `name=` token (homehost-tolerant) — or null
- * when the line is not AHR-shaped at all. Purely a naming-convention test,
+ * when the line is not AHR-shaped at all. ONE derivation of the pool and band
+ * an ARRAY line names; {@link ahrArrayLinePool} is its pool half.
+ */
+export function ahrArrayLineName(a: { device: string, name?: string }): AhrArrayName | null {
+  const byDevice = a.device.match(PIN_DEVICE_RE)
+  return (byDevice !== null ? matchAhrArrayName(byDevice[1]) : null) ?? (a.name !== undefined ? matchAhrArrayName(a.name) : null)
+}
+
+/**
+ * The AHR pool an ARRAY line names. Purely a naming-convention test,
  * deliberately conservative for the hook-retirement check: any line still
  * wearing an AHR array name keeps ANAS's monitor hook in place.
  */
 export function ahrArrayLinePool(a: { device: string, name?: string }): string | null {
-  const byDevice = a.device.match(PIN_DEVICE_RE)
-  const named = (byDevice !== null ? matchAhrArrayName(byDevice[1]) : null) ?? (a.name !== undefined ? matchAhrArrayName(a.name) : null)
-  return named?.pool ?? null
+  return ahrArrayLineName(a)?.pool ?? null
 }
 
 /** What the ARRAY lines did in one change: how many moved, and what the PROGRAM line did. */

@@ -1,9 +1,9 @@
 import type { MountEntry } from '@anas/shared'
 import type { CommandExecutor } from '../executor/types.js'
-import { ahrLvPath } from './ahr-paths.js'
-import { directMountOptionArgs } from './fstab-entry.js'
+import { ahrLvPath, dmName } from './ahr-paths.js'
+import { directMountOptionArgs, mountOptionTokens } from './fstab-entry.js'
 import { fstabMounts } from './fstab-owner.js'
-import { mountThroughOpenedDir } from './mounts.js'
+import { mountTargetRefusal, mountThroughOpenedDir } from './mounts.js'
 
 /** The `@data` subvolume — the mounted tree of a subvol-layout pool (§12). */
 export const SUBVOL_DATA = '@data'
@@ -176,6 +176,26 @@ const SPEC_DEVICE_DIRS: readonly { prefix: string, dir: string }[] = [
 const SPEC_TAG_RE = /^([A-Z][A-Z0-9_]*)=/
 /** A double-quoted fstab value: `UUID="..."` — the parser leaves the quotes on, so strip them once here. */
 const SPEC_QUOTED_RE = /^"(.*)"$/
+/** `/dev/<vg>/<lv>`: LVM's own link to a volume, by name. */
+const LV_LINK_RE = /^\/dev\/([^/]+)\/([^/]+)$/
+
+/**
+ * Does a device path NAME a device-mapper volume other than the pool's? LVM
+ * links every volume as `/dev/<vg>/<lv>` and `/dev/mapper/<dm name>`, and a
+ * name is one volume's on a node, so a path spelled for another name (PVE's
+ * `/dev/pve/root`, `/dev/mapper/pve-swap`) is another volume's whatever the
+ * read of the pool's own volume saw. udev's own links (`/dev/disk/by-*`,
+ * `/dev/block/<maj>:<min>`) name no volume, so they are never judged here.
+ */
+function namesAnotherVolume(path: string, name: string): boolean {
+  const link = LV_LINK_RE.exec(path)
+  if (link === null || link[1] === 'disk' || link[1] === 'block')
+    return false
+  return link[1] === 'mapper' ? link[2] !== dmName(name, `${name}-vol`) : path !== ahrLvPath(name)
+}
+
+/** An LVM volume's node is ALWAYS a device-mapper node (cr5.on G2), whatever the failed volume read saw. */
+const DM_NODE_RE = /^\/dev\/dm-\d+$/
 
 /** How one fstab spec reads: a device path, a tag ANAS does not know, or not a device at all. */
 type SpecPath
@@ -207,10 +227,16 @@ function specPath(spec: string): SpecPath {
  * with no command; every other block-device spec resolves through `realpath`
  * and compares its node with the LV's. A spec that is not a block device is
  * another device's line by definition; a tag ANAS cannot look up (`FOO=bar`)
- * is `unresolved`, never `other` — ANAS cannot see what it names. A resolve
- * that could not happen — the pool's volume absent, the spec's path absent, an
- * exec that failed — is `unresolved`, never `other` and never `pool`: a read
- * that could not see never claims a line either way.
+ * is `unresolved`, never `other` — ANAS cannot see what it names. A spec
+ * whose own path does not resolve is `unresolved`, never `other` and never
+ * `pool`.
+ *
+ * When the pool's own volume did not resolve (cr5.on G2), the answer is a
+ * STRUCTURAL fact, not a guess: an LVM volume's node is always a device-mapper
+ * node, `/dev/dm-<N>`. A spec that resolved to any OTHER node cannot be the
+ * volume, whatever happened to the volume's own read, so it is `other`; a spec
+ * that resolved to a `/dev/dm-<N>` node is `unresolved`, because ANAS could not
+ * resolve the pool's volume and so cannot tell whether that node is it.
  */
 export type SpecOwner
   = | { code: 'pool' }
@@ -227,8 +253,15 @@ export type SpecOwner
  * pool's line. A spec that is not a block device names another device by
  * definition, and a tag ANAS cannot look up names a device ANAS cannot see:
  * both are judged without a command, one `other` and one `unresolved`. A
- * resolve that could not happen is `unresolved`, never `other` and never
- * `pool`.
+ * spec that cannot be resolved at all is `unresolved`, never `other` and
+ * never `pool`.
+ *
+ * When the pool's volume did not resolve (cr5.on G2), a resolved spec is
+ * judged by its node's FORM, never by what the failed volume read might have
+ * seen: an LVM volume is always a device-mapper node (`/dev/dm-<N>`), so a
+ * spec resolving to any other node is `other`, and one resolving to a
+ * `/dev/dm-<N>` node is `unresolved` — ANAS could not resolve the volume, so
+ * it cannot tell whether that node is it.
  */
 async function resolvePoolSpecs(
   executor: CommandExecutor,
@@ -255,16 +288,29 @@ async function resolvePoolSpecs(
     }
     if (lvNode === undefined)
       lvNode = await resolveDeviceNode(executor, lvSpec)
-    if (lvNode === null) {
-      owners.set(spec, { code: 'unresolved', reason: `the volume of pool '${name}' (${lvSpec}) could not be resolved` })
+    const specNode = await resolveDeviceNode(executor, path.path)
+    if (specNode === null) {
+      owners.set(spec, { code: 'unresolved', reason: `${path.path} could not be resolved` })
       continue
     }
-    const specNode = await resolveDeviceNode(executor, path.path)
-    owners.set(spec, specNode === null
-      ? { code: 'unresolved', reason: `${path.path} could not be resolved` }
-      : specNode === lvNode
-        ? { code: 'pool' }
+    // The pool's own volume did not resolve (cr5.on G2). An LVM volume's node
+    // is ALWAYS a device-mapper node, so a spec that resolved to any other
+    // node is provably another device's line, and one that resolved to a
+    // `/dev/dm-<N>` node could be the volume ANAS could not resolve. Neither
+    // answer depends on what failed in the volume's own read (a realpath that
+    // could not run and a realpath that exited non-zero are the same null).
+    if (lvNode === null) {
+      owners.set(spec, DM_NODE_RE.test(specNode) && !namesAnotherVolume(path.path, name)
+        ? { code: 'unresolved', reason: `ANAS could not resolve the pool's volume (${lvSpec}), so it cannot tell whether ${specNode} is it` }
         : { code: 'other', device: specNode })
+      continue
+    }
+    // A spec that RESOLVES to the pool's node is the pool's line; one that
+    // resolves to any other device is another device's line. `unresolved`
+    // stays for a spec that cannot be resolved at all (cr5.on H4: a down
+    // volume used to make every line unresolved, which deferred the pool's
+    // missing line to the act).
+    owners.set(spec, specNode === lvNode ? { code: 'pool' } : { code: 'other', device: specNode })
   }
   return { owners, volume: lvNode === undefined ? 'not-asked' : lvNode === null ? 'unresolved' : 'resolved' }
 }
@@ -572,7 +618,7 @@ export async function mountAhrPool(
   // layout that could not be read (null) is never guessed into a mount. Null
   // means the pool is not mounted, or the kernel mount table did not answer.
   if (line === null && pool.subvolLayout === null)
-    throw new Error(`pool '${pool.name}' has no fstab line, and its subvolume layout could not be read (the pool is not mounted, or the kernel mount table did not answer) — not mounting it with guessed options. Mount it from the Hybrid RAID view if it is not mounted, or retry once the kernel mount table can be read`)
+    throw new Error(`pool '${pool.name}' has no fstab line, and ANAS could not read its subvolume layout (the pool is not mounted, or the kernel mount table did not answer) — not mounting it with guessed options. Write the pool's line into the node's fstab (its device is '${ahrLvPath(pool.name)}'), or retry once ANAS can read the kernel mount table`)
   const entry = line ?? ahrFstabEntry(pool.name, pool.mountpoint, pool.subvolLayout === true)
   // The SOURCE is always the pool's volume by its own path, whatever the line
   // spells (ground truth 2026-11-28, util-linux 2.41: `mount -c` — which the
@@ -584,6 +630,88 @@ export async function mountAhrPool(
   const r = await mountThroughOpenedDir(executor, pool.mountpoint, args)
   if (r.exitCode !== 0)
     throw new Error(r.stderr.trim() || `mount exited ${r.exitCode}`)
+}
+
+/** One mount of the pool's own fstab line — {@link mountAhrPoolOwnLine}'s answer. */
+export type MountOwnLineOutcome
+  = | { code: 'mounted', mountpoint: string }
+    | { code: 'fstab-unreadable', detail: string }
+    | { code: 'no-line' }
+    | { code: 'line-unresolved', spec: string }
+    | { code: 'refused', message: string }
+    | { code: 'mount-failed', mountpoint: string, detail: string }
+
+/** The pool's own line, resolved and gate-checked: everything short of the mount (cr5.on fold F10). */
+export type AhrPoolLineResolution
+  = | { code: 'line', entry: MountEntry }
+    | { code: 'fstab-unreadable', detail: string }
+    | { code: 'no-line' }
+    // A line that could be the pool's and could not be judged still names a
+    // mountpoint: a caller that guards that path (a placeholder LUN, a mount
+    // lock) can use it even while the line is unresolved (cr5.on H5).
+    | { code: 'line-unresolved', spec: string, mountpoint: string }
+    | { code: 'refused', message: string }
+
+/**
+ * Resolve the pool's own fstab line as stored ({@link readAhrPoolLine}) and
+ * run its mountpoint through the stored-path gate ({@link mountTargetRefusal}),
+ * WITHOUT mounting. Bring online asks this before its first act, so an
+ * unreadable file, a missing line and a refused target stop it while nothing
+ * has run (fold F11); the mount step below calls it, then mounts. A
+ * `line-unresolved` answer is the caller's to judge (with the volume down a
+ * line may resolve only once the volume is active).
+ */
+export async function resolveAhrPoolLine(
+  executor: CommandExecutor,
+  fstabPath: string,
+  name: string,
+): Promise<AhrPoolLineResolution> {
+  const line = await readAhrPoolLine(executor, fstabPath, name)
+  if (line.kind === 'unreadable')
+    return { code: 'fstab-unreadable', detail: line.detail }
+  if (line.kind === 'none')
+    return { code: 'no-line' }
+  if (line.kind === 'unresolved')
+    return { code: 'line-unresolved', spec: line.entry.spec, mountpoint: line.entry.mountpoint }
+  const refusal = await mountTargetRefusal(line.entry.mountpoint)
+  if (refusal)
+    return { code: 'refused', message: refusal.message }
+  return { code: 'line', entry: line.entry }
+}
+
+/**
+ * The ONE mount step every door that mounts a pool's OWN line shares (cr5.on
+ * A1): the boot cache rung and Bring online. {@link resolveAhrPoolLine} reads
+ * the line and gates its mountpoint, then the mount is {@link mountAhrPool}
+ * with the line as stored. It answers a code per outcome and never throws for
+ * them; a caller that cannot mount says its own sentence.
+ *
+ * `say`, when given, receives the mountpoint immediately before the mount
+ * runs — the act's progress line, which needs the mountpoint only the line
+ * read knows. The boot rung passes none and keeps its own log lines.
+ */
+export async function mountAhrPoolOwnLine(
+  executor: CommandExecutor,
+  fstabPath: string,
+  name: string,
+  say?: (message: string) => void,
+): Promise<MountOwnLineOutcome> {
+  const resolved = await resolveAhrPoolLine(executor, fstabPath, name)
+  if (resolved.code !== 'line')
+    return resolved
+  const entry = resolved.entry
+  say?.(`Mounting '${entry.mountpoint}'`)
+  try {
+    await mountAhrPool(executor, {
+      name,
+      mountpoint: entry.mountpoint,
+      subvolLayout: isSubvolLayoutMount(mountOptionTokens(entry)),
+    }, entry)
+  }
+  catch (err) {
+    return { code: 'mount-failed', mountpoint: entry.mountpoint, detail: err instanceof Error ? err.message : String(err) }
+  }
+  return { code: 'mounted', mountpoint: entry.mountpoint }
 }
 
 /**

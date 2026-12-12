@@ -1,4 +1,4 @@
-import type { AhrLayoutPreview, AhrPool, AhrUnreadable } from '@anas/shared'
+import type { AhrLayoutPreview, AhrNotAssembled, AhrPool, AhrUnreadable } from '@anas/shared'
 import type { ExecResult } from '../../executor/types.js'
 import assert from 'node:assert/strict'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -390,5 +390,52 @@ describe('D12 — /ahr read failure shapes', () => {
     assert.equal(res.statusCode, 500)
     assert.equal((res.json() as { code: string }).code, 'EACCES')
     await server.close()
+  })
+})
+
+// ---- cr5.on (a) decision B — the list reply carries `notAssembled` ---------
+describe('GET /v1/ahr — notAssembled (cr5.on decision B)', () => {
+  let dir: string
+  let conf: string
+  let server: ReturnType<typeof createServer>
+
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'anas-on-a-route-'))
+    conf = join(dir, 'mdadm.conf')
+    process.env.ANAS_MDADM_CONF = conf
+    await writeFile(conf, 'ARRAY /dev/md/gtonline-r1 metadata=1.2 UUID=ecb89235:d80cb00c:cbafbee6:23e0aeba\n'
+    + 'ARRAY /dev/md/gtonline-r2 metadata=1.2 UUID=596b55ba:985b6124:24a87fad:a40a78cb\n')
+    server = createServer({ mock: true, logger: false })
+    await server.ready()
+    // n1 N3b: both bands stopped — /proc/mdstat is empty while the pins remain.
+    const executor = (server as unknown as { executor: MockExecutor }).executor
+    executor.prependFixture({ command: '/usr/bin/cat', args: MDSTAT_CAT_ARGS, result: { stdout: 'unused devices: <none>\n', stderr: '', exitCode: 0 } })
+  })
+
+  afterEach(async () => {
+    await server.close()
+    delete process.env.ANAS_MDADM_CONF
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  it('the list carries the pinned pool beside the (empty) rows — additive, never a row', async () => {
+    const res = await server.inject({ method: 'GET', url: '/v1/ahr' })
+    assert.equal(res.statusCode, 200, res.body)
+    const body = res.json() as { data: AhrPool[], notAssembled?: AhrNotAssembled[] }
+    assert.deepEqual(body.data, [], 'never a pool row')
+    assert.equal(body.notAssembled?.length, 1)
+    assert.equal(body.notAssembled![0].name, 'gtonline')
+    assert.deepEqual(body.notAssembled![0].bands.map(b => ({ band: b.band, shape: b.shape })), [
+      { band: 1, shape: 'absent' },
+      { band: 2, shape: 'absent' },
+    ])
+  })
+
+  it('no pins → no field', async () => {
+    await writeFile(conf, '')
+    const res = await server.inject({ method: 'GET', url: '/v1/ahr' })
+    assert.equal(res.statusCode, 200, res.body)
+    const body = res.json() as { notAssembled?: unknown }
+    assert.equal(body.notAssembled, undefined)
   })
 })

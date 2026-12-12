@@ -42,7 +42,7 @@ const GUID = '5823146802312415237'
 const VG_UUID = 'c4Wd2E-1lQp-KdV8-fQ2k-3HbN-9zQe-Lx7T9a'
 const AHR0 = { name: 'ahr0', mountpoint: '/mnt/anas-ahr/ahr0', vg: { uuid: VG_UUID } } as unknown as AhrPool
 /** A readable topology of exactly these pools (no unreadable pool, no stray). */
-const topologyOf = (pools: AhrPool[]) => ({ pools, unreadable: [], strays: [], mountsKnown: true })
+const topologyOf = (pools: AhrPool[]) => ({ pools, unreadable: [], strays: [], mountsKnown: true, notAssembled: [] })
 
 const ok = (stdout: string) => ({ stdout, stderr: '', exitCode: 0 })
 const fail = (stderr: string) => ({ stdout: '', stderr, exitCode: 1 })

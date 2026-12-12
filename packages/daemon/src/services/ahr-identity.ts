@@ -1,20 +1,21 @@
-import type { AhrExpansionIntent, AhrPool } from '@anas/shared'
+import type { AhrExpansionIntent, AhrNotAssembledBand, AhrPool } from '@anas/shared'
 import type { CommandExecutor, ExecResult } from '../executor/types.js'
 import type { LvmPv, LvmVg } from '../parsers/lvm-report.js'
-import type { MdadmDetailExport } from '../parsers/mdadm-detail.js'
+import type { MdadmDetailExport, MdadmMemberRole } from '../parsers/mdadm-detail.js'
 import type { MdstatArray } from '../parsers/mdstat.js'
-import type { MdadmPin } from './mdadm-conf-owner.js'
-import { PoolName } from '@anas/shared'
-import { parsePvsReport, parseVgsReport, PVS_ARGS, VGS_ARGS } from '../parsers/lvm-report.js'
-import { matchAhrArrayName, mdadmExamineExportArgs, parseMdadmDetailExport } from '../parsers/mdadm-detail.js'
-import { isMdPvName, matchCachePartitionLabel, poolOfCacheLabel, UNKNOWN_PV_NAME } from './ahr-cache-state.js'
-import { matchPartitionLabel } from './ahr-geometry.js'
 // The md read, its error and the md UUID / pin / PV-name facts moved to
 // ahr-md.ts (ahr.r1), which imports neither this module nor ahr-topology.
 // They are re-exported below so no other file's import changes.
+import type { ReadMdArray, UnreadMdArray } from './ahr-md.js'
+import type { MdadmPin } from './mdadm-conf-owner.js'
+import { PoolName } from '@anas/shared'
+import { parsePvsReport, parseVgsReport, PVS_ARGS, VGS_ARGS } from '../parsers/lvm-report.js'
+import { matchAhrArrayName, mdadmExamineArgs, mdadmExamineExportArgs, parseMdadmDetailExport, parseMdadmMemberRole } from '../parsers/mdadm-detail.js'
+import { isMdPvName, matchCachePartitionLabel, poolOfCacheLabel, UNKNOWN_PV_NAME } from './ahr-cache-state.js'
+import { matchPartitionLabel } from './ahr-geometry.js'
 import { AhrTopologyUnreadableError, canonicalMdUuid, normalizeMdUuid, pinnedUuids, poolPvNames, readMdArrays, readMdstat } from './ahr-md.js'
 import { mdadmFile } from './mdadm-conf-file.js'
-import { mdadmConf } from './mdadm-conf-owner.js'
+import { ahrArrayLineName, mdadmConf } from './mdadm-conf-owner.js'
 import { BLKID_AMBIVALENT, BLKID_FOUND, BLKID_NOTHING, blkidContentSignatures } from './partition-device.js'
 
 export { canonicalMdUuid, normalizeMdUuid, pinnedUuids, poolPvNames }
@@ -85,6 +86,157 @@ export async function readPoolBandCount(pool: string, arraysSeen: number, mdadmC
   if (read.code === 'unreadable')
     return null
   return poolBandCount(pool, arraysSeen, read.code === 'ok' ? read.pins : [])
+}
+
+/**
+ * Which bands mdadm.conf PINS md is not running (cr5.on decision B) — the ONE
+ * owner of that fact. The topology names them in an offline advisory and
+ * builds its `notAssembled` list from the same answer, so the two cannot
+ * disagree. For every ARRAY line that names an AHR pool and carries a
+ * well-formed UUID:
+ *
+ *  - a read array with that UUID that mdstat says is ACTIVE is running — no
+ *    claim (when the UUID is live twice, an active array wins over an inactive
+ *    one);
+ *  - a read array with that UUID md did not start is `inactive`, with the
+ *    member devices md lists for it;
+ *  - no read array with that UUID is `absent` — but ONLY while every array
+ *    read succeeded: with ANY array unread, the band it could not read may be
+ *    the unread one, so a UUID not found makes no claim (a read that could not
+ *    see never says "not running").
+ *
+ * A pin with no UUID — or one whose UUID is not an md UUID — makes no claim: it
+ * cannot be compared. Keyed by pool name, bands ascending; an absent or
+ * unreadable mdadm.conf is no pins, so the caller passes `[]` and gets an
+ * empty map.
+ */
+export function pinnedBandsNotRunning(
+  pins: MdadmPin[],
+  md: { read: ReadMdArray[], unread: UnreadMdArray[] },
+): Map<string, AhrNotAssembledBand[]> {
+  const out = new Map<string, AhrNotAssembledBand[]>()
+  for (const [pool, bands] of pinnedBandsState(pins, md)) {
+    out.set(pool, bands.map(b => ({
+      band: b.band,
+      device: b.device,
+      uuid: b.uuid,
+      shape: b.shape,
+      members: b.members,
+    })))
+  }
+  return out
+}
+
+/**
+ * One pinned band md is not running, with the array md holds for it: the SAME
+ * answer {@link pinnedBandsNotRunning} carries to the API, plus the live array
+ * row (`mdstat` members and kernel name) a verb needs to act on an `inactive`
+ * band. Absent for an `absent` band — md holds nothing to show.
+ */
+export interface PinnedBandState extends AhrNotAssembledBand {
+  /** The read array carrying the band's UUID, for an `inactive` band. */
+  live?: ReadMdArray
+}
+
+/**
+ * {@link pinnedBandsNotRunning}'s derivation, kept as its own answer so the
+ * owner stays one: the API projection strips `live`, Bring online reads it.
+ */
+export function pinnedBandsState(
+  pins: MdadmPin[],
+  md: { read: ReadMdArray[], unread: UnreadMdArray[] },
+): Map<string, PinnedBandState[]> {
+  const liveByUuid = new Map<string, ReadMdArray>()
+  for (const array of md.read) {
+    const uuid = canonicalMdUuid(array.detail.uuid)
+    if (uuid === null)
+      continue
+    const seen = liveByUuid.get(uuid)
+    // One UUID can be live twice (a stale-superblock reassembly). A band is
+    // running when ANY array with its UUID is active, so an active array
+    // replaces an earlier inactive one; otherwise the first read wins.
+    if (seen === undefined || (!seen.mdstat.active && array.mdstat.active))
+      liveByUuid.set(uuid, array)
+  }
+  const everyArrayRead = md.unread.length === 0
+  const out = new Map<string, PinnedBandState[]>()
+  // A duplicated pin (the same ARRAY line twice) claims the band once.
+  const claimed = new Set<string>()
+  for (const pin of pins) {
+    const named = ahrArrayLineName(pin)
+    if (named === null)
+      continue
+    const uuid = canonicalMdUuid(pin.uuid)
+    if (uuid === null)
+      continue
+    const key = `${named.pool}:${uuid}`
+    if (claimed.has(key))
+      continue
+    claimed.add(key)
+    const live = liveByUuid.get(uuid)
+    let band: PinnedBandState
+    if (live === undefined) {
+      if (!everyArrayRead)
+        continue
+      band = { band: named.band, device: pin.device, uuid, shape: 'absent', members: [] }
+    }
+    else if (live.mdstat.active) {
+      continue
+    }
+    else {
+      band = { band: named.band, device: pin.device, uuid, shape: 'inactive', members: live.detail.members.map(m => m.dev), live }
+    }
+    const list = out.get(named.pool) ?? []
+    list.push(band)
+    out.set(named.pool, list)
+  }
+  for (const list of out.values())
+    list.sort((a, b) => a.band - b.band)
+  return out
+}
+
+/**
+ * The pinned bands of `pool`, canonical UUID → band number: what a caller
+ * labels a live array with (cr5.on fold F16). ONE derivation beside
+ * {@link pinnedBandsState}, so no caller loops over the pins itself. A pin
+ * with no UUID, or one whose UUID is not an md UUID, is skipped (it cannot be
+ * compared).
+ */
+export function pinnedBandNumbers(pins: MdadmPin[], pool: string): Map<string, number> {
+  const out = new Map<string, number>()
+  for (const pin of pins) {
+    const named = ahrArrayLineName(pin)
+    if (named === null || named.pool !== pool)
+      continue
+    const uuid = canonicalMdUuid(pin.uuid)
+    if (uuid !== null)
+      out.set(uuid, named.band)
+  }
+  return out
+}
+
+/**
+ * The least number of members a band of `level` with `devices` configured
+ * slots can run with (cr5.on A2): raid1 runs on 1, raid5 on n-1, raid6 on
+ * n-2. Any other level, or a count the read did not carry, is `null` —
+ * UNKNOWN, and a caller that would start a band refuses rather than guess. The
+ * level and the count come from `mdadm --examine --export` of a member
+ * (capture n5 R0: MD_LEVEL and MD_DEVICES name the FULL slot count even while
+ * members are missing).
+ *
+ * `mdCannotRebuild` is a different question: it reads an ACTIVE array's mdstat
+ * counts to say whether md can still rebuild a member. This answers what an
+ * assembled-but-not-started band needs before `mdadm --run`.
+ */
+export function bandRunNeed(level: string | null, devices: number | null): number | null {
+  if (level === null || devices === null || devices < 1)
+    return null
+  switch (level) {
+    case 'raid1': return 1
+    case 'raid5': return devices - 1
+    case 'raid6': return devices - 2
+    default: return null
+  }
 }
 
 /** The facts the ownership rule reads about one live `<pool>-r<N>`-named array. */
@@ -258,16 +410,76 @@ export function ownsUuid(identity: Pick<AhrPoolIdentity, 'uuids'>, uuid: string 
 }
 
 /**
- * The md identity INSIDE one partition (`mdadm --examine --export`): the array
- * UUID and superblock name, or nulls when the partition carries no md
- * superblock (or could not be read — the same answer, and the closed one).
+ * What one member's superblock says about its array — {@link examineMember}'s
+ * answer, a discriminated union on `outcome` so a failed read cannot be
+ * mistaken for null facts and `failure` only exists where it does (c3 review
+ * G4). `failed` is a NON-ZERO exit — the command ran and could not show a
+ * superblock (an absent one, or an unreadable device). A caller that KNOWS md
+ * lists the device as a member (Bring online) reads `failed` as a read that
+ * could not see (cr5.on H7).
  */
-export async function examineMember(executor: CommandExecutor, device: string): Promise<{ uuid: string | null, name: string | null }> {
+export type ExaminedMember
+  = | {
+    outcome: 'answered'
+    /** The array UUID, lowercase canonical form. */
+    uuid: string | null
+    /** The superblock name (possibly homehost-prefixed). */
+    name: string | null
+    /** MD_LEVEL, e.g. "raid5". */
+    level: string | null
+    /** MD_DEVICES — the array's configured slot count, even while members are missing. */
+    devices: number | null
+    /** MD_EVENTS — the member's event count; null when the read did not carry it. */
+    events: number | null
+  }
+  | {
+    outcome: 'failed'
+    /** The failed command's stderr and exit, for a caller's sentence. */
+    failure: { stderr: string, exitCode: number }
+  }
+
+/**
+ * The md identity INSIDE one partition (`mdadm --examine --export`): the array
+ * UUID, superblock name, level, configured slot count and event count; nulls
+ * when the partition carries no md superblock (or could not be read — the same
+ * nulls). The level and count are what {@link bandRunNeed} needs (cr5.on A2;
+ * capture n5 R0), the event count tells a STALE member from a present one (H6,
+ * capture n7c/n7f), and this is the ONE examine call site.
+ *
+ * `outcome` tells "the command failed" from "it answered" WITHOUT matching
+ * stderr: mdadm exits non-zero both for a partition with no superblock and for
+ * an I/O error, so only the caller's own knowledge that md lists the device
+ * as a member can say the failure is a read that could not see.
+ */
+export async function examineMember(executor: CommandExecutor, device: string): Promise<ExaminedMember> {
   const res = await executor.exec(MDADM, mdadmExamineExportArgs(device))
   if (res.exitCode !== 0)
-    return { uuid: null, name: null }
+    return { outcome: 'failed', failure: { stderr: res.stderr, exitCode: res.exitCode } }
   const parsed = parseMdadmDetailExport(res.stdout)
-  return { uuid: parsed.uuid ? normalizeMdUuid(parsed.uuid) : null, name: parsed.name }
+  return { outcome: 'answered', uuid: parsed.uuid ? normalizeMdUuid(parsed.uuid) : null, name: parsed.name, level: parsed.level, devices: parsed.devices, events: parsed.events }
+}
+
+/** What one member's `mdadm --examine <dev>` role read answered — {@link examineMemberRole}'s answer. */
+export type ExaminedMemberRole
+  = | { outcome: 'answered', role: MdadmMemberRole }
+    | { outcome: 'failed', failure: { stderr: string, exitCode: number } }
+
+/**
+ * The role a member plays in its band (`Device Role :`), read from
+ * `mdadm --examine <dev>` with no `--export` (cr5.on G1): a hot spare's export
+ * is identical in shape to a data member's, so this plain-text line is the one
+ * source of the fact. Its own call site, separate from {@link examineMember},
+ * because most callers of the identity read need only the UUID.
+ *
+ * `outcome` tells "the command failed" from "it answered", the same way
+ * {@link examineMember} does: only a caller that KNOWS md lists the device can
+ * call a non-zero exit a read that could not see.
+ */
+export async function examineMemberRole(executor: CommandExecutor, device: string): Promise<ExaminedMemberRole> {
+  const res = await executor.exec(MDADM, mdadmExamineArgs(device))
+  if (res.exitCode !== 0)
+    return { outcome: 'failed', failure: { stderr: res.stderr, exitCode: res.exitCode } }
+  return { outcome: 'answered', role: parseMdadmMemberRole(res.stdout) }
 }
 
 /** What one partition is, relative to a pool. */
@@ -331,7 +543,8 @@ export async function classifyPartitionWithReason(
   identity: Pick<AhrPoolIdentity, 'uuids'>,
   device: string,
 ): Promise<{ verdict: PartitionVerdict, reason: string | null }> {
-  const { uuid } = await examineMember(executor, device)
+  const examined = await examineMember(executor, device)
+  const uuid = examined.outcome === 'answered' ? examined.uuid : null
   if (uuid !== null)
     return { verdict: ownsUuid(identity, uuid) ? 'ours' : 'foreign', reason: null }
   let sig: ExecResult

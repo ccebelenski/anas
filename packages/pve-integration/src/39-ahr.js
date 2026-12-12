@@ -62,6 +62,11 @@
     // on every verb the daemon refuses in it (expand, scrub, snapshots).
     var STATE_UNKNOWN_REASON = 'The pool\'s mount state could not be read (the kernel mount table), so whether '
         + 'its filesystem is read-only is not known. Expand, Scrub, Attach cache, Remount and snapshot actions wait until it can be read.';
+    // cr5.on (decision A): the one sentence for the `unmounted` pool state —
+    // the bands run and the volume is up, the filesystem is not mounted, so
+    // the verbs that work on the mounted filesystem stay off until it is.
+    // cr5.on (c2b): Bring online is now the door, so the reason names it.
+    var STATE_UNMOUNTED_REASON = 'The pool is not mounted. Use Bring online first.';
     function recField(rec, key) {
         try {
             return (rec && typeof rec.get === 'function') ? rec.get(key) : (rec ? rec[key] : undefined);
@@ -231,9 +236,15 @@
     // kernel mount table could not be read, so whether btrfs forced the
     // filesystem read-only is not known. A NEUTRAL pill: never healthy's
     // green, never an error colour (nothing is known to be wrong).
+    // cr5.on (decision A, the daemon's eleventh state): `unmounted` — every
+    // band runs and the volume is active, but the filesystem is not mounted,
+    // so the pool serves nothing. AMBER (the `degraded` token) with the label
+    // "not mounted": never healthy's green (it is not), never the red OFFLINE
+    // pill (nothing is broken — the data is one mount away).
     var POOL_STATES = {
         unknown: { token: '', label: 'unknown' },
         healthy: { token: 'ONLINE', label: 'healthy' },
+        unmounted: { token: 'DEGRADED', label: 'not mounted' },
         building: { token: '', label: 'building' },
         degraded: { token: 'DEGRADED', label: 'degraded' },
         expanding: { token: '', label: 'expanding' },
@@ -1975,6 +1986,8 @@
     // ahr.r1: the pools the read could not clear, named above the grid — the
     // daemon's sentence verbatim, one line each, so a pool that is missing from
     // the grid is never silently missing. Hidden when there is nothing to say.
+    // (The "no pools" empty-text suppression lives in loadPools: it covers
+    // this notice AND the cr5.on not-assembled notice as one union.)
     function showUnreadable(grid, unreadable) {
         try {
             var notice = grid.down('#ahrUnreadableNotice');
@@ -1982,7 +1995,6 @@
                 return;
             }
             var list = unreadable || [];
-            setGridEmptyText(grid, list.length > 0);
             if (!list.length) {
                 notice.update('');
                 notice.setHidden(true);
@@ -2031,6 +2043,66 @@
         }
     }
 
+    // cr5.on (decision B): a pool mdadm.conf PINS that the read built NO row
+    // for — every band of it is stopped or assembled-but-not-started, so the
+    // grid hides it while its pins vouch it exists. One strip above the grid
+    // (the conf notice's sibling), one block per entry; empty when the reply
+    // carries no field. Same discipline as the conf notice: one t('...') call
+    // per fixed fragment, every value from the daemon encoded.
+    function ahrNotAssembledNoticeHtml(list) {
+        var entries = list || [];
+        if (!entries.length) {
+            return '';
+        }
+        var html = '';
+        for (var i = 0; i < entries.length; i++) {
+            var e = entries[i] || {};
+            var name = '' + (e.name || '');
+            html += '<div>' + enc(t('Hybrid RAID pool ')) + "'" + enc(name) + "'"
+                + enc(t(' is not assembled: mdadm.conf pins it and none of its bands is running, so its data is unavailable.')) + '</div>';
+            var bands = e.bands || [];
+            for (var b = 0; b < bands.length; b++) {
+                var band = bands[b] || {};
+                var bandName = "'" + enc(name + '-r' + band.band) + "'";
+                if (band.shape === 'inactive') {
+                    var k = (band.members || []).length;
+                    html += '<div>' + enc(t('md assembled band ')) + bandName
+                        + enc(t(' from ')) + enc(k + ' ' + t(k === 1 ? 'member' : 'members'))
+                        + enc(t(' and did not start it.')) + '</div>';
+                } else {
+                    html += '<div>' + enc(t('md lists no array for band ')) + bandName + '.</div>';
+                }
+            }
+            // cr5.on (c2b): the door, one per listed pool (the crumb-link
+            // idiom of 12-picker.js): an <a> whose data-pool attribute the DOM
+            // hands the handler back RAW, while the markup itself stays
+            // encoded. Whether these bands can start is the daemon's answer,
+            // not the strip's — a refusal says why.
+            html += '<div><a href="#" class="anas-ahr-online-link" data-pool="' + enc(name) + '"'
+                + ' style="color:var(--anas-accent,#3468c0);text-decoration:none;">'
+                + enc(t('Bring online')) + '</a></div>';
+            html += '<div>' + enc(t('If this pool no longer exists, remove its ARRAY lines from /etc/mdadm/mdadm.conf.')) + '</div>';
+        }
+        return html;
+    }
+
+    // Shown on every load that carries the field and hidden on the next one
+    // without it (a stale notice after the pins clear is a defect) — the
+    // conf notice's sibling.
+    function showNotAssembledNotice(grid, list) {
+        try {
+            var notice = grid.down('#ahrNotAssembledNotice');
+            if (!notice) {
+                return;
+            }
+            var html = ahrNotAssembledNoticeHtml(list);
+            notice.update(html);
+            notice.setHidden(!html);
+        } catch (e) {
+            // non-fatal — a notice must never break the list
+        }
+    }
+
     function loadPools(grid, node) {
         if (!grid || grid.destroyed || grid.destroying) {
             return;
@@ -2048,9 +2120,19 @@
             grid.setLoading(false);
             var rows = (res && res.data) || [];
             grid.getStore().loadData(rows);
-            showUnreadable(grid, res && res.unreadable);
+            var unreadable = (res && res.unreadable) || [];
+            var notAssembled = (res && res.notAssembled) || [];
+            showUnreadable(grid, unreadable);
             // ahr.ro: the read carried on without its pins — say so once.
             showConfNotice(grid, res && res.ahrConfUnreadable);
+            // cr5.on (decision B): the pools mdadm.conf pins that the read
+            // built no row for — say so above the grid, beside the rows.
+            showNotAssembledNotice(grid, notAssembled);
+            // ahr.r1 + cr5.on: a pool named above the grid (unreadable OR
+            // pinned but not assembled) is never silently missing — suppress
+            // the "no pools" empty text while either notice is up. One owner
+            // for the suppression: the union, computed here.
+            setGridEmptyText(grid, unreadable.length > 0 || notAssembled.length > 0);
             // Restore the previous selection so the detail panel survives reloads.
             if (keep) {
                 var rec = grid.getStore().findRecord('name', keep, 0, false, true, true);
@@ -2159,7 +2241,7 @@
             var layout = layoutValue === true;
             var snapMounted = has && recField(sel[0], 'mounted') === true;
             var stateUnknown = has && state === 'unknown';
-            var notMountedTip = t('The pool is not mounted, so its snapshot layout cannot be read. Mount it from the Hybrid RAID view, then try again.');
+            var notMountedTip = t('The pool is not mounted, so ANAS cannot read its snapshot layout. Use Bring online, then try again.');
             snapBtn.setDisabled(!layout || stateUnknown);
             snapBtn.setTooltip(!has
                 ? ''
@@ -2180,12 +2262,15 @@
         // Resume/Abandon cover the halted case.
         var healthyIdle = has && state === 'healthy' && !halted;
         // cr3: `unknown` is not healthy, so both stay off — and say why.
+        // cr5.on: `unmounted` is not healthy either (its filesystem is down),
+        // so the same shape of reason applies to Expand and Scrub.
         var unknownTip = has && state === 'unknown' ? t(STATE_UNKNOWN_REASON) : '';
+        var unmountedTip = has && state === 'unmounted' ? t(STATE_UNMOUNTED_REASON) : '';
         var expandBtn = grid.down('#expand');
         if (expandBtn) {
             expandBtn.setDisabled(!healthyIdle);
             if (typeof expandBtn.setTooltip === 'function') {
-                expandBtn.setTooltip(unknownTip);
+                expandBtn.setTooltip(unknownTip || unmountedTip);
             }
         }
         var scrubBtn = grid.down('#scrub');
@@ -2193,7 +2278,7 @@
             scrubBtn.setDisabled(!healthyIdle);
             if (typeof scrubBtn.setTooltip === 'function') {
                 scrubBtn.setTooltip(has && state === 'scrubbing'
-                    ? t('A scrub is already running on this pool') : unknownTip);
+                    ? t('A scrub is already running on this pool') : (unknownTip || unmountedTip));
             }
         }
         var resumeBtn = grid.down('#resumeExpand');
@@ -2272,6 +2357,24 @@
             remountBtn.setTooltip(readOnly && cacheFailed
                 ? t('Detach the failed cache first — the route refuses until then')
                 : '');
+        }
+        // cr5.on (c2b): Bring online — shown ONLY where the daemon's contract
+        // says a press can work: an `unmounted` pool (bands and volume up, the
+        // mount is the missing layer), or an `offline` pool with no band lost
+        // (an array in `failed` needs its disk back, not a start — the route
+        // refuses it). Everything else — healthy, degraded, building,
+        // `unknown`, `failed`, no selection — hides it. Never shown disabled:
+        // the panel shows the door, the daemon's refusal says why a press
+        // cannot work (one owner per fact).
+        var onlineBtn = grid.down('#online');
+        if (onlineBtn) {
+            var bandLost = false;
+            var oArrays = has ? (sel[0].get('arrays') || []) : [];
+            for (var oa = 0; oa < oArrays.length; oa++) {
+                bandLost = bandLost || !!(oArrays[oa] && oArrays[oa].state === 'failed');
+            }
+            onlineBtn.setHidden(!has || !(state === 'unmounted'
+                || (state === 'offline' && !bandLost)));
         }
         // Re-add appears only when a member is faulty/missing (11.9).
         var readdBtn = grid.down('#readd');
@@ -2982,6 +3085,43 @@
                 + t('unmounts and mounts its filesystem — open share handles break:'),
             failTitle: 'Remount failed',
             successMsg: t('Remount started on') + ' ' + pool,
+            onSubmitted: function () {
+                reloadAfterCacheJob(grid, node, pool);
+            },
+            onFailed: function () {
+                reloadAfterCacheJob(grid, node, pool);
+            },
+            onComplete: function () {
+                reloadAfterCacheJob(grid, node, pool);
+            },
+        });
+    }
+
+    // cr5.on (c2b): Bring online — the door for a pool md left down: bands
+    // stopped or assembled-but-not-started, the volume inactive, the
+    // filesystem unmounted. The daemon brings the pool up layer by layer
+    // (bands, volume, mount) and answers like Remount: a 409 refusal carrying
+    // its own sentence; a 409 confirm (code + message + warnings) ONLY when md
+    // assembled a band and did not start it; else 202 + job. The common press
+    // carries NO confirm — confirmAndRun/runJob (10-api.js) fires onSubmitted
+    // on the first 202 and polls the job, no prompt in between. Reloads grid
+    // AND the open detail on submitted, failure and completion, like Remount
+    // (the pool's state changes under every outcome).
+    function openOnline(grid, node, pool) {
+        if (!pool) {
+            return;
+        }
+        ANAS.confirmAndRun({
+            node: node,
+            method: 'post',
+            path: '/ahr/' + encodeURIComponent(pool) + '/online',
+            body: {},
+            view: grid,
+            confirmTitle: 'Bring pool online',
+            confirmIntro: t('Bringing') + ' <b>' + enc(pool) + '</b> '
+                + t('online starts a band that md assembled and did not start:'),
+            failTitle: 'Bring online failed',
+            successMsg: t('Bring online started on') + ' ' + pool,
             onSubmitted: function () {
                 reloadAfterCacheJob(grid, node, pool);
             },
@@ -3871,6 +4011,37 @@
                         hidden: true,
                         padding: '6 10',
                         style: 'color:var(--anas-warn,#b06a12);',
+                    }, {
+                        // cr5.on (decision B): filled by loadPools while the
+                        // list response carries notAssembled (pools mdadm.conf
+                        // pins that the read built no row for); hides again on
+                        // the next load without the field.
+                        xtype: 'component',
+                        dock: 'top',
+                        itemId: 'ahrNotAssembledNotice',
+                        cls: 'anas-ahr-notassembled-notice',
+                        hidden: true,
+                        padding: '6 10',
+                        style: 'color:var(--anas-warn,#b06a12);',
+                        // cr5.on (c2b): ONE delegated click for the strip's
+                        // Bring online links (the crumb idiom of 12-picker.js)
+                        // — re-rendered html needs no handler of its own.
+                        // getAttribute hands the pool name back RAW: the DOM
+                        // decoded the attribute when it parsed the markup.
+                        listeners: {
+                            render: function (c) {
+                                c.getEl().on('click', function (ev, target) {
+                                    var el = target && target.getAttribute
+                                        ? target
+                                        : null;
+                                    if (!el || !el.getAttribute('data-pool')) {
+                                        return;
+                                    }
+                                    ev.preventDefault();
+                                    openOnline(c.up('grid'), node, el.getAttribute('data-pool'));
+                                }, null, { delegate: 'a.anas-ahr-online-link' });
+                            },
+                        },
                     }],
                     columns: [
                         {
@@ -4030,6 +4201,24 @@
                             disabled: true,
                             handler: function (btn) {
                                 openDetachCache(btn.up('grid'), node);
+                            },
+                        },
+                        // cr5.on (c2b): Bring online — the door for a pool md
+                        // left down: bands stopped or assembled-but-not-
+                        // started, volume inactive, filesystem unmounted. The
+                        // daemon brings it up layer by layer and refuses with
+                        // its own sentence what cannot start. Shown only where
+                        // a press can work (gated in updateButtons), never
+                        // shown disabled.
+                        {
+                            text: t('Bring online'),
+                            itemId: 'online',
+                            cls: 'anas-btn-ahr-online',
+                            iconCls: 'fa fa-play',
+                            hidden: true,
+                            handler: function (btn) {
+                                var grid = btn.up('grid');
+                                openOnline(grid, node, selectedPool(grid));
                             },
                         },
                         // ahrcache.1 slice 2 — the read-only aftermath (§13): a

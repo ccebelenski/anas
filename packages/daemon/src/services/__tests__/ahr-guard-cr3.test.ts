@@ -27,6 +27,29 @@ describe('expansionStateRefusal — cr3: an unknown pool state refuses', () => {
 })
 
 /**
+ * cr5.on R7 (decision A): `unmounted` is a pool whose bands and volume are up
+ * but whose filesystem is not mounted. A FRESH Expand needs that filesystem —
+ * it grows it as the plan's last step — so the §4 pre-check refuses it before
+ * the first act. (The Resume of a halted expansion runs `expansionGuard`'s
+ * `stateGate` only for `ahr.expand`, so this refusal never strands a resume.)
+ */
+describe('expansionStateRefusal — cr5.on R7: a fresh Expand needs the filesystem mounted', () => {
+  const clean = [{ band: 1, state: 'clean' as const }]
+  const pool = (state: string) => ({ name: 'tank', state, arrays: clean }) as unknown as Parameters<typeof expansionStateRefusal>[0]
+
+  it('refuses `unmounted`, naming the filesystem step and the way out', () => {
+    const refusal = expansionStateRefusal(pool('unmounted'))
+    assert.ok(refusal)
+    assert.equal(refusal.status, 409)
+    assert.equal(refusal.message, `Cannot expand: pool 'tank' is not mounted, and ANAS grows the filesystem as the last step of an expansion. Use Bring online in the Hybrid RAID view first. This refusal has no confirm bypass.`)
+  })
+
+  it('control: a mounted healthy pool still passes', () => {
+    assert.equal(expansionStateRefusal(pool('healthy')), null)
+  })
+})
+
+/**
  * cr5.gr (gr1): the first expansion's route refuses a pool md (or a scrub) is
  * busy on — the states the scrub door refuses on, one set (`AHR_POOL_BUSY_STATES`).
  * Node capture 2026-11-30: mdadm refuses a grow on a band it is checking, and

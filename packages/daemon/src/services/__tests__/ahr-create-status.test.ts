@@ -95,6 +95,17 @@ describe('withAhrCreateStatus (issue #7)', () => {
     assert.ok(!pool.advisories.includes(notMountedAdvisory(POOL)))
   })
 
+  it('a RUNNING create is never `unmounted` and never says "not mounted" (cr5.on R2)', () => {
+    // The pool as R1 now reads it between `vgcreate` and the first mount: the
+    // LVM layer exists, the volume is active, nothing is mounted.
+    const queue = queueWithRunningCreate(`Mounting at /mnt/anas-ahr/${POOL}`)
+    const unmounted = { ...halfBuiltPool(), state: 'unmounted' as const, advisories: [notMountedAdvisory(POOL)] }
+    const pool = withAhrCreateStatus(unmounted, queue)
+
+    assert.equal(pool.state, 'building', 'a pool ANAS is building is never "not mounted"')
+    assert.ok(!pool.advisories.includes(notMountedAdvisory(POOL)), 'and carries no not-mounted advisory')
+  })
+
   it('a FAILED create keeps state failed but leads with the real error and the fix', async () => {
     const queue = await queueWithFailedCreate(
       'Creating LVM stack (PVs → VG → LV)',

@@ -7,11 +7,12 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, it } from 'node:test'
 import { MockExecutor } from '../../executor/mock.js'
 import { btrfsUsageArgs } from '../../parsers/btrfs-usage.js'
+import { dmsetupStatusArgs } from '../../parsers/dmsetup.js'
 import { LVS_ARGS, PVS_ARGS, VGS_ARGS } from '../../parsers/lvm-report.js'
 import { mdadmDetailExportArgs } from '../../parsers/mdadm-detail.js'
 import { MDSTAT_CAT_ARGS } from '../../parsers/mdstat.js'
 import { isPvUnderSized, PV_UNDERSIZE_MARGIN_BYTES } from '../ahr-layout.js'
-import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS, ahrPoolHolding, ahrPoolNamed, AhrPoolUnreadableError, ahrTopologyPoolHolding, ahrTopologyPoolMountedAt, AhrTopologyUnreadableError, allAhrPools, buildAhrPoolBriefs, buildAhrWarnings, readAhrPools, readAhrTopology, withExpansionIntent } from '../ahr-topology.js'
+import { AHR_FINDMNT_ARGS, AHR_LSBLK_ARGS, ahrPoolHolding, ahrPoolNamed, AhrPoolUnreadableError, ahrTopologyPoolHolding, ahrTopologyPoolMountedAt, AhrTopologyUnreadableError, allAhrPools, buildAhrPoolBriefs, buildAhrWarnings, notMountedAdvisory, readAhrPools, readAhrTopology, withExpansionIntent } from '../ahr-topology.js'
 import { detailFails, healthyExecutor, loadFixture, noAhrArrayExecutor, ok, rawRows, TWO_POOL_CONF, TWO_POOL_INJECTED, twoPoolExecutor, twoPoolFindmnt } from './ahr-test-support.js'
 
 const HOT1 = 'scsi-0QEMU_QEMU_HARDDISK_ANAS_HOT1'
@@ -815,13 +816,18 @@ unused devices: <none>
       }
     })
 
-    it('the pool fuses to BUILDING, and cards nothing', async () => {
+    it('the pool fuses to BUILDING — the build itself never cards', async () => {
       const pool = await pve5Pool()
       assert.equal(pool.state, 'building')
 
-      // Activity, not fault: the §10 "only failures card" policy must stay
-      // silent for the whole multi-day build.
-      assert.deepEqual(buildAhrWarnings([pool]), [])
+      // Activity, not fault: the build adds no card. This world mounts
+      // nothing, so the pool's not-mounted WARNING (cr5.on R6) is the one
+      // card — and it says nothing about the build.
+      const cards = buildAhrWarnings([pool])
+      assert.equal(cards.length, 1)
+      assert.equal(cards[0].level, 'warning')
+      assert.match(cards[0].message, /is not mounted, so it serves nothing/)
+      assert.doesNotMatch(cards[0].message, /building|syncing|resync/)
     })
 
     it('an UNMOUNTED pool reads its layout as UNKNOWN, never the flat one (cr4 D-30)', async () => {
@@ -834,11 +840,13 @@ unused devices: <none>
       assert.equal(pool.subvolLayout, null)
     })
 
-    it('the unrelated clean pool in the same mdstat stays healthy', async () => {
+    it('the unrelated clean pool in the same mdstat is not coloured by the build', async () => {
+      // The pve5 world mounts nothing, so the clean pool is `unmounted`
+      // (cr5.on R1); what matters here is that it is not `building`.
       const pools = await readAhrPools(pve5Executor())
       const other = pools.find(p => p.name === 'chiaahr')
       assert.ok(other)
-      assert.equal(other.state, 'healthy', 'one pool building must not colour another')
+      assert.equal(other.state, 'unmounted', 'one pool building must not colour another')
     })
 
     it('a GENUINE fault still reads degraded, with the replace-disk advisory', async () => {
@@ -868,9 +876,11 @@ unused devices: <none>
       assert.equal(pool.state, 'degraded')
       assert.ok(buildAhrWarnings([pool])[0]?.message.includes('is missing a member'))
       // ahr-life 6: no failed member is listed, so Replace has nothing to pick;
-      // the advice names the door that works.
+      // the advice names the door that works. (The card's degraded clause now
+      // carries the not-mounted clause after it — cr5.on R6 — so the advice is
+      // inside the message, not at its end.)
       const advice = 'md lists no failed member, so the disk is gone: attach a new disk with Add spare before a second failure (md starts rebuilding onto it at once)'
-      assert.ok(buildAhrWarnings([pool])[0]?.message.endsWith(advice), buildAhrWarnings([pool])[0]?.message)
+      assert.ok(buildAhrWarnings([pool])[0]?.message.includes(advice), buildAhrWarnings([pool])[0]?.message)
       assert.ok(pool.advisories.some(a => a.includes('-r2 is degraded') && a.endsWith(advice)), pool.advisories.join(' | '))
       assert.ok(!pool.advisories.some(a => a.includes('replace the failed disk')))
     })
@@ -933,7 +943,7 @@ unused devices: <none>
       assert.ok(advisory.includes('2 of 3 band arrays cannot start (chiaahr2-r2, chiaahr2-r3)'), advisory)
       // The other half of the evidence: the volume itself is down.
       assert.ok(advisory.includes(`the logical volume 'chiaahr2-vol' is not active`), advisory)
-      assert.ok(advisory.includes('the filesystem cannot be mounted and its data is unavailable'), advisory)
+      assert.ok(advisory.includes('the filesystem is not mounted and its data is unavailable. Use Bring online in the Hybrid RAID view'), advisory)
       // A cause we have NOT earned is never invented: an inactive array can be
       // the recoverable GT-8 all-spares assembly, and the per-array advisories
       // are what carry the recovery ladder.
@@ -954,11 +964,11 @@ unused devices: <none>
       // subject supplied by the card, so headline and detail cannot disagree.
       assert.equal(
         w.message,
-        `AHR pool 'chiaahr2' ${pool.advisories[0].slice(`pool 'chiaahr2' `.length)}; see the Hybrid RAID view`,
+        `AHR pool 'chiaahr2' ${pool.advisories[0].slice(`pool 'chiaahr2' `.length)}`,
       )
     })
 
-    it('an offline pool does not colour the healthy pool beside it', async () => {
+    it('an offline pool does not colour the pool beside it', async () => {
       const pools = await readAhrPools(pve5Executor({
         mdstat: loadFixture('mdstat-inactive-bands-post-lockup.txt'),
         vgs: pve5Vgs(true),
@@ -966,8 +976,13 @@ unused devices: <none>
       }))
       const other = pools.find(p => p.name === 'chiaahr')
       assert.ok(other)
-      assert.equal(other.state, 'healthy')
-      assert.equal(buildAhrWarnings(pools).length, 1, 'only the offline pool cards')
+      // The pve5 world mounts nothing: the clean pool is `unmounted` (cr5.on
+      // R1), not forced to the offline pool's verdict. It now cards its own
+      // not-mounted warning (R6); the offline pool keeps the critical card.
+      assert.equal(other.state, 'unmounted')
+      const cards = buildAhrWarnings(pools)
+      assert.deepEqual(cards.map(c => [c.ref, c.level]), [['chiaahr', 'warning'], ['chiaahr2', 'critical']])
+      assert.ok(!cards.find(c => c.ref === 'chiaahr')!.message.includes('OFFLINE'), 'the clean pool is not coloured')
     })
 
     describe('precedence: offline outranks every state below it', () => {
@@ -1226,7 +1241,7 @@ describe('ahrPoolHolding — the deepest mountpoint holds', () => {
 describe('ahrTopologyPoolHolding — the pool holding a path, or that it cannot be told (step 3, D2)', () => {
   const pool = (name: string, mountpoint: string): AhrPool => ({ name, mountpoint } as AhrPool)
   const record = (name: string, mountpoint: string | null): AhrUnreadablePool => ({ name, mountpoint } as unknown as AhrUnreadablePool)
-  const topology = (pools: AhrPool[], unreadable: AhrUnreadablePool[], mountsKnown = true): AhrTopology => ({ pools, unreadable, strays: [], mountsKnown })
+  const topology = (pools: AhrPool[], unreadable: AhrUnreadablePool[], mountsKnown = true): AhrTopology => ({ pools, unreadable, strays: [], mountsKnown, notAssembled: [] })
 
   it('a readable pool holds a path under its mount', () => {
     const t = topology([pool('ahr0', '/mnt/anas-ahr/ahr0')], [])
@@ -1634,5 +1649,189 @@ describe('readAhrTopology — the per-pool door (ahr.r1 step 5)', () => {
         return true
       },
     )
+  })
+})
+
+// ---- cr5.on (a) — `unmounted` and `notAssembled` (decisions A and B) --------
+// Every mdstat block and every `--detail --export` block below is COPIED from
+// the 2026-12-10 stunt-node captures (t/cr5/captures); the ARRAY pins are the
+// lines ANAS writes for the same pool (the captures carry no mdadm.conf).
+
+const GTONLINE_UUID_R1 = 'ecb89235:d80cb00c:cbafbee6:23e0aeba'
+const GTONLINE_UUID_R2 = '596b55ba:985b6124:24a87fad:a40a78cb'
+
+/** n5 R1: HOT7 gone — r1 assembled from 3 of 4 and not started, r2 started. */
+const GTONLINE_MDSTAT_N5_R1 = `Personalities : [raid0] [raid1] [raid4] [raid5] [raid6] [raid10] [linear]
+md126 : active raid1 sde2[0] sdd2[1]
+      2092992 blocks super 1.2 [2/2] [UU]
+      bitmap: 0/1 pages [0KB], 65536KB chunk
+
+md127 : inactive sdc1[1](S) sdd1[4](S) sde1[2](S)
+      6276079 blocks super 1.2
+
+unused devices: <none>
+`
+
+/** n5 R1's `mdadm --detail --export /dev/md127` (the inactive band). */
+const GTONLINE_EXPORT_N5_R1 = `MD_DEVICES=3
+MD_METADATA=1.2
+MD_UUID=${GTONLINE_UUID_R1}
+MD_DEVNAME=gtonline-r1
+MD_NAME=anas-pve:gtonline-r1
+MD_DEVICE_dev_sde1_ROLE=spare
+MD_DEVICE_dev_sde1_DEV=/dev/sde1
+MD_DEVICE_dev_sdd1_ROLE=spare
+MD_DEVICE_dev_sdd1_DEV=/dev/sdd1
+MD_DEVICE_dev_sdc1_ROLE=spare
+MD_DEVICE_dev_sdc1_DEV=/dev/sdc1
+`
+
+/** n4's `mdadm --detail --export /dev/md126` — the same array in its inactive form; n5 R1 carries no export block for the running md126. */
+const GTONLINE_EXPORT_N4_R2 = `MD_DEVICES=1
+MD_METADATA=1.2
+MD_UUID=${GTONLINE_UUID_R2}
+MD_DEVNAME=gtonline-r2
+MD_NAME=anas-pve:gtonline-r2
+MD_DEVICE_dev_sdd2_ROLE=spare
+MD_DEVICE_dev_sdd2_DEV=/dev/sdd2
+`
+
+const GTONLINE_PINS = `ARRAY /dev/md/gtonline-r1 metadata=1.2 UUID=${GTONLINE_UUID_R1}
+ARRAY /dev/md/gtonline-r2 metadata=1.2 UUID=${GTONLINE_UUID_R2}
+`
+
+/**
+ * The n5 R1 world: one band inactive beside a running one, the VG still
+ * present but its LV not active (n1 N2's captured `lvs` attr for the same
+ * pool), nothing mounted.
+ */
+function gtonlineN5R1Executor(): MockExecutor {
+  const mock = new MockExecutor()
+  mock.addFixture({ command: '/usr/bin/cat', args: MDSTAT_CAT_ARGS, result: ok(GTONLINE_MDSTAT_N5_R1) })
+  mock.addFixture({ command: '/usr/sbin/mdadm', args: mdadmDetailExportArgs('/dev/md126'), result: ok(GTONLINE_EXPORT_N4_R2) })
+  mock.addFixture({ command: '/usr/sbin/mdadm', args: mdadmDetailExportArgs('/dev/md127'), result: ok(GTONLINE_EXPORT_N5_R1) })
+  mock.addFixture({ command: '/usr/bin/lsblk', args: AHR_LSBLK_ARGS, result: ok('{"blockdevices":[]}') })
+  mock.addFixture({ command: '/usr/bin/ls', args: ['-la', '/dev/disk/by-id/'], result: ok('') })
+  mock.addFixture({ command: '/usr/sbin/vgs', args: VGS_ARGS, result: ok(JSON.stringify({ report: [{ vg: [{ vg_name: 'gtonline', pv_count: '2', lv_count: '1', snap_count: '0', vg_attr: 'wz-pn-', vg_size: '<7.97g', vg_free: '0 ' }] }], log: [] })) })
+  mock.addFixture({ command: '/usr/sbin/lvs', args: LVS_ARGS, result: ok(JSON.stringify({ report: [{ lv: [{ lv_name: 'gtonline-vol', vg_name: 'gtonline', lv_attr: '-wi-------', lv_size: '<7.97g' }] }], log: [] })) })
+  mock.addFixture({ command: '/usr/sbin/pvs', args: PVS_ARGS, result: ok(JSON.stringify({ report: [{ pv: [
+    { pv_name: '/dev/md126', vg_name: 'gtonline', pv_fmt: 'lvm2', pv_attr: 'a--', pv_size: '1.99g', pv_free: '0 ' },
+    { pv_name: '[unknown]', vg_name: 'gtonline', pv_fmt: 'lvm2', pv_attr: 'a-m', pv_size: '5.98g', pv_free: '0 ' },
+  ] }], log: [] })) })
+  mock.addFixture({ command: '/usr/bin/findmnt', args: AHR_FINDMNT_ARGS, result: ok('{"filesystems":[]}') })
+  return mock
+}
+
+describe('cr5.on (a) — the read says `unmounted`/`notAssembled` (decisions A and B)', () => {
+  let dir: string
+  let confPath: string
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'anas-on-a-'))
+    confPath = join(dir, 'mdadm.conf')
+  })
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  it('G1: assembled, active, nothing mounted → `unmounted`, with the not-mounted advisory', async () => {
+    // t/cr5/captures/n1.txt, "N1 umount": the read said healthy before this
+    // story; every band runs and the LV is active, but findmnt has no entry.
+    const lsblk = loadFixture('lsblk-ahr0.json').replaceAll('"mountpoint": "/mnt/anas-ahr/ahr0"', '"mountpoint": null')
+    const [pool] = await readAhrPools(healthyExecutor({ findmnt: '{"filesystems":[]}', lsblk }), confPath)
+    assert.equal(pool.mounted, false)
+    assert.equal(pool.state, 'unmounted')
+    assert.ok(pool.advisories.includes(notMountedAdvisory('ahr0')), 'the advisory still rides')
+    assert.equal(pool.subvolLayout, null, 'an unmounted pool cannot advertise the layout')
+  })
+
+  it('degraded + unmounted keeps DEGRADED and the advisory — unmounted takes only healthy\'s rung', async () => {
+    const lsblk = loadFixture('lsblk-ahr0.json').replaceAll('"mountpoint": "/mnt/anas-ahr/ahr0"', '"mountpoint": null')
+    const mock = healthyExecutor({ mdstat: loadFixture('mdstat-reshape-degraded.txt'), findmnt: '{"filesystems":[]}', lsblk })
+    mock.addFixture({ command: '/usr/sbin/mdadm', args: mdadmDetailExportArgs('/dev/md125'), result: ok('MD_LEVEL=raid1\nMD_DEVICES=2\nMD_DEVNAME=backup256\nMD_NAME=otherhost:backup256\n') })
+    const [pool] = await readAhrPools(mock, confPath)
+    assert.equal(pool.state, 'degraded')
+    assert.equal(pool.mounted, false)
+    assert.ok(pool.advisories.includes(notMountedAdvisory('ahr0')))
+  })
+
+  it('a mount table that could not be read is UNKNOWN, never unmounted', async () => {
+    const mock = healthyExecutor()
+    mock.prependFixture({ command: '/usr/bin/findmnt', args: AHR_FINDMNT_ARGS, result: { stdout: '', stderr: 'findmnt: timeout', exitCode: 1 } })
+    const [pool] = await readAhrPools(mock, confPath)
+    assert.equal(pool.state, 'unknown')
+  })
+
+  it('every band stopped with pins present → no pool row, one absent-only `notAssembled` entry (n1 N3b)', async () => {
+    // `mdadm --stop` of both bands leaves the mdstat empty (G4: `{"data":[]}`);
+    // the pins remain, so the pool is named instead of vanishing.
+    await writeFile(confPath, GTONLINE_PINS)
+    const mock = new MockExecutor()
+    mock.addFixture({ command: '/usr/bin/cat', args: MDSTAT_CAT_ARGS, result: ok('unused devices: <none>\n') })
+    const topology = await readAhrTopology(mock, confPath)
+    assert.deepEqual(topology.pools, [], 'never a pool row')
+    assert.deepEqual(topology.notAssembled, [{
+      name: 'gtonline',
+      bands: [
+        { band: 1, device: '/dev/md/gtonline-r1', uuid: GTONLINE_UUID_R1, shape: 'absent', members: [] },
+        { band: 2, device: '/dev/md/gtonline-r2', uuid: GTONLINE_UUID_R2, shape: 'absent', members: [] },
+      ],
+    }])
+    assert.deepEqual(await readAhrPools(mock, confPath), [], 'the strict door sees exactly the empty list it saw before')
+  })
+
+  it('a healthy pool with one stale extra pin keeps its state and never lands in `notAssembled`', async () => {
+    const uuid = (n: string) => /MD_UUID=(\S+)/.exec(loadFixture(n))![1]
+    await writeFile(confPath, `ARRAY /dev/md/ahr0-r1 metadata=1.2 UUID=${uuid('mdadm-export-r1.txt')}\n`
+    + `ARRAY /dev/md/ahr0-r2 metadata=1.2 UUID=${uuid('mdadm-export-r2.txt')}\n`
+    + 'ARRAY /dev/md/ahr0-r9 metadata=1.2 UUID=aaaaaaaa:bbbbbbbb:cccccccc:dddddddd\n')
+    const topology = await readAhrTopology(healthyExecutor(), confPath)
+    const pool = topology.pools.find(p => p.name === 'ahr0')!
+    assert.equal(pool.state, 'healthy', 'a stale pin never takes a healthy pool offline')
+    assert.deepEqual(topology.notAssembled, [], 'and never makes it a not-assembled entry')
+  })
+
+  it('a pool named in `unreadable` is NOT also listed in `notAssembled`, even with a band seen inactive', async () => {
+    // The read sees r2 inactive (a real "not running" claim) but cannot read
+    // r1's detail. The pool goes to `unreadable` — the read could not see all
+    // of it — and the not-assembled list must not speak for it.
+    const mock = gtonlineN5R1Executor()
+    mock.prependFixture({ command: '/usr/sbin/mdadm', args: mdadmDetailExportArgs('/dev/md126'), result: { stdout: '', stderr: 'mdadm: cannot open /dev/md126: injected', exitCode: 1 } })
+    // md127's detail names the band r2 (the pinned UUID it carries).
+    mock.prependFixture({ command: '/usr/sbin/mdadm', args: mdadmDetailExportArgs('/dev/md127'), result: ok(GTONLINE_EXPORT_N4_R2) })
+    await writeFile(confPath, GTONLINE_PINS)
+    const topology = await readAhrTopology(mock, confPath)
+    assert.deepEqual(topology.pools, [], 'the held pool gets no row')
+    assert.deepEqual(topology.unreadable.map(u => u.name), ['gtonline'])
+    assert.deepEqual(topology.notAssembled, [], 'the unreadable list is the only claim about this pool')
+  })
+
+  it('n5 R1: one inactive band beside a running one → offline, and the advisory names r1', async () => {
+    await writeFile(confPath, GTONLINE_PINS)
+    const topology = await readAhrTopology(gtonlineN5R1Executor(), confPath)
+    const pool = topology.pools.find(p => p.name === 'gtonline')!
+    assert.equal(pool.state, 'offline')
+    const advisory = pool.advisories[0]!
+    assert.ok(advisory.startsWith('pool \'gtonline\' is OFFLINE — '), advisory)
+    assert.ok(advisory.includes('the logical volume \'gtonline-vol\' is not active'), advisory)
+    assert.ok(advisory.includes('md assembled band \'gtonline-r1\' from 3 members and did not start it'), advisory)
+    assert.deepEqual(topology.notAssembled, [], 'the pool HAS a row — the bands ride the advisory, not the list')
+  })
+})
+
+describe('cr5.on (d) — the offline advisory names Bring online only where a press can work', () => {
+  it('an offline pool whose read cache is failed gets no door clause: Bring online refuses until the cache is detached', async () => {
+    const mdstat = loadFixture('mdstat-clean.txt').replace(
+      'md126 : active raid1 sdd2[1] sdc2[0]\n      523200 blocks super 1.2 [2/2] [UU]',
+      'md126 : inactive sdd2[1](S) sdc2[0](S)\n      523200 blocks super 1.2',
+    )
+    const lvs = JSON.stringify({ report: [{ lv: [{ lv_name: 'ahr0-vol', vg_name: 'ahr0', lv_attr: 'Cwi-aoC-p-', lv_size: '2670198784', cache_mode: 'writethrough', cache_policy: 'smq' }] }], log: [] })
+    const executor = healthyExecutor({ mdstat, findmnt: '{"filesystems":[]}' })
+    executor.prependFixture({ command: '/usr/sbin/lvs', args: LVS_ARGS, result: ok(lvs) })
+    executor.addFixture({ command: '/usr/sbin/dmsetup', args: dmsetupStatusArgs('ahr0-ahr0--vol'), result: ok('0 5215744 cache Fail\n') })
+    const pool = (await readAhrPools(executor)).find(p => p.name === 'ahr0')!
+    assert.equal(pool.state, 'offline')
+    assert.equal(pool.cache?.state, 'failed')
+    assert.ok(pool.advisories[0].endsWith('the filesystem is not mounted and its data is unavailable'), pool.advisories[0])
+    assert.ok(!buildAhrWarnings([pool]).some(w => w.message.includes('Use Bring online')), 'the card names no door either')
   })
 })

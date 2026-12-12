@@ -259,12 +259,12 @@ describe('AHR snapshot routes (story 11.12)', () => {
     executor.prependFixture({ command: '/usr/bin/lsblk', args: [...AHR_LSBLK_ARGS], result: { stdout: ahrLsblkJson(null), stderr: '', exitCode: 0 } })
     const create = await server.inject({ method: 'POST', url: '/v1/ahr/tank/snapshots', headers: IDENTITY, payload: { name: 'x' } })
     assert.equal(create.statusCode, 409, create.body)
-    assert.match(create.json().error.message, /is not mounted, so its layout cannot be read\. Mount it from the Hybrid RAID view, then try again\./)
+    assert.match(create.json().error.message, /is not mounted, so ANAS cannot read its layout\. Use Bring online in the Hybrid RAID view, then try again\./)
     assert.ok(!create.body.includes('destroy and recreate'), create.body)
     // The list is never "no snapshots" from a read that did not see.
     const list = await server.inject({ method: 'GET', url: '/v1/ahr/tank/snapshots', headers: IDENTITY })
     assert.equal(list.statusCode, 503, list.body)
-    assert.match(list.json().error.message, /is not mounted, so its layout cannot be read/)
+    assert.match(list.json().error.message, /is not mounted, so ANAS cannot read its layout/)
     assert.deepEqual(mutatingCalls(), [])
   })
 

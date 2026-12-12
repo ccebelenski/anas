@@ -328,7 +328,7 @@ describe('POST /v1/ahr/:name/remount (ahrcache.1 slice 2)', () => {
     // to remount" would be true and useless — the next move is to bring the
     // pool online, which is a different screen.
     assert.match(res.json().error.message, /is not mounted, so there is nothing to remount/)
-    assert.match(res.json().error.message, /Bring the pool online first/)
+    assert.match(res.json().error.message, /Use Bring online in the Hybrid RAID view first/)
     assert.equal(executor.calls.filter(c => c.command === '/usr/bin/umount').length, 0)
   })
 

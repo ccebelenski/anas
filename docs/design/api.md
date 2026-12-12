@@ -89,6 +89,7 @@ Routes not carried by the resource tables above, as a route registration exists.
 | `POST` | `/v1/ahr` | ahr-mutate.ts |
 | `PUT` | `/v1/ahr/:name/mountpoint` | ahr-mutate.ts |
 | `POST` | `/v1/ahr/:name/remount` | ahr-mutate.ts |
+| `POST` | `/v1/ahr/:name/online` | ahr-mutate.ts |
 | `DELETE` | `/v1/ahr/:name` | ahr-mutate.ts |
 | `POST` | `/v1/ahr/:name/scrub` | ahr-mutate.ts |
 | `POST` | `/v1/ahr/:name/repair` | ahr-mutate.ts |

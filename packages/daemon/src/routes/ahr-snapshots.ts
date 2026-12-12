@@ -8,6 +8,7 @@ import type { IscsiPaths } from '../services/iscsi.js'
 import { AhrCreateSnapshotRequest, AhrSnapshotName, PoolName } from '@anas/shared'
 import { guardCheck, guardConfirm, guarded, sendRefusal } from '../safety/guard.js'
 import { ahrGuard } from '../services/ahr-guard.js'
+import { BRING_ONLINE_CLAUSE } from '../services/ahr-online.js'
 import {
   createAhrSnapshot,
   defaultSnapshotName,
@@ -134,7 +135,7 @@ export async function ahrSnapshotRoutes(server: FastifyInstance, opts: AhrSnapsh
     // not the flat layout — saying so sent the operator to destroy a pool
     // that may well carry @data/@snapshots. Mount it, then the layout reads.
     async pool => !pool.mounted
-      ? { status: 409, code: 'CONFLICT', message: `Pool '${pool.name}' is not mounted, so its layout cannot be read. Mount it from the Hybrid RAID view, then try again.` }
+      ? { status: 409, code: 'CONFLICT', message: `Pool '${pool.name}' is not mounted, so ANAS cannot read its layout. ${BRING_ONLINE_CLAUSE}, then try again.` }
       : null,
     async pool => pool.subvolLayout === null
       ? { status: 409, code: 'CONFLICT', message: `Pool '${pool.name}' is in an unknown state — the kernel mount table could not be read, so its subvolume layout and whether it is read-only are not known. Retry once it can be read.` }
@@ -184,7 +185,7 @@ export async function ahrSnapshotRoutes(server: FastifyInstance, opts: AhrSnapsh
     if (pool.state === 'unknown' || pool.subvolLayout === null) {
       reply.code(503)
       return { error: { code: 'UNAVAILABLE', message: !pool.mounted
-        ? `AHR pool '${pool.name}' is not mounted, so its layout cannot be read. Mount it from the Hybrid RAID view, then try again.`
+        ? `AHR pool '${pool.name}' is not mounted, so ANAS cannot read its layout. ${BRING_ONLINE_CLAUSE}, then try again.`
         : `the kernel mount table could not be read, so the subvolume layout of AHR pool '${pool.name}' is unknown — its snapshots cannot be listed` } }
     }
     if (!pool.subvolLayout)

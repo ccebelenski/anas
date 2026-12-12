@@ -1,12 +1,12 @@
 import type { SpecOwner } from '../ahr-fstab.js'
 import assert from 'node:assert/strict'
-import { mkdtemp, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { MockExecutor } from '../../executor/mock.js'
 import { parseFstab } from '../../parsers/fstab.js'
-import { ahrConfiguredLine, ahrPoolLineAt, ahrPoolLines, mountAhrPool, readAhrPoolLine } from '../ahr-fstab.js'
+import { ahrConfiguredLine, ahrPoolLineAt, ahrPoolLines, mountAhrPool, mountAhrPoolOwnLine, readAhrPoolLine } from '../ahr-fstab.js'
 
 const REALPATH = '/usr/bin/realpath'
 
@@ -134,14 +134,59 @@ describe('ahrPoolLines — the pool\'s lines by device identity (ruling 2026-11-
     }
   })
 
-  it('a pool volume that does not resolve leaves every candidate `unresolved` — never "other" and never "pool"', async () => {
+  it('a volume that does not resolve: a spec that resolves to another device is `other`, and one that resolves to nothing stays `unresolved`', async () => {
+    // cr5.on H4: a DOWN volume never turns the file's other lines into
+    // suspects. The spec is judged by its own resolve; only a spec that
+    // cannot be resolved is `unresolved`.
     const executor = new MockExecutor()
     unresolvedPath(executor, LV)
+    resolves(executor, '/dev/disk/by-uuid/1234-abcd', '/dev/sdy1')
+    unresolvedPath(executor, '/dev/disk/by-uuid/9999-zzzz')
+    const text = `UUID=1234-abcd ${MP} btrfs defaults 0 0\nUUID=9999-zzzz ${MP}-b btrfs defaults 0 0\n`
+    const lines = await ahrPoolLines(executor, text, 'tank')
+    assert.deepEqual(lines.own, [])
+    assert.equal(lines.volume, 'unresolved')
+    assert.deepEqual(lines.unresolved.map(u => u.entry.spec), ['UUID=9999-zzzz'])
+    assert.equal(lines.unresolved[0]?.reason, '/dev/disk/by-uuid/9999-zzzz could not be resolved')
+    assert.deepEqual(executor.calls.map(c => c.args[2]), [LV, '/dev/disk/by-uuid/1234-abcd', '/dev/disk/by-uuid/9999-zzzz'], 'every spec is asked, whether or not the volume resolved')
+  })
+
+  it('cr5.on G2: the volume did not resolve — a spec resolving to a /dev/dm-N node is `unresolved`, never another device\'s', async () => {
+    // The probe's input: the volume's realpath fails, and the pool's UUID=
+    // line resolves to the volume's own node /dev/dm-0. An LVM volume's node
+    // is always /dev/dm-<N>, so ANAS cannot tell whether that node is it.
+    const executor = new MockExecutor()
+    unresolvedPath(executor, LV)
+    resolves(executor, '/dev/disk/by-uuid/1234-abcd', '/dev/dm-0')
     const lines = await ahrPoolLines(executor, `UUID=1234-abcd ${MP} btrfs defaults 0 0\n`, 'tank')
     assert.deepEqual(lines.own, [])
+    assert.equal(lines.volume, 'unresolved')
     assert.equal(lines.unresolved.length, 1)
-    assert.match(lines.unresolved[0].reason, /the volume of pool 'tank' \(.*could not be resolved/)
-    assert.deepEqual(executor.calls.map(c => c.args[2]), [LV], 'the spec is never asked once the volume cannot be read')
+    assert.equal(lines.unresolved[0].reason, `ANAS could not resolve the pool's volume (/dev/tank/tank-vol), so it cannot tell whether /dev/dm-0 is it`)
+  })
+
+  it('cr5.on G2: a line spelled for another LVM volume is another device\'s, though its node is a dm node (a PVE root on LVM)', async () => {
+    const executor = new MockExecutor()
+    unresolvedPath(executor, LV)
+    resolves(executor, '/dev/pve/root', '/dev/dm-1')
+    resolves(executor, '/dev/mapper/pve-swap', '/dev/dm-0')
+    resolves(executor, '/dev/mapper/tank-tank--vol', '/dev/dm-5')
+    const text = `/dev/pve/root / ext4 errors=remount-ro 0 1\n/dev/mapper/pve-swap none swap sw 0 0\n/dev/mapper/tank-tank--vol ${MP} btrfs nofail,subvol=@data 0 0\n`
+    const lines = await ahrPoolLines(executor, text, 'tank')
+    assert.deepEqual(lines.own, [])
+    assert.deepEqual(lines.unresolved.map(l => l.entry.spec), ['/dev/mapper/tank-tank--vol'], 'only the pool\'s own mapper name stays unjudged')
+  })
+
+  it('cr5.on G2: the H4 live case stays no-line — PARTUUID lines resolving to non-dm nodes while the volume is down', async () => {
+    const executor = new MockExecutor()
+    unresolvedPath(executor, LV)
+    resolves(executor, '/dev/disk/by-partuuid/root', '/dev/sda2')
+    resolves(executor, '/dev/disk/by-partuuid/esp', '/dev/sda1')
+    const text = `PARTUUID=root / ext4 rw,discard 0 1\nPARTUUID=esp /boot/efi vfat defaults 0 2\n#${LV} ${MP} btrfs nofail,subvol=@data 0 0\n`
+    const lines = await ahrPoolLines(executor, text, 'tank')
+    assert.deepEqual(lines.own, [])
+    assert.deepEqual(lines.unresolved, [], 'a non-dm node cannot be an LVM volume')
+    assert.equal(lines.volume, 'unresolved')
   })
 
   it('the pool\'s volume is a fact of the answer (D-D): resolved, unresolved, not-asked', async () => {
@@ -192,7 +237,7 @@ describe('mountAhrPool — the layout a line-less mount needs', () => {
       (err: Error) => {
         assert.equal(
           err.message,
-          `pool 'tank' has no fstab line, and its subvolume layout could not be read (the pool is not mounted, or the kernel mount table did not answer) — not mounting it with guessed options. Mount it from the Hybrid RAID view if it is not mounted, or retry once the kernel mount table can be read`,
+          `pool 'tank' has no fstab line, and ANAS could not read its subvolume layout (the pool is not mounted, or the kernel mount table did not answer) — not mounting it with guessed options. Write the pool's line into the node's fstab (its device is '${LV}'), or retry once ANAS can read the kernel mount table`,
         )
         return true
       },
@@ -285,5 +330,84 @@ describe('P-8 — a normal node costs ZERO realpath at every reader of THE line'
     const line = await readAhrPoolLine(executor, f, 'smk1', '/mnt/anas-ahr/smk1')
     assert.equal(line.kind, 'none', 'a mount never takes a disabled line')
     assert.deepEqual(executor.calls, [])
+  })
+})
+
+// cr5.on A1: the ONE mount step the boot cache rung and Bring online share —
+// every outcome is a code, never a throw.
+describe('mountAhrPoolOwnLine — one mount step, one code per outcome', () => {
+  async function world(line: string | null) {
+    const dir = await mkdtemp(join(tmpdir(), 'anas-own-line-'))
+    const mp = join(dir, 'tank')
+    await mkdir(mp, { recursive: true })
+    const f = join(dir, 'fstab')
+    if (line !== null)
+      await writeFile(f, line.replace('$MP', mp))
+    return { dir, mp, f }
+  }
+
+  it('mounts the pool\'s own line as stored and names the mountpoint to `say` first', async () => {
+    const { mp, f } = await world('/dev/tank/tank-vol $MP btrfs nofail,noatime,subvol=@data 0 0\n')
+    const executor = new MockExecutor()
+    executor.addFixture({ command: '/usr/bin/mount', result: { stdout: '', stderr: '', exitCode: 0 } })
+    const said: string[] = []
+    const outcome = await mountAhrPoolOwnLine(executor, f, 'tank', m => said.push(m))
+    assert.deepEqual(outcome, { code: 'mounted', mountpoint: mp })
+    assert.deepEqual(said, [`Mounting '${mp}'`])
+    const call = executor.calls.find(c => c.command === '/usr/bin/mount')!
+    assert.deepEqual(call.args, ['-c', '-t', 'btrfs', '-o', 'noatime,subvol=@data', '--', '/dev/tank/tank-vol', '/proc/self/fd/3/.'])
+  })
+
+  it('an unreadable fstab is its own code, never "no line", and mounts nothing', async () => {
+    const { f } = await world(null)
+    await mkdir(f) // EISDIR on read
+    const executor = new MockExecutor()
+    const outcome = await mountAhrPoolOwnLine(executor, f, 'tank')
+    assert.equal(outcome.code, 'fstab-unreadable')
+    assert.deepEqual(executor.calls, [])
+  })
+
+  it('a readable fstab with no line for the pool: no-line, no mount', async () => {
+    const { f } = await world('# nothing here\n')
+    const executor = new MockExecutor()
+    assert.deepEqual(await mountAhrPoolOwnLine(executor, f, 'tank'), { code: 'no-line' })
+    assert.deepEqual(executor.calls, [])
+  })
+
+  it('a line that could be the pool\'s and does not resolve: line-unresolved, naming the spec and its mountpoint, no mount', async () => {
+    const { mp, f } = await world('UUID=gone $MP btrfs nofail,subvol=@data 0 0\n')
+    const executor = new MockExecutor()
+    executor.addFixture({ command: REALPATH, args: ['-e', '--', '/dev/disk/by-uuid/gone'], result: { stdout: '', stderr: 'No such file or directory', exitCode: 1 } })
+    executor.addFixture({ command: REALPATH, args: ['-e', '--', '/dev/tank/tank-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
+    // cr5.on H5: the unresolved answer still names the line's mountpoint, so
+    // the mount lock and the placeholder gate have it.
+    assert.deepEqual(await mountAhrPoolOwnLine(executor, f, 'tank'), { code: 'line-unresolved', spec: 'UUID=gone', mountpoint: mp })
+    assert.ok(!executor.calls.some(c => c.command === '/usr/bin/mount'))
+  })
+
+  it('cr5.on G2: the line resolves to a /dev/dm-N node while the volume did not — line-unresolved, no mount', async () => {
+    const { mp, f } = await world('UUID=1234-abcd $MP btrfs nofail,subvol=@data 0 0\n')
+    const executor = new MockExecutor()
+    executor.addFixture({ command: REALPATH, args: ['-e', '--', '/dev/tank/tank-vol'], throws: new Error('spawn /usr/bin/realpath EAGAIN') })
+    resolves(executor, '/dev/disk/by-uuid/1234-abcd', '/dev/dm-0')
+    // H5: the unresolved answer still names the mountpoint; nothing mounts.
+    assert.deepEqual(await mountAhrPoolOwnLine(executor, f, 'tank'), { code: 'line-unresolved', spec: 'UUID=1234-abcd', mountpoint: mp })
+    assert.ok(!executor.calls.some(c => c.command === '/usr/bin/mount'))
+  })
+
+  it('a refused mountpoint answers the refusal\'s own message and mounts nothing', async () => {
+    const { f } = await world('/dev/tank/tank-vol /etc btrfs nofail,subvol=@data 0 0\n')
+    const executor = new MockExecutor()
+    const outcome = await mountAhrPoolOwnLine(executor, f, 'tank')
+    assert.equal(outcome.code, 'refused')
+    assert.match(outcome.code === 'refused' ? outcome.message : '', /Mountpoint '\/etc' is .* — a mount there is refused/)
+    assert.ok(!executor.calls.some(c => c.command === '/usr/bin/mount'))
+  })
+
+  it('mount(8) exiting non-zero: mount-failed with the mountpoint and the error, never a throw', async () => {
+    const { mp, f } = await world('/dev/tank/tank-vol $MP btrfs nofail,subvol=@data 0 0\n')
+    const executor = new MockExecutor()
+    executor.addFixture({ command: '/usr/bin/mount', result: { stdout: '', stderr: 'mount: wrong fs type', exitCode: 32 } })
+    assert.deepEqual(await mountAhrPoolOwnLine(executor, f, 'tank'), { code: 'mount-failed', mountpoint: mp, detail: 'mount: wrong fs type' })
   })
 })

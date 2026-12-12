@@ -1452,8 +1452,8 @@ async function runStep(ctx: StepContext, step: AhrExpansionStep): Promise<boolea
         // disks, so a superblock naming THIS band inside the first of them is
         // the array this step made — pin it and carry on.
         const inside = await examineMember(executor, members[0].partByIdPath)
-        const insideName = inside.name ? matchAhrArrayName(inside.name) : null
-        if (inside.uuid !== null && insideName?.pool === pool.name && insideName.band === band) {
+        const insideName = inside.outcome === 'answered' && inside.name ? matchAhrArrayName(inside.name) : null
+        if (inside.outcome === 'answered' && inside.uuid !== null && insideName?.pool === pool.name && insideName.band === band) {
           await pinArrayAndRefreshInitramfs(executor, ctx, name, inside.uuid)
           ctx.log(`ahr.expand pool=${pool.name} step=array-create target=${step.target} pin=recovered uuid=${inside.uuid}`)
           resolved = (await resolveAhrArrays(executor, pool.name, ctx.mdadmConfPath)).get(band)

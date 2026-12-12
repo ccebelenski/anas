@@ -260,6 +260,23 @@ function tileDots(html) {
   ok('sweep: a ZFS pool with no capacity never says 0%', !zfs.includes('>0%<'), zfs.slice(0, 800))
 }
 
+// --- cr5.on fold: an unmounted AHR pool's Mount line never shows a device path
+{
+  const { ANAS } = loadPanels(['50-dashboard.js'])
+  // The daemon reports the LV device path in `mountpoint` when `mounted` is
+  // false; that path is where the filesystem lives, not a mountpoint.
+  const html = ANAS.dash.renderPoolsComposite(dashView({
+    pools: [],
+    ahrPools: [{
+      name: 'hyb', state: 'unmounted', usableBytes: 8e12, usedBytes: null, mounted: false,
+      mountpoint: '/dev/hyb/hyb-vol', bands: [{ band: 1, level: 'raid5', memberCount: 3, state: 'clean', members: [] }], spares: [],
+    }],
+  }, null))
+  const ahr = html.split('anas-dash-pool-ahr')[1] || ''
+  ok('fold: an unmounted AHR pool reads "Mount: not mounted"', ahr.includes('Mount: not mounted'), ahr.slice(0, 600))
+  ok('fold: an unmounted AHR pool\'s Mount line carries no device path', !/Mount:[^<]*\/dev\//.test(ahr), ahr.slice(0, 600))
+}
+
 // --- POOLS-PANEL-L9: a failed /v1/status --------------------------------------
 {
   const { ANAS } = loadPanels(['50-dashboard.js'])

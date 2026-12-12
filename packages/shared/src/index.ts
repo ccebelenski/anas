@@ -142,6 +142,8 @@ export {
   AhrMemberState,
   AhrMetadataCorrected,
   AhrMountpointRequest,
+  AhrNotAssembled,
+  AhrNotAssembledBand,
   AhrPool,
   AhrPoolCapacity,
   AhrPoolState,

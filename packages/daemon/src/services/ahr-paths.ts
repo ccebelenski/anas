@@ -22,3 +22,8 @@ export function ahrMountBase(override?: string): string {
 export function ahrLvPath(name: string): string {
   return `/dev/${name}/${name}-vol`
 }
+
+/** dm name of `<vg>/<lv>` (device-mapper escapes `-` as `--`): the volume is `/dev/mapper/<dmName>`. */
+export function dmName(vg: string, lv: string): string {
+  return `${vg.replaceAll('-', '--')}-${lv.replaceAll('-', '--')}`
+}

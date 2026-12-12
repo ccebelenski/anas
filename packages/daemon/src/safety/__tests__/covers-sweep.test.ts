@@ -155,9 +155,9 @@ async function universe(): Promise<Shape[]> {
     add(`datasetSourceClaims(mnttest/data, guid ${guid ? 'read' : 'unread'})`, await datasetSourceClaims(executor({ guid }), ['mnttest/data']))
     add(`schedule fire on mnttest/data, guid ${guid ? 'read' : 'unread'}`, [...await datasetSourceClaims(executor({ guid }), ['mnttest/data']), scheduleClaim('nightly', 'shared')])
     for (const path of ['/mnttest/data/photos', '/mnttest', '/mnt/anas-nfs/docs'])
-      add(`pathSourceClaims(${path}, guid ${guid ? 'read' : 'unread'})`, (await pathSourceClaims(executor({ guid }), [path], async () => ({ pools: [], unreadable: [], strays: [], mountsKnown: true }))).claims)
+      add(`pathSourceClaims(${path}, guid ${guid ? 'read' : 'unread'})`, (await pathSourceClaims(executor({ guid }), [path], async () => ({ pools: [], unreadable: [], strays: [], mountsKnown: true, notAssembled: [] }))).claims)
   }
-  add('pathSourceClaims(AHR path)', (await pathSourceClaims(executor({ findmnt: AHR_TABLE }), ['/mnt/anas-ahr/ahr0/shares/media'], async () => ({ pools: [AHR0], unreadable: [], strays: [], mountsKnown: true }))).claims)
+  add('pathSourceClaims(AHR path)', (await pathSourceClaims(executor({ findmnt: AHR_TABLE }), ['/mnt/anas-ahr/ahr0/shares/media'], async () => ({ pools: [AHR0], unreadable: [], strays: [], mountsKnown: true, notAssembled: [] }))).claims)
   for (const uuid of [U, null])
     add(`ahrSourceClaims(ahr0, ${uuid})`, ahrSourceClaims('ahr0', uuid))
   return out

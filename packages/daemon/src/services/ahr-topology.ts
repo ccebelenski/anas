@@ -6,6 +6,8 @@ import type {
   AhrDisk,
   AhrDiskPartition,
   AhrExpansionIntent,
+  AhrNotAssembled,
+  AhrNotAssembledBand,
   AhrPoolCapacity,
   AhrPoolState,
   AhrUnreadable,
@@ -32,10 +34,12 @@ import { bandLostAdvisory, bandLostCardClause } from './ahr-band-lost.js'
 import { buildAhrCacheState, cacheFailedAdvisory, foreignVgPvAdvisory } from './ahr-cache-state.js'
 import { isSubvolLayoutMount } from './ahr-fstab.js'
 import { matchPartitionLabel } from './ahr-geometry.js'
-import { canonicalMdUuid, isOwnedArray, pinnedUuids, poolBandCount, poolPvNames } from './ahr-identity.js'
+import { canonicalMdUuid, isOwnedArray, pinnedBandsNotRunning, pinnedUuids, poolBandCount, poolPvNames } from './ahr-identity.js'
 import { readPoolIntent } from './ahr-intent.js'
 import { AHR_MIN_DISKS, floorToGranularity, isPvUnderSized } from './ahr-layout.js'
 import { AhrTopologyUnreadableError, firstStderrLine, readMdArrays, unreadArrayHolders } from './ahr-md.js'
+import { BRING_ONLINE_CLAUSE } from './ahr-online.js'
+import { dmName } from './ahr-paths.js'
 import { mdadmFile } from './mdadm-conf-file.js'
 import { mdadmConf } from './mdadm-conf-owner.js'
 import { UDEVADM } from './udev-settle.js'
@@ -271,9 +275,7 @@ function toSyncAction(action: 'resync' | 'recovery' | 'reshape' | 'check'): AhrA
  *  telemetry sampler (11.15) resolves the SAME `/dev/mapper/<dmName>` path this
  *  topology reader uses to find the pool's LV.
  */
-export function dmName(vg: string, lv: string): string {
-  return `${vg.replaceAll('-', '--')}-${lv.replaceAll('-', '--')}`
-}
+export { dmName }
 
 /** Trailing `[/subvol]` findmnt appends to a btrfs subvolume mount's source. */
 const SUBVOL_SOURCE_SUFFIX_RE = /\[[^\]]*\]$/
@@ -392,11 +394,20 @@ export const AHR_READONLY_CLAUSE
 interface OfflineDetail {
   /** Names of the band arrays that could not start, bands ascending. */
   cannotStart: string[]
+  /**
+   * The pool's pinned bands md is not running (cr5.on decision B). An inactive
+   * band has no level, so it never reaches the pool's `arrays` list, and an
+   * absent band leaves nothing to list at all — without this the advisory
+   * could not name the band that keeps the volume down.
+   */
+  notRunning: AhrNotAssembledBand[]
   /** How many band arrays the pool has in total (the "N of M" denominator). */
   arrayCount: number
   lvName: string
   /** The LV is listed but its state field is not `a` (parsers/lvm-report). */
   lvInactive: boolean
+  /** The pool's read cache is failed: Bring online refuses until it is detached, so the door is not named. */
+  cacheFailed: boolean
 }
 
 /**
@@ -409,6 +420,12 @@ interface OfflineDetail {
  * assemble-as-all-spares state (recoverable with `mdadm --run`) or genuinely
  * missing members; the per-array advisories say which, and inventing "missing
  * members" here would be a diagnosis we have not earned.
+ *
+ * It ends by naming the door (cr5.on (d)): the fusion gives `failed` a rung
+ * ABOVE `offline`, so a pool wearing this advisory has no failed band and no
+ * band-lost advisory. The one offline state the door refuses is a failed read
+ * cache, which has its own advisory and way out, so the door is not named
+ * beside it.
  */
 function offlineAdvisory(pool: string, detail: OfflineDetail): string {
   const causes: string[] = []
@@ -420,8 +437,20 @@ function offlineAdvisory(pool: string, detail: OfflineDetail): string {
   }
   if (detail.lvInactive)
     causes.push(`the logical volume '${detail.lvName}' is not active`)
+  // A pinned band md is not running is named here (cr5.on R5) — the band is in
+  // no `arrays` entry, so this is the only sentence that can carry it. The
+  // opening `pool '<name>' is OFFLINE — ` is untouched: the dashboard card
+  // finds the advisory by that prefix. A band the array list already names as
+  // unable to start is not repeated.
+  for (const band of detail.notRunning) {
+    if (detail.cannotStart.includes(`${pool}-r${band.band}`))
+      continue
+    causes.push(band.shape === 'inactive'
+      ? `md assembled band '${pool}-r${band.band}' from ${band.members.length} member${band.members.length === 1 ? '' : 's'} and did not start it`
+      : `band '${pool}-r${band.band}' is not running`)
+  }
   return `${advisorySubject(pool)}${OFFLINE_VERDICT}${causes.join(' and ')}; `
-    + `the filesystem cannot be mounted and its data is unavailable`
+    + `the filesystem is not mounted and its data is unavailable${detail.cacheFailed ? '' : `. ${BRING_ONLINE_CLAUSE}`}`
 }
 
 /**
@@ -668,6 +697,15 @@ export interface AhrTopology {
   strays: UnreadMdArray[]
   /** False makes every null `mountpoint` UNKNOWN, never "not mounted". */
   mountsKnown: boolean
+  /**
+   * Pools mdadm.conf PINS that the read built NO row for and whose bands md is
+   * not running (cr5.on decision B), names ascending. They ride the list reply
+   * beside `unreadable` and are NEVER pool rows: a row would claim a state,
+   * sizes and arrays the read does not have. A pool named in `unreadable` is
+   * NOT also listed here: a read that could not see the pool makes no "none is
+   * running" claim.
+   */
+  notAssembled: AhrNotAssembled[]
 }
 
 /**
@@ -772,18 +810,62 @@ export async function readAhrTopology(executor: CommandExecutor, mdadmConfPath?:
 }
 
 /**
+ * The `notAssembled` list from {@link pinnedBandsNotRunning}'s answer (cr5.on
+ * decision B): every pool the pins name with at least one band md is not
+ * running and NO pool row. Pools already reported through `unreadable` are
+ * left out — the read could not see them, so it makes no not-assembled claim.
+ */
+function notAssembledEntries(
+  notRunning: Map<string, AhrNotAssembledBand[]>,
+  built: ReadonlySet<string> = new Set<string>(),
+  unreadable: ReadonlySet<string> = new Set<string>(),
+): AhrNotAssembled[] {
+  const out: AhrNotAssembled[] = []
+  for (const [name, bands] of notRunning) {
+    if (bands.length === 0 || built.has(name) || unreadable.has(name))
+      continue
+    out.push({ name, bands })
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name))
+}
+
+/**
  * {@link readAhrTopology} from an md read it is GIVEN (ahr.r1 step 1): the
  * per-pool view and the strict view ask the same question of the same read,
  * so the only difference between them is whether the caller threw on an
  * unread array first. No mode flag: the choice is which query function.
+ * Exported for a caller that needs the RAW md read too (Bring online): it
+ * reads md once and builds the row from that same read, so the band answer
+ * and the pool record can never describe two different moments.
  */
-async function buildAhrTopology(
+export async function buildAhrTopology(
   executor: CommandExecutor,
   md: { read: ReadMdArray[], unread: UnreadMdArray[] },
   mdadmConfPath?: string,
 ): Promise<AhrTopology> {
+  // The ANAS-managed mdadm.conf — read ONCE for the whole read (cr5.on R4),
+  // BEFORE the early returns below: the pins are what keep a pool whose bands
+  // md is not running visible in `notAssembled` even when no array reaches the
+  // pool loop (all bands stopped, or all assembled-but-not-started).
+  const confRead = await mdadmConf.read(mdadmFile.resolvedPath({ explicit: mdadmConfPath }))
+  // Row 5: while an array is unread, the pins are the ONLY record of which
+  // pool the failed array may belong to — a conf that exists but cannot be
+  // read must not fall open to "no pins" and let a held pool vanish. The
+  // file read's own failure is the sentence, naming the conf and every
+  // unread array. (With nothing unread, row 5 has nothing to protect and the
+  // fail-open below keeps today's behavior.)
+  if (md.unread.length > 0 && confRead.code === 'unreadable')
+    throw new AhrConfUnreadableError(confRead.path, confRead.reason, md.unread)
+  // An absent conf is honestly no pins; an unreadable one with nothing unread
+  // only makes ownership stricter, so it reads as no pins here too.
+  const confPins = confRead.code === 'ok' ? confRead.pins : []
+  // ONE owner of "which pinned bands md is not running" (cr5.on decision B):
+  // the offline advisory names them and `notAssembled` is built from the same
+  // answer.
+  const notRunning = pinnedBandsNotRunning(confPins, md)
+
   if (md.read.length === 0 && md.unread.length === 0)
-    return { pools: [], unreadable: [], strays: [], mountsKnown: false }
+    return { pools: [], unreadable: [], strays: [], mountsKnown: false, notAssembled: notAssembledEntries(notRunning) }
 
   // AHR-naming and level on the superblock export (the stable identities):
   // non-AHR-named arrays whose detail DID answer are foreign, not ours to
@@ -803,8 +885,11 @@ async function buildAhrTopology(
   // Only while NOTHING is unread is "no AHR names" honestly "no pools": an
   // unread array is still attributed from the shared reads below (rows 6-9
   // need vgs, pvs and the conf), so with one unread the door keeps reading.
+  // A pool whose bands are ALL assembled-but-not-started never reaches
+  // `discovered` (an inactive array has no level), so its pins are the only
+  // evidence it exists — the not-assembled list keeps it visible.
   if (discovered.length === 0 && md.unread.length === 0)
-    return { pools: [], unreadable: [], strays: [], mountsKnown: false }
+    return { pools: [], unreadable: [], strays: [], mountsKnown: false, notAssembled: notAssembledEntries(notRunning) }
 
   const [lsblkRes, byIdFirst, vgsRes, lvsRes, pvsRes, findmntRes] = await Promise.all([
     executor.exec(LSBLK, AHR_LSBLK_ARGS),
@@ -860,22 +945,9 @@ async function buildAhrTopology(
   const mountsKnown = findmntRes.exitCode === 0 && parseFindmntTable(findmntRes.stdout) !== null
   const mounts = mountsKnown ? parseFindmnt(findmntRes.stdout) : []
 
-  // The ANAS-managed mdadm.conf — an ARRAY pin (by UUID) is the ANAS-authored
-  // ownership marker (§2.6, config-is-the-API). Read fail-open: an unreadable
-  // conf means "no pins", which only ever makes ownership STRICTER (a pool
-  // then needs its VG to be claimed) — never looser.
-  const confRead = await mdadmConf.read(mdadmFile.resolvedPath({ explicit: mdadmConfPath }))
-  // Row 5: while an array is unread, the pins are the ONLY record of which
-  // pool the failed array may belong to — a conf that exists but cannot be
-  // read must not fall open to "no pins" and let a held pool vanish. The
-  // file read's own failure is the sentence, naming the conf and every
-  // unread array. (With nothing unread, row 5 has nothing to protect and the
-  // fail-open below keeps today's behavior.)
-  if (md.unread.length > 0 && confRead.code === 'unreadable')
-    throw new AhrConfUnreadableError(confRead.path, confRead.reason, md.unread)
-  // An absent conf is honestly no pins; an unreadable one with nothing unread
-  // only makes ownership stricter, so it reads as no pins here too.
-  const confPins = confRead.code === 'ok' ? confRead.pins : []
+  // The ANAS-managed mdadm.conf was read once at the top of this function (an
+  // ARRAY pin by UUID is the ANAS-authored ownership marker, §2.6, and the
+  // not-assembled evidence); `confPins` above is that one read's answer.
   // The per-pool rule (ahr.r1 rows 6-13, the ONE owner ahr-md.ts): which
   // pool names cannot rule the unread arrays out of themselves, and why.
   const holders = unreadArrayHolders(md, confPins, vgs, pvs)
@@ -1385,13 +1457,21 @@ async function buildAhrTopology(
     // nothing about it, so the bands read idle (cr3, AHR-panel M3).
     else if (anyCheck || btrfsScrubRunning === true)
       state = 'scrubbing'
+    // cr5.on R1 (decision A): an assembled, ACTIVE pool with no mount serves
+    // nothing, so it takes the `healthy` rung and only that rung — every rung
+    // above (failed/offline/unknown/readonly/degraded/expanding/building/
+    // rebuilding/scrubbing) has already returned its verdict, and such a pool
+    // keeps the not-mounted advisory pushed above. A pool whose mount table
+    // could not be read fused to `unknown` above, never to this.
+    else if (mount === null)
+      state = 'unmounted'
     else state = 'healthy'
     // Keyed off the FUSED state, so the advisory exists exactly when the badge
     // says offline. It leads the list: the pool-level verdict comes before the
     // per-band detail (a missing VG/LV reads `failed`, whose own advisories
     // already say the LVM layer is gone).
     if (state === 'offline')
-      advisories.unshift(offlineAdvisory(poolName, { cannotStart, arrayCount: arrayEntries.length, lvName, lvInactive }))
+      advisories.unshift(offlineAdvisory(poolName, { cannotStart, notRunning: notRunning.get(poolName) ?? [], arrayCount: arrayEntries.length, lvName, lvInactive, cacheFailed: cacheFacts.cache.state === 'failed' }))
     if (readonly)
       advisories.push(`${advisorySubject(poolName)}${AHR_READONLY_CLAUSE}`)
 
@@ -1443,7 +1523,15 @@ async function buildAhrTopology(
   // is a stray; a single holder attributes the WHOLE set (row 13 lists all
   // unreads on every record), so the strays are the whole set only when
   // nobody holds at all.
-  return { pools, unreadable, strays: holders.size === 0 ? md.unread : [], mountsKnown }
+  // A pinned band that is not running never makes its pool a row (decision
+  // B), and a pool the read could not clear is already reported as unreadable
+  // — so `notAssembled` is the pins' answer minus both.
+  const notAssembled = notAssembledEntries(
+    notRunning,
+    new Set(pools.map(p => p.name)),
+    new Set(unreadable.map(u => u.name)),
+  )
+  return { pools, unreadable, strays: holders.size === 0 ? md.unread : [], mountsKnown, notAssembled }
 }
 
 /**
@@ -1625,14 +1713,19 @@ function degradedDetail(pool: AhrPool): string {
  * Dashboard warning cards for AHR pools (story 11.10, AHR-DESIGN §10 — the
  * replication "only failures card" policy): ONE target-first card per pool in
  * a bad state — `offline` (naming which band arrays cannot start), `degraded`
- * (naming which array/band + which member), `failed`, `readonly`, or a HALTED
- * expansion (naming the Resume/Abandon verbs). Levels follow the §7.2 severity
- * table: offline/failed/readonly critical, degraded/halted warning. In-progress
+ * (naming which array/band + which member), `failed`, `readonly`, a pool that
+ * is NOT MOUNTED (cr5.on R6), or a HALTED expansion (naming the Resume/Abandon
+ * verbs). Levels follow the §7.2 severity table: offline/failed/readonly
+ * critical, unmounted/degraded/halted warning. In-progress
  * expanding/rebuilding/scrubbing states ride the shared jobs strip — no card;
  * healthy/idle pools add NOTHING. View-level advisories (consumed spare,
  * flat-layout snapshots) deliberately do not card.
+ *
+ * The SECOND list is the pools mdadm.conf pins that the read built no row for
+ * (cr5.on decision B): one CRITICAL card each, because the pool exists and its
+ * data is unreachable.
  */
-export function buildAhrWarnings(pools: AhrPool[]): DashboardWarning[] {
+export function buildAhrWarnings(pools: AhrPool[], notAssembled: readonly AhrNotAssembled[] = []): DashboardWarning[] {
   const warnings: DashboardWarning[] = []
   for (const pool of pools) {
     const clauses: string[] = []
@@ -1641,14 +1734,15 @@ export function buildAhrWarnings(pools: AhrPool[]): DashboardWarning[] {
       level = 'critical'
       // Reuse the pool's OWN offline advisory (readAhrPools built it where the
       // evidence is) minus the `pool '<name>' ` subject the card supplies
-      // itself — so the card names the same arrays the Hybrid RAID view does
-      // and the two can never disagree. The fallback covers a record that
-      // reached here with the state but not the advisory (a decorated pool).
+      // itself — so the card names the same arrays the Hybrid RAID view does,
+      // carries the advisory's own door clause, and the two can never
+      // disagree. The fallback covers a record that reached here with the
+      // state but not the advisory (a decorated pool).
       const subject = advisorySubject(pool.name)
       const advisory = pool.advisories.find(a => a.startsWith(`${subject}${OFFLINE_VERDICT}`))
       clauses.push(advisory
-        ? `${advisory.slice(subject.length)}; see the Hybrid RAID view`
-        : `${OFFLINE_VERDICT}a band array cannot start or the volume is not active; its data is unavailable — see the Hybrid RAID view`)
+        ? advisory.slice(subject.length)
+        : `${OFFLINE_VERDICT}a band array cannot start or the volume is not active; its data is unavailable. ${BRING_ONLINE_CLAUSE}`)
     }
     else if (pool.state === 'failed') {
       level = 'critical'
@@ -1681,6 +1775,19 @@ export function buildAhrWarnings(pools: AhrPool[]): DashboardWarning[] {
       level = 'critical'
       clauses.push(`has a FAILED read cache — every read returns an I/O error until the cache is detached; no data is lost (writethrough holds no only copy)`)
     }
+    // cr5.on R6 (decision A): a pool whose filesystem is not mounted serves
+    // nothing, whatever else it is doing — a WARNING, joining the pool's other
+    // clauses. The clause keys off the topology's OWN not-mounted advisory, not
+    // `mounted` alone: `withAhrCreateStatus` drops that advisory and forces
+    // `building` for a pool whose create job is running (R2), so a pool ANAS is
+    // still building never cards as "not mounted". `failed`/`offline`/`unknown`
+    // have their own verdicts, and `unknown` never claims "not mounted" from a
+    // read that could not see.
+    if (pool.mounted === false
+      && pool.state !== 'failed' && pool.state !== 'offline' && pool.state !== 'unknown'
+      && pool.advisories.includes(notMountedAdvisory(pool.name))) {
+      clauses.push(`is not mounted, so it serves nothing. ${BRING_ONLINE_CLAUSE}`)
+    }
     if (pool.expansion?.state === 'halted')
       clauses.push('has a HALTED expansion — Resume (recompute-and-continue) or Abandon it in the Hybrid RAID view')
     if (clauses.length === 0)
@@ -1690,6 +1797,19 @@ export function buildAhrWarnings(pools: AhrPool[]): DashboardWarning[] {
       category: 'ahr',
       message: `AHR pool '${pool.name}' ${clauses.join('; ')}`,
       ref: pool.name,
+    })
+  }
+  // A pool the pins name that has no row (decision B): it exists and its data
+  // is unreachable, so it is CRITICAL. The subject matches every other AHR card
+  // (`AHR pool '<name>' `), so the dashboard says the same thing in the same
+  // voice whether the pool could be built or not.
+  for (const entry of notAssembled) {
+    const count = entry.bands.length
+    warnings.push({
+      level: 'critical',
+      category: 'ahr',
+      message: `AHR pool '${entry.name}' is not assembled: mdadm.conf pins ${count} band${count === 1 ? '' : 's'} and none is running, so its data is unavailable. ${BRING_ONLINE_CLAUSE}`,
+      ref: entry.name,
     })
   }
   return warnings
@@ -1711,7 +1831,7 @@ export async function collectAhrWarnings(
   decorate: AhrPoolDecorator = p => p,
   mdadmConfPath?: string,
 ): Promise<DashboardWarning[]> {
-  const { pools } = await readAhrTopology(executor, mdadmConfPath)
+  const { pools, notAssembled } = await readAhrTopology(executor, mdadmConfPath)
   const withIntents = await Promise.all(pools.map(async (pool): Promise<AhrPool> => {
     try {
       const { intent } = await readPoolIntent(pool, intentDir)
@@ -1721,7 +1841,7 @@ export async function collectAhrWarnings(
       return decorate(pool)
     }
   }))
-  return buildAhrWarnings(withIntents)
+  return buildAhrWarnings(withIntents, notAssembled)
 }
 
 // --- Dashboard pool briefs (story 11.13, AHR-DESIGN §10 revision) ------------

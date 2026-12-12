@@ -38,6 +38,7 @@ export function ahrTopologyOf(pools: [name: string, mountpoint: string][]): AhrT
     unreadable: [],
     strays: [],
     mountsKnown: true,
+    notAssembled: [],
   }
 }
 

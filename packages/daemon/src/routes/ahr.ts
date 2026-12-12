@@ -129,6 +129,9 @@ export async function ahrRoutes(
       data,
       ...(unreadable.length > 0 ? { unreadable } : {}),
       ...(conf.code === 'unreadable' ? { ahrConfUnreadable: { path: conf.path, reason: conf.reason } } : {}),
+      // Additive (cr5.on decision B): the pools mdadm.conf pins that the read
+      // built no row for, beside the rows it could build. NEVER rows.
+      ...(topology.notAssembled.length > 0 ? { notAssembled: topology.notAssembled } : {}),
     }
   })
 

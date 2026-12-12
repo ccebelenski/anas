@@ -4,7 +4,9 @@ import type { CommandExecutor } from '../executor/types.js'
 import type { JobQueue } from '../jobs/queue.js'
 import type { ConfirmStore } from '../safety/confirm.js'
 import type { Advisory, Gate, GuardReads, GuardSpec, ObjectView, Refusal } from '../safety/guard.js'
+import type { AhrOnlineObject } from '../services/ahr-guard.js'
 import type { AhrLayoutDisk } from '../services/ahr-layout.js'
+import type { AhrOnlineConfirmBand } from '../services/ahr-online.js'
 import type { DiskIdentityCache } from '../services/disk-identity-cache.js'
 import type { IscsiPaths } from '../services/iscsi.js'
 import type { PoolReferenceStores } from '../services/pool-references.js'
@@ -14,17 +16,18 @@ import { AhrCreateRequest, AhrMirrorReconcileRequest, AhrMountpointRequest, AhrP
 import { currentLane } from '../executor/deadline.js'
 import { parseFindmnt, readFindmntTable } from '../parsers/findmnt.js'
 import { parseVgsReport, VGS_ARGS } from '../parsers/lvm-report.js'
-import { ahrnameClaim, diskClaim, guardCheck, guardConfirm, guarded, mountClaim, sendRefusal } from '../safety/guard.js'
+import { ahrnameClaim, ahrPoolClaims, diskClaim, guardCheck, guardConfirm, guarded, mountClaim, sendRefusal } from '../safety/guard.js'
 import { changeAhrMountpoint, createAhrPool, remountAhrPool } from '../services/ahr-create.js'
 import { destroyAhrPool } from '../services/ahr-destroy.js'
 import { inventoryUnreadableRefusal, isDiskStatusUnknown } from '../services/ahr-disk-recheck.js'
 import { ahrConfiguredLine, foreignPoolLineSentence, readAhrPoolLine } from '../services/ahr-fstab.js'
-import { AHR_POOL_BUSY_STATES, ahrGuard, ahrPoolHeldByLun } from '../services/ahr-guard.js'
-import { ahrNameOccupancy, isIntentStaleForPool } from '../services/ahr-identity.js'
+import { AHR_POOL_BUSY_STATES, ahrGuard, ahrPoolHeldByLun, expansionDrivenPool } from '../services/ahr-guard.js'
+import { ahrNameOccupancy } from '../services/ahr-identity.js'
 import { defaultAhrIntentDir, readIntent } from '../services/ahr-intent.js'
 import { AhrPlanError, fmtBytes, fmtKnownBytes, MIXED_SECTOR_WARNING_PREFIX, planFreshLayout } from '../services/ahr-layout.js'
 import { foreignProgramLinkUnresolved, foreignProgramRefusal, foreignProgramUnreadable, mdadmDestroyWarnings } from '../services/ahr-mdadm-conf.js'
 import { MIRROR_SCRUB_PASSES, mirrorReconcileArray, mirrorReconcileArrayRefusal, mirrorReconcileEvidence, mirrorReconcileWarnings, reconcileMirrorBand } from '../services/ahr-mirror-reconcile.js'
+import { AhrOnlineError, BRING_ONLINE_CLAUSE, bringAhrPoolOnline, didClause, spareBandMembersClause, staleBandMembersClause } from '../services/ahr-online.js'
 import { parityRewriteArray, parityRewriteArrayRefusal, parityRewriteEvidence, parityRewriteWarnings, rewriteBandParity } from '../services/ahr-parity-rewrite.js'
 import { ahrLvPath, ahrMountBase } from '../services/ahr-paths.js'
 import { repairAhrFiles } from '../services/ahr-repair.js'
@@ -56,6 +59,7 @@ const VGS = '/usr/sbin/vgs'
 export const AHR_CREATE_PRESENTATION_ONLY: Record<string, string> = {}
 export const AHR_MOUNTPOINT_PRESENTATION_ONLY: Record<string, string> = {}
 export const AHR_REMOUNT_PRESENTATION_ONLY: Record<string, string> = {}
+export const AHR_ONLINE_PRESENTATION_ONLY: Record<string, string> = {}
 export const AHR_DESTROY_PRESENTATION_ONLY: Record<string, string> = {}
 /** cr.38 session B: the long verbs' confirms sign their whole request too. */
 export const AHR_REPAIR_PRESENTATION_ONLY: Record<string, string> = {}
@@ -380,6 +384,7 @@ export interface AhrMutationRouteOptions {
 const AHR_JOB_OPERATIONS = [
   'ahr.create',
   'ahr.destroy',
+  'ahr.online',
   'ahr.mountpoint',
   'ahr.remount',
   'ahr.scrub',
@@ -399,6 +404,113 @@ const AHR_JOB_OPERATIONS = [
   'ahr.snapshot.delete',
   'ahr.snapshot.rollback',
 ] as const
+
+/**
+ * The Bring online job body (cr5.on R4): the act's result, reported as the
+ * job's. A successful online answers what ran and the state left; an
+ * already-online pool (another door brought it up while this job waited)
+ * SUCCEEDS with `alreadyOnline`; a needs-confirm FAILS with one sentence per
+ * band (the act started nothing). An {@link AhrOnlineError} propagates with
+ * its message unchanged.
+ */
+async function runAhrOnline(
+  executor: CommandExecutor,
+  name: string,
+  startShort: { uuid: string, members: number }[],
+  opts: { fstabPath: string, mdadmConfPath: string },
+  updateProgress: (message: string) => void,
+): Promise<unknown> {
+  const result = await bringAhrPoolOnline(executor, name, { fstabPath: opts.fstabPath, mdadmConfPath: opts.mdadmConfPath, startShort }, updateProgress)
+  if (result.code === 'online')
+    return { name, did: result.did, state: result.state, mountpoint: result.mountpoint }
+  if (result.code === 'already-online')
+    return { name, did: [], alreadyOnline: true }
+  throw new Error(onlineNeedsConfirmMessage(name, result.bands, startShort, result.did))
+}
+
+/**
+ * The count, stale and spare clause every Bring online sentence shares (G4,
+ * G5): what md found and did not start, then the members it lists that hold an
+ * older state, then the band's hot spares. The confirm warning and the
+ * needs-confirm failure use it word for word; they differ only in their
+ * closing.
+ */
+function onlineBandFoundClause(name: string, band: AhrOnlineConfirmBand): string {
+  const label = `${name}-r${band.band}`
+  const found = band.members.length
+  const head = found === band.devices
+    ? `md found all ${band.devices} members of band '${label}' and did not start it.`
+    : `md found ${found} of the ${band.devices} members of band '${label}' (${band.level}) and did not start it.`
+  const stale = staleBandMembersClause(band.stale)
+  const spares = spareBandMembersClause(band.spares)
+  return [head, stale === '' ? '' : `${stale}.`, spares === '' ? '' : `${spares}.`].filter(s => s !== '').join(' ')
+}
+
+/**
+ * The closing of a start warning or a needs-confirm when LISTED members hold
+ * the gap: a stale disk is connected, so it is not "missing". md leaves it out
+ * however the band is assembled (capture n8b Y3), so the way back is Re-add
+ * once the pool is up (G4).
+ */
+function staleGapClosing(band: AhrOnlineConfirmBand): string {
+  return `md leaves ${band.stale.length === 1 ? 'the older disk' : 'the older disks'} out when the band starts. Once the pool is up, use Re-add in the Hybrid RAID view to bring ${band.stale.length === 1 ? 'it' : 'them'} back into the band.`
+}
+
+/**
+ * The confirm warning for ONE inactive band Bring online would start (cr5.on
+ * R3): what md found, and what starting it that short means. A band with all
+ * its configured members present reads as starting "as it is". The closing
+ * asks to reconnect only when data devices are actually UNLISTED (G4); when a
+ * listed stale disk accounts for the gap, it says how to include that disk.
+ */
+function onlineStartWarning(name: string, band: AhrOnlineConfirmBand): string {
+  const found = band.members.length
+  if (found === band.devices)
+    return `${onlineBandFoundClause(name, band)} ANAS starts it as it is.`
+  const slack = found - band.need
+  const tail = slack === 0
+    ? 'it then has no redundancy left, and one more failed disk loses the band'
+    : `it can then lose ${slack} more disk${slack === 1 ? '' : 's'}`
+  const closing = found + band.stale.length < band.devices
+    ? 'Reconnect the missing disks first if you can.'
+    : staleGapClosing(band)
+  return `${onlineBandFoundClause(name, band)} ANAS starts the band on those ${found}; ${tail}. ${closing}`
+}
+
+/**
+ * The needs-confirm job failure (cr5.on R4): one sentence per band md did not
+ * start, each led by what ANAS did. A band whose confirmed member count moved
+ * says the count moved and that ANAS did not start THAT band (an act may have
+ * run for another band). It names stale members and hot spares like the
+ * warning (G5). A band with every member present never says to reconnect a
+ * disk. The plan's UUIDs are canonical, so the lookup does not normalise a
+ * second time.
+ */
+function onlineNeedsConfirmMessage(
+  name: string,
+  bands: AhrOnlineConfirmBand[],
+  startShort: { uuid: string, members: number }[],
+  did: string[],
+): string {
+  const asked = new Map(startShort.map(s => [s.uuid, s.members]))
+  return bands.map((band) => {
+    const label = `${name}-r${band.band}`
+    const found = band.members.length
+    const then = asked.get(band.uuid)
+    if (then !== undefined) {
+      const stale = staleBandMembersClause(band.stale)
+      const spares = spareBandMembersClause(band.spares)
+      const named = [stale === '' ? '' : `${stale}.`, spares === '' ? '' : `${spares}.`].filter(s => s !== '').join(' ')
+      return `${didClause(did)}. The members md found for band '${label}' changed after you confirmed (${then} then, ${found} now), so ANAS did not start that band.${named === '' ? '' : ` ${named}`} Use Bring online again.`
+    }
+    if (found === band.devices)
+      return `${didClause(did)}. ${onlineBandFoundClause(name, band)} Use Bring online again, and ANAS asks you to confirm starting it.`
+    const closing = found + band.stale.length < band.devices
+      ? `Reconnect the missing disks and use Bring online again; or use Bring online again as it is, and ANAS asks you to confirm starting the band on ${found} members.`
+      : `${staleGapClosing(band)} Or use Bring online again as it is, and ANAS asks you to confirm starting the band on ${found} members.`
+    return `${didClause(did)}. ${onlineBandFoundClause(name, band)} ${closing}`
+  }).join(' ')
+}
 
 /**
  * AHR mutation layer (Epic 11 + AHR, docs/AHR-DESIGN.md §4) — the CREATE /
@@ -990,7 +1102,7 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
               : {
                   status: 409,
                   code: 'CONFLICT',
-                  message: `AHR pool '${pool.name}' is not mounted, so there is nothing to remount. Bring the pool online first — see the Hybrid RAID view`,
+                  message: `AHR pool '${pool.name}' is not mounted, so there is nothing to remount. ${BRING_ONLINE_CLAUSE} first`,
                 }
           }
           // cr.52s-f F7: read-only BY CONFIGURATION is not a btrfs fault. A
@@ -1091,19 +1203,127 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
   })
 
   /**
+   * POST /ahr/:name/online — Bring online (story cr5.on (c2a) R2). The act
+   * (`services/ahr-online.ts`) starts the bands md assembled and did not
+   * start, activates the volume and mounts the pool's own line; this door
+   * reads the act's plan ONCE, runs every check before the first act at the
+   * route and again in the job (the guard's ONE spec), and answers the act's
+   * own refusals — 503 for a read that could not see, 409 for the rest — an
+   * already-online pool, a system pool, an expansion being DRIVEN, any AHR job
+   * in flight, and a placeholder iSCSI LUN served under the pool's mountpoint.
+   * The object view is `onlineView`, not `poolView`: a pool
+   * only mdadm.conf pins (every band absent) has no topology row, and
+   * `poolView` would 404 it.
+   */
+  server.post<{ Params: { name: string } }>('/ahr/:name/online', async (request, reply) => {
+    const name = parsePoolName(request.params.name, reply)
+    if (!name)
+      return
+
+    const identity = requireIdentity(request, reply)
+    if (!identity)
+      return
+
+    const spec: GuardSpec<AhrOnlineObject> = {
+      operation: 'ahr.online',
+      object: guard.onlineView(name, fstabPath),
+      gates: [
+        // 1. the act's own refusal (its sentence, its status).
+        async obj => obj.refusal,
+        // 2. mdadm.conf unreadable → S-refuse, never a 404 from a blind read.
+        guard.confGate,
+        // 3. already online → nothing to bring online. In the JOB the same
+        //    fact means the goal is met, and R4 wants the job to say so (the
+        //    act reports `already-online` as a success), so this refuses only
+        //    the route.
+        async obj => obj.result?.code === 'already-online' && currentLane().jobId === undefined
+          ? {
+              status: 409,
+              code: 'CONFLICT',
+              message: `AHR pool '${name}' is online: its bands run, its volume is active and it is mounted at '${obj.result.row.mountpoint}'. There is nothing to bring online.`,
+            }
+          : null,
+        // 4. a system pool — only a pool with a row has a mount to judge.
+        async (obj, reads) => obj.result?.code === 'plan' && obj.result.row ? guard.systemPoolGate(obj.result.row, reads) : null,
+        // 5. an expansion being DRIVEN now; a halted one is allowed. A pool
+        //    with no row binds its band UUIDs; one the owner cannot prove
+        //    stale for it refuses (fail closed), the same sentence.
+        async (obj, reads) => {
+          const result = obj.result
+          if (result?.code !== 'plan')
+            return null
+          const message = (n: string) => `An expansion of pool '${n}' is running. Wait for it to finish or halt, then use Bring online again.`
+          return guard.expansionDrivenGate(message)(
+            result.row
+              ? expansionDrivenPool(result.row)
+              : { name, uuids: result.bandUuids, vgUuid: null },
+            reads,
+          )
+        },
+        // 6. any AHR job in flight on this pool — a row is not needed, the name matches.
+        guard.inFlightGate(AHR_JOB_OPERATIONS, 'bringing the pool online'),
+        // 7. a placeholder fileio LUN served from under the pool's mountpoint —
+        //    the restore service's 0-byte stand-in. Repair takes it offline.
+        guard.onlinePlaceholderGate,
+      ],
+      // R4 locks: the pool's exclusive key (by VG UUID, or the name-only
+      // fallback a pool with no row has), plus the mount the plan's own line
+      // names — a mountpoint move on that path must wait for this job.
+      locks: async (obj, bound) => {
+        const result = obj.result
+        if (result === null)
+          return []
+        const base = result.row !== null
+          ? guard.claims(result.row, bound, 'exclusive')
+          : ahrPoolClaims(name, null, 'exclusive')
+        return result.mountpoint === null ? base : [...base, mountClaim(normalizeMountpointPath(result.mountpoint))]
+      },
+    }
+    const pre = await guardCheck(spec)
+    if ('refusal' in pre)
+      return sendRefusal(reply, pre.refusal)
+
+    // R3: only a band md assembled but did not start needs the operator's
+    // word. Assembling with `--no-degraded`, activating and mounting destroy
+    // nothing, so a plan with no such band submits straight to its job.
+    const plan = pre.object.result
+    const startable = plan?.code === 'plan' ? plan.startable : []
+    const startShort = startable.map(b => ({ uuid: b.uuid, members: b.members.length }))
+    if (startable.length > 0) {
+      const n = startable.length
+      if (!guardConfirm(confirmStore, request, reply, spec, pre, {
+        validated: { name },
+        address: ['name'],
+        presentationOnly: AHR_ONLINE_PRESENTATION_ONLY,
+        // Each band is bound by its UUID at the member count it was shown at:
+        // a count that moves before the resend is CONFIRM_SCOPE_CHANGED.
+        confirmScope: Object.fromEntries(startable.map(b => [`band:${b.uuid}`, String(b.members.length)])),
+        message: `Bringing pool '${name}' online starts ${n} band${n === 1 ? '' : 's'} that md assembled and did not start`,
+        warnings: startable.map(b => onlineStartWarning(name, b)),
+      })) {
+        return reply
+      }
+    }
+
+    const job = jobQueue.submit(
+      'ahr.online',
+      { ...identity, params: { name } },
+      guarded(spec, pre, async (live, { updateProgress }) => runAhrOnline(executor, name, startShort, { fstabPath, mdadmConfPath }, updateProgress)),
+      { locks: pre.locks },
+    )
+    reply.code(202)
+    return { job }
+  })
+
+  /**
    * Destroy's own gate beside the shared ones: an expansion being DRIVEN
    * right now (story ident.3 (d)) — a running reshape is mid-flight on these
-   * very arrays. This pool's intent only: a stale one (an earlier namesake's)
-   * refuses nothing. An unreadable intent file reads as none, as it always
-   * has: the destroy clears the intent with the pool, and refusing over a
-   * corrupt file would leave the pool undestroyable.
+   * very arrays. The fact is the guard's ONE expansion-driven question
+   * (`ahr-guard.ts`, shared with Bring online since cr5.on); destroy keeps its
+   * own sentence.
    */
-  const runningIntentGate: Gate<AhrPool> = async (pool) => {
-    const liveIntent = await readIntent(pool.name, intentDir).catch(() => null)
-    return liveIntent?.state === 'running' && !isIntentStaleForPool(liveIntent, pool)
-      ? { status: 409, code: 'CONFLICT', message: `AHR pool '${pool.name}' has an expansion being driven right now. Wait for it to finish or halt before destroying the pool` }
-      : null
-  }
+  const runningIntentGate: Gate<AhrPool> = async (pool, reads) =>
+    guard.expansionDrivenGate(pool => `AHR pool '${pool}' has an expansion being driven right now. Wait for it to finish or halt before destroying the pool`)(expansionDrivenPool(pool), reads)
 
   /**
    * What still references the pool (story cr.24) as the guard's advisories:
@@ -1165,7 +1385,7 @@ export async function ahrMutationRoutes(server: FastifyInstance, opts: AhrMutati
       object: guard.poolView(name, 'a destroy'),
       gates: [
         guard.confGate,
-        guard.inFlightGate(AHR_JOB_OPERATIONS),
+        guard.inFlightGate(AHR_JOB_OPERATIONS, 'destroying the pool'),
         runningIntentGate,
         guard.systemPoolGate,
         guard.lunGate('Destroying'),

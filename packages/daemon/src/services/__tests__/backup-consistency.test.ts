@@ -82,7 +82,7 @@ function pool(name: string, mountpoint: string, subvolLayout: boolean, mounted =
 }
 
 /** A readable topology of exactly these pools (no unreadable pool, no stray). */
-const topologyOf = (pools: AhrPool[]) => ({ pools, unreadable: [], strays: [], mountsKnown: true })
+const topologyOf = (pools: AhrPool[]) => ({ pools, unreadable: [], strays: [], mountsKnown: true, notAssembled: [] })
 
 const FACTS: ConsistencyFacts = {
   mounts: mountIndex(TABLE),

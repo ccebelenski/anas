@@ -1917,6 +1917,29 @@ describe('destroyAhrPool — cr3: failed reads stop it, and a path is not an ide
     const after = await readFile(fstabPath, 'utf8')
     assert.ok(!after.includes('/dev/t2/t2-vol'), 'the pool\'s spelled line is gone')
     assert.ok(after.includes(`UUID=5678 ${MOUNTPOINT}`), 'the line it could not judge is left')
+    // H4: the line's device resolves to another device while the pool's volume
+    // is absent, so it is provably not the pool's line — the foreign sentence,
+    // never "could not be resolved".
+    const newLine = `Leaving the /etc/fstab line for UUID=5678 at ${MOUNTPOINT} alone: it is not the volume of pool 't2'`
+    assert.equal(progress.filter(m => m === newLine).length, 1, progress.join(' | '))
+  })
+
+  it('D-D: the volume does not resolve — a line resolving to /dev/dm-3 could be the volume, so it is LEFT with the "could not be resolved" sentence', async () => {
+    // cr5.on G2: an LVM volume's node is always /dev/dm-N, so a line that
+    // resolves to one while the volume itself did not resolve cannot be
+    // ruled out — it is unjudged, never "not the volume".
+    const own = `/dev/t2/t2-vol ${MOUNTPOINT} btrfs nofail,subvol=@data 0 0`
+    const other = `UUID=5678 ${MOUNTPOINT} ext4 defaults 0 0`
+    await writeFile(fstabPath, ['# static', own, other, ''].join('\n'))
+    const executor = world()
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/t2/t2-vol'], result: { stdout: '', stderr: 'No such file or directory', exitCode: 1 } })
+    executor.prependFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/disk/by-uuid/5678'], result: { stdout: '/dev/dm-3\n', stderr: '', exitCode: 0 } })
+    const result = await destroyAhrPool(executor, pool(), m => progress.push(m), { fstabPath, mdadmConfPath: confPath })
+    assert.deepEqual(result, { destroyed: 't2', reload: { ok: true } })
+    assert.deepEqual(actLines(executor), [`/usr/bin/umount -- ${MOUNTPOINT}`, '/usr/bin/systemctl daemon-reload', ...MAIN_UNJUDGED_ACTS], 'the act list after the gate is main\'s')
+    const after = await readFile(fstabPath, 'utf8')
+    assert.ok(!after.includes('/dev/t2/t2-vol'), 'the pool\'s spelled line is gone')
+    assert.ok(after.includes(`UUID=5678 ${MOUNTPOINT}`), 'the line it could not judge is left')
     const newLine = `Leaving the /etc/fstab line for UUID=5678 at ${MOUNTPOINT} alone: the volume of pool 't2' could not be resolved, so it cannot be told whether that line is this pool's — remove it by hand if it was`
     assert.equal(progress.filter(m => m === newLine).length, 1, progress.join(' | '))
   })

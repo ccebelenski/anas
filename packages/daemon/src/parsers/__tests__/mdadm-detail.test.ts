@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url'
 import {
   matchAhrArrayName,
   mdadmDetailExportArgs,
+  mdadmExamineArgs,
   parseMdadmDetailExport,
+  parseMdadmMemberRole,
   stripHomehost,
 } from '../mdadm-detail.js'
 
@@ -95,5 +97,43 @@ describe('mdadmDetailExportArgs', () => {
       mdadmDetailExportArgs('/dev/md127'),
       ['--detail', '--export', '/dev/md127'],
     )
+  })
+})
+
+describe('mdadmExamineArgs', () => {
+  it('builds the plain-text --examine invocation (the one role read)', () => {
+    assert.deepEqual(mdadmExamineArgs('/dev/sdd1'), ['--examine', '/dev/sdd1'])
+  })
+})
+
+describe('parseMdadmMemberRole', () => {
+  // The captured lines from t/cr5/captures/n9.txt, verbatim (kernel
+  // 7.0.14-pve, mdadm 4.4; a raid5 of 3 with one hot spare).
+  it('reads a data member\'s `Active device <N>` line, carrying N', () => {
+    const text = `   Raid Devices : 3
+         Events : 19
+   Device Role : Active device 0
+   Array State : AAA ('A' == active, '.' == missing, 'R' == replacing)
+`
+    assert.deepEqual(parseMdadmMemberRole(text), { code: 'active', index: 0 })
+  })
+
+  it('reads a hot spare\'s `Device Role : spare` line', () => {
+    const text = `   Raid Devices : 3
+         Events : 19
+   Device Role : spare
+   Array State : AAA ('A' == active, '.' == missing, 'R' == replacing)
+`
+    assert.deepEqual(parseMdadmMemberRole(text), { code: 'spare' })
+  })
+
+  it('carries any other role text verbatim', () => {
+    assert.deepEqual(parseMdadmMemberRole('   Device Role : Replacement device 1\n'), { code: 'other', text: 'Replacement device 1' })
+    assert.deepEqual(parseMdadmMemberRole('   Device Role : Journal\n'), { code: 'other', text: 'Journal' })
+  })
+
+  it('answers `absent` for output with no role line', () => {
+    assert.deepEqual(parseMdadmMemberRole('   Raid Devices : 3\n'), { code: 'absent' })
+    assert.deepEqual(parseMdadmMemberRole(''), { code: 'absent' })
   })
 })

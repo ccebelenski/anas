@@ -1201,7 +1201,7 @@ describe('ensureAhrTargetOrdering - the surgical add for a pool that predates is
     executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/lpahr/lpahr-vol'], result: { stdout: '/dev/dm-0\n', stderr: '', exitCode: 0 } })
     executor.addFixture({ command: '/usr/bin/realpath', args: ['-e', '--', '/dev/disk/by-uuid/abcd'], result: { stdout: '', stderr: 'realpath: no such file', exitCode: 1 } })
     const ordering = await ensureAhrTargetOrdering(executor, fstabPath, { name: 'lpahr', mountpoint: '/mnt/anas-ahr/lpahr' })
-    assert.deepEqual(ordering, { code: 'failed', reason: `the line for /mnt/anas-ahr/lpahr in ${fstabPath} names UUID=abcd, which could not be resolved to a device` })
+    assert.deepEqual(ordering, { code: 'failed', reason: `ANAS cannot tell whether the line for /mnt/anas-ahr/lpahr in ${fstabPath}, which names UUID=abcd, is the line of pool 'lpahr' (/dev/disk/by-uuid/abcd could not be resolved)` })
     assert.equal(await readFile(fstabPath, 'utf8'), foreign, 'nothing was written')
     assert.deepEqual(executor.calls.filter(c => c.command === '/usr/bin/realpath').map(c => c.args[2]), ['/dev/lpahr/lpahr-vol', '/dev/disk/by-uuid/abcd'], 'the ext4 word does not excuse the line from the resolve')
   })
@@ -1589,7 +1589,7 @@ describe('changeAhrMountpoint — the move never chains a missing parent (cr.52s
         () => {},
         { fstabPath: moveFstab },
       ),
-      (err: Error) => err.message === `${moveFstab} has a line for /mnt/old-here with the spec LABEL=other, not the volume of pool 'tank' (/dev/tank/tank-vol) — it cannot be told whether that line is this pool's or another filesystem's, so the line was not moved. Point the pool's line at /dev/tank/tank-vol (or remove the other line) and retry; pool 'tank' was already unmounted by this job and stays unmounted — mount it from the Hybrid RAID view at '/mnt/old-here'`,
+      (err: Error) => err.message === `${moveFstab} has a line for /mnt/old-here with the spec LABEL=other, not the volume of pool 'tank' (/dev/tank/tank-vol) — it cannot be told whether that line is this pool's or another filesystem's, so the line was not moved. Point the pool's line at /dev/tank/tank-vol (or remove the other line) and retry; pool 'tank' was already unmounted by this job and stays unmounted (mountpoint '/mnt/old-here'). Use Bring online in the Hybrid RAID view`,
     )
     assert.ok(executor.calls.some(c => c.command === '/usr/bin/umount'), 'the pool was unmounted by the job')
     assert.equal(executor.calls.some(c => c.command === '/usr/bin/mount'), false, 'nothing was mounted')
@@ -1602,7 +1602,7 @@ describe('changeAhrMountpoint — the move never chains a missing parent (cr.52s
   // command to be judged `other`, even one the lock's text added after the
   // resolve — it is never "cannot be told".
   const underLockRefusal = (tail: string): string =>
-    `${join(dir, 'fstab')} has a line for /mnt/old-here ${tail}, not the volume of pool 'tank' (/dev/tank/tank-vol) — the line was not moved. Remove that line or give it another mountpoint, then retry; pool 'tank' was already unmounted by this job and stays unmounted — mount it from the Hybrid RAID view at '/mnt/old-here'`
+    `${join(dir, 'fstab')} has a line for /mnt/old-here ${tail}, not the volume of pool 'tank' (/dev/tank/tank-vol) — the line was not moved. Remove that line or give it another mountpoint, then retry; pool 'tank' was already unmounted by this job and stays unmounted (mountpoint '/mnt/old-here'). Use Bring online in the Hybrid RAID view`
 
   for (const [label, first, during, tail] of [
     ['D-B: an OTHER-DEVICE line under the lock (resolved at the first read, moved to the mountpoint during the unmount)', 'UUID=5678 /mnt/usb ext4 defaults 0 0\n', 'UUID=5678 /mnt/old-here ext4 defaults 0 0\n', 'with the spec UUID=5678, which is /dev/sdz1'],
@@ -1652,7 +1652,7 @@ describe('changeAhrMountpoint — the move never chains a missing parent (cr.52s
         () => {},
         { fstabPath: moveFstab },
       ),
-      (err: Error) => err.message === `pool 'tank' is not mounted, so its layout cannot be read, and it has no line of its own in ${moveFstab} to carry — nothing was unmounted. Mount it from the Hybrid RAID view, then try again`,
+      (err: Error) => err.message === `pool 'tank' is not mounted, so ANAS cannot read its layout, and it has no line of its own in ${moveFstab} to carry — nothing was unmounted. Write the pool's line back into ${moveFstab} (its device is '/dev/tank/tank-vol'), then try again`,
     )
     assert.deepEqual(executor.calls, [], 'nothing ran — not even the unmount')
     assert.equal(await readFile(moveFstab, 'utf8'), seed, 'the file kept its bytes')
@@ -1706,7 +1706,7 @@ describe('changeAhrMountpoint — the move never chains a missing parent (cr.52s
         () => {},
         { fstabPath: moveFstab },
       ),
-      (err: Error) => err.message === `Mount '${newMp}' is already in /etc/fstab; pool 'tank' was already unmounted by this job and stays unmounted — mount it from the Hybrid RAID view at '/mnt/old-here'`,
+      (err: Error) => err.message === `Mount '${newMp}' is already in /etc/fstab; pool 'tank' was already unmounted by this job and stays unmounted (mountpoint '/mnt/old-here'). Use Bring online in the Hybrid RAID view`,
     )
     assert.ok(executor.calls.some(c => c.command === '/usr/bin/umount'), 'the pool was unmounted')
     assert.equal(executor.calls.some(c => c.command === '/usr/bin/mount'), false, 'nothing was mounted')
@@ -1729,7 +1729,7 @@ describe('changeAhrMountpoint — the move never chains a missing parent (cr.52s
         () => {},
         { fstabPath: moveFstab },
       ),
-      (err: Error) => err.message === `Mount '${newMp}' is already in /etc/fstab; pool 'tank' was already unmounted by this job and stays unmounted — mount it from the Hybrid RAID view at '/mnt/old-here'`,
+      (err: Error) => err.message === `Mount '${newMp}' is already in /etc/fstab; pool 'tank' was already unmounted by this job and stays unmounted (mountpoint '/mnt/old-here'). Use Bring online in the Hybrid RAID view`,
     )
     assert.equal(executor.calls.some(c => c.command === '/usr/bin/mount'), false, 'nothing was mounted')
   })
@@ -1826,7 +1826,7 @@ describe('changeAhrMountpoint — the move never chains a missing parent (cr.52s
         () => {},
         { fstabPath: moveFstab },
       ),
-      (err: Error) => err.message === `Could not write the backup ${moveFstab}.bak of ${moveFstab} (EISDIR). Nothing was changed; pool 'tank' was already unmounted by this job and stays unmounted — mount it from the Hybrid RAID view at '/mnt/old-here'`,
+      (err: Error) => err.message === `Could not write the backup ${moveFstab}.bak of ${moveFstab} (EISDIR). Nothing was changed; pool 'tank' was already unmounted by this job and stays unmounted (mountpoint '/mnt/old-here'). Use Bring online in the Hybrid RAID view`,
     )
   })
 

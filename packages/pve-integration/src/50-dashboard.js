@@ -979,17 +979,21 @@
     // so the pool serves nothing — it must not look like amber degraded, which
     // reads as reduced-redundancy-but-functioning. The failure card carries WHICH
     // band arrays cannot start.
+    // cr5.on (decision A): `unmounted` — the bands run and the volume is active,
+    // only the filesystem is not mounted: AMBER (the `degraded` token), never
+    // healthy's green and never the red OFFLINE pill (mirrors 39-ahr.js).
     var AHR_PILL_TOKEN = {
         healthy: 'ONLINE', building: '', degraded: 'DEGRADED', expanding: '',
         rebuilding: 'DEGRADED', scrubbing: '', offline: 'OFFLINE',
-        failed: 'FAULTED', readonly: 'FAULTED'
+        failed: 'FAULTED', readonly: 'FAULTED', unmounted: 'DEGRADED'
     };
 
     // States whose LABEL is not simply the state word (39-ahr.js POOL_STATES
-    // carries the same two): 'read-only' hyphenates, and 'offline' shouts —
+    // carries the same three): 'read-only' hyphenates, 'offline' shouts —
     // uppercase alongside the red pill, because a lowercase word beside amber
-    // was exactly what read as reduced-redundancy-but-functioning (issue #18).
-    var AHR_PILL_LABEL = { readonly: 'read-only', offline: 'OFFLINE' };
+    // was exactly what read as reduced-redundancy-but-functioning (issue #18) —
+    // and 'unmounted' reads as the phrase "not mounted" (cr5.on).
+    var AHR_PILL_LABEL = { readonly: 'read-only', offline: 'OFFLINE', unmounted: 'not mounted' };
 
     function ahrStatePill(state) {
         var token = AHR_PILL_TOKEN.hasOwnProperty(state) ? AHR_PILL_TOKEN[state] : '';
@@ -1330,11 +1334,19 @@
             badge = '';
         }
 
+        // Only a mounted pool names a path: the daemon reports the LV device
+        // path in `mountpoint` when `mounted` is false (where the filesystem
+        // lives, not a mountpoint). An unknown mount state names no path either.
         var mountedKnown = knownBool(ap, 'mounted');
-        var mountState = mountedKnown === null ? t('mount state unknown')
-            : (mountedKnown ? t('mounted') : t('not mounted'));
-        var mountHtml = '<div class="anas-dash-muted" style="margin-top:4px">'
-            + enc(t('Mount') + ': ' + (ap.mountpoint || '—') + ' (' + mountState + ')') + '</div>';
+        var mountLine = '<div class="anas-dash-muted" style="margin-top:4px">';
+        var mountHtml;
+        if (mountedKnown === true) {
+            mountHtml = mountLine + enc(t('Mount') + ': ' + (ap.mountpoint || '—') + ' (' + t('mounted') + ')') + '</div>';
+        } else if (mountedKnown === false) {
+            mountHtml = mountLine + enc(t('Mount') + ': ' + t('not mounted')) + '</div>';
+        } else {
+            mountHtml = mountLine + enc(t('Mount') + ': ' + t('mount state unknown')) + '</div>';
+        }
 
         // Aggregate pool I/O from the matched telemetry pool (its LV): an IOPS +
         // I/O/latency summary in the head, and a headline read/write time chart —

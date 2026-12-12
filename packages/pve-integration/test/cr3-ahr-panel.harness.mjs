@@ -191,7 +191,7 @@ const Ext = {
 const sandbox = { window: { ANAS, document }, document, Ext, console, Promise, Date, setTimeout: (fn) => { fn(); return 1 }, clearTimeout() {} }
 vm.createContext(sandbox)
 vm.runInContext(splice('39-ahr-composer.js', '{ makeState: makeState, loadDisks: loadDisks, wireStatic: wireStatic, commit: commit, nameValid: nameValid, syncCreateButton: syncCreateButton }'), sandbox, { filename: '39-ahr-composer.js' })
-vm.runInContext(splice('39-ahr.js', '{ detailHtml: detailHtml, poolBands: poolBands, renderUsed: renderUsed, renderFree: renderFree, renderCapacityPct: renderCapacityPct, renderUsable: renderUsable, renderActivity: renderActivity, renderGridState: renderGridState, renderMount: renderMount, updateButtons: updateButtons, changeMountpoint: changeMountpoint, openExpand: openExpand, openReplace: openReplace, openAddSpare: openAddSpare, openAttachCache: openAttachCache, expandConfirmIntro: expandConfirmIntro, fmtSnapCreated: fmtSnapCreated, renderPoolState: renderPoolState, planLiveHtml: planLiveHtml, loadPools: loadPools, ahrConfNoticeHtml: ahrConfNoticeHtml }'), sandbox, { filename: '39-ahr.js' })
+vm.runInContext(splice('39-ahr.js', '{ detailHtml: detailHtml, poolBands: poolBands, renderUsed: renderUsed, renderFree: renderFree, renderCapacityPct: renderCapacityPct, renderUsable: renderUsable, renderActivity: renderActivity, renderGridState: renderGridState, renderMount: renderMount, updateButtons: updateButtons, changeMountpoint: changeMountpoint, openExpand: openExpand, openReplace: openReplace, openAddSpare: openAddSpare, openAttachCache: openAttachCache, expandConfirmIntro: expandConfirmIntro, fmtSnapCreated: fmtSnapCreated, renderPoolState: renderPoolState, planLiveHtml: planLiveHtml, loadPools: loadPools, ahrConfNoticeHtml: ahrConfNoticeHtml, ahrNotAssembledNoticeHtml: ahrNotAssembledNoticeHtml, openOnline: openOnline, ahrView: ahrView }'), sandbox, { filename: '39-ahr.js' })
 const C = ANAS['__harness_39-ahr-composer.js']
 const A = ANAS['__harness_39-ahr.js']
 
@@ -415,9 +415,10 @@ function pool(extra) {
   // destroy and recreate the pool — advice on a pool nobody had looked at.
   const gu = toolbarGrid(rec(pool({ mounted: false, mountpoint: '/dev/tank/tank-vol', subvolLayout: null })))
   A.updateButtons(gu)
-  ok('D-30: Snapshots on an unmounted pool is off, and says to mount it',
+  // cr5.on (c2b): the sentence now names the door (B4).
+  ok('D-30: Snapshots on an unmounted pool is off, and says to use Bring online',
     gu.btns.snapshots.disabled === true
-      && /not mounted, so its snapshot layout cannot be read/.test(gu.btns.snapshots.tip || '')
+      && /not mounted, so ANAS cannot read its snapshot layout\. Use Bring online, then try again\./.test(gu.btns.snapshots.tip || '')
       && !/predates/.test(gu.btns.snapshots.tip || ''), gu.btns.snapshots.tip)
   // Every lookup over the state: a value the panel does not know is a
   // neutral pill with the daemon's word, never healthy, never blank.
@@ -892,6 +893,8 @@ const OFFERABLE = ['ata-BLANK']
     const view = { emptyText: EMPTY, refreshed: 0, refresh() { this.refreshed++ } }
     const make = id => ({
       id,
+      html: '',
+      update(h) { this.html = h },
       setDisabled(d) { this.disabled = d },
       setHidden(h) { this.hidden = h },
       setTooltip(t) { this.tip = t },
@@ -970,7 +973,7 @@ const OFFERABLE = ['ata-BLANK']
       const id = sel.replace(/^#/, '')
       if (id === 'ahrConfNotice') { return conf }
       if (!btns[id]) {
-        btns[id] = { id, setDisabled(d) { this.disabled = d }, setHidden(h) { this.hidden = h }, setTooltip(t) { this.tip = t } }
+        btns[id] = { id, html: '', update(h) { this.html = h }, setDisabled(d) { this.disabled = d }, setHidden(h) { this.hidden = h }, setTooltip(t) { this.tip = t } }
       }
       return btns[id]
     },
@@ -997,6 +1000,314 @@ const OFFERABLE = ['ata-BLANK']
   await settle()
   ok('ahr.ro: a load without the field hides the notice again', conf.hidden === true)
   ok('ahr.ro: and clears its html', conf.html === '', conf.html)
+}
+
+// ---- cr5.on (b) P1 — the `unmounted` state pill ----------------------------
+// The bands and the volume are up, the filesystem is not mounted: AMBER (the
+// `degraded` token) with the label "not mounted" — never healthy's green,
+// never the red OFFLINE pill. In the panel grid, the detail header and the
+// dashboard's AHR pill (50-dashboard.js, loaded for real like the panel).
+
+{
+  const U = pool({ state: 'unmounted', mounted: false, mountpoint: '/dev/tank/tank-vol', subvolLayout: null })
+  ok('P1: the panel pill is amber with the label "not mounted"',
+    A.renderPoolState('unmounted') === '[pill DEGRADED:not mounted]', A.renderPoolState('unmounted'))
+  ok('P1: the State column too', A.renderGridState('unmounted', {}, rec(U)) === '[pill DEGRADED:not mounted]')
+  const tu = text(A.detailHtml(U))
+  ok('P1: the detail header reads it too', /\[pill DEGRADED:not mounted\]/.test(tu.split('\n')[0]), tu.split('\n')[0])
+  ok('P1: never green, never the red OFFLINE pill', !/ONLINE|OFFLINE/.test(A.renderPoolState('unmounted')))
+  const src = readFileSync(join(SRC, '39-ahr.js'), 'utf8')
+  ok('P1: the state table maps unmounted with the amber token', /unmounted: \{ token: 'DEGRADED', label: 'not mounted' \}/.test(src))
+
+  // The dashboard's AHR pill: the real 50-dashboard.js in this sandbox.
+  vm.runInContext(splice('50-dashboard.js', '{ ahrStatePill: ahrStatePill }'), sandbox, { filename: '50-dashboard.js' })
+  const D = ANAS['__harness_50-dashboard.js']
+  ok('P1: the dashboard pill is amber with the label "not mounted"',
+    D.ahrStatePill('unmounted') === '[pill DEGRADED:not mounted]', D.ahrStatePill('unmounted'))
+  ok('P1: healthy keeps the green ONLINE pill on the dashboard', D.ahrStatePill('healthy') === '[pill ONLINE:healthy]')
+  ok('P1: offline keeps the red OFFLINE pill on the dashboard', D.ahrStatePill('offline') === '[pill OFFLINE:OFFLINE]')
+  const dsrc = readFileSync(join(SRC, '50-dashboard.js'), 'utf8')
+  ok('P1: the dashboard token map carries unmounted as DEGRADED', /unmounted: 'DEGRADED'/.test(dsrc))
+}
+
+// ---- cr5.on (b) P2 — the mounted-filesystem verbs on an `unmounted` pool ---
+// Expand and Scrub were already off (healthyIdle is false); the gap was the
+// reason: an unmounted pool now says "The pool is not mounted. Use Bring
+// online first." on both (the sentence names the door since c2b B4), the same
+// pattern as the unknown state's reason. The doors that work on an
+// unmounted pool stay as they are today (P2), and Remount stays hidden
+// because the daemon sends mountedReadOnly false.
+{
+  const base = { state: 'unmounted', mounted: false, mountpoint: '/dev/tank/tank-vol', subvolLayout: null }
+  const g = toolbarGrid(rec(pool(base)))
+  A.updateButtons(g)
+  ok('P2: Expand is off on an unmounted pool', g.btns.expand.disabled === true)
+  ok('P2: and says why', g.btns.expand.tip === 'The pool is not mounted. Use Bring online first.', g.btns.expand.tip)
+  ok('P2: Scrub is off on an unmounted pool', g.btns.scrub.disabled === true)
+  ok('P2: and says why', g.btns.scrub.tip === 'The pool is not mounted. Use Bring online first.', g.btns.scrub.tip)
+  // The doors that work on an unmounted pool stay as they are (P2).
+  ok('P2: Destroy stays offered', g.btns.destroy.disabled === false)
+  ok('P2: Change mount stays offered', g.btns.changeMount.disabled === false)
+  ok('P2: member Replace stays offered', g.btns.replace.disabled === false)
+  ok('P2: Remount stays hidden (the daemon sends mountedReadOnly false)', g.btns.remount.hidden === true)
+  ok('P2: Snapshots stays off with the cr4 D-30 reason, naming the door (c2b B4)', g.btns.snapshots.disabled === true
+    && /not mounted, so ANAS cannot read its snapshot layout\. Use Bring online, then try again\./.test(g.btns.snapshots.tip || ''), g.btns.snapshots.tip)
+  ok('P2: Permissions stays off with "The pool is not mounted"', g.btns.permissions.disabled === true
+    && g.btns.permissions.tip === 'The pool is not mounted', g.btns.permissions.tip)
+  // Attach/Detach cache on a cacheless unmounted pool: the route refuses only
+  // offline/failed/unknown, so Attach is live; Detach has nothing to do.
+  const gc = toolbarGrid(rec(pool({ ...base, cache: { devices: [], sizeBytes: 0, mode: '', policy: '', state: 'absent' } })))
+  A.updateButtons(gc)
+  ok('P2: Attach cache stays offered on an unmounted pool', gc.btns.attachCache.disabled === false)
+  ok('P2: Detach cache is off when there is no cache (as today)', gc.btns.detachCache.disabled === true)
+  // A leftover cache slice on an unmounted pool: Detach stays offered.
+  const gl = toolbarGrid(rec(pool({ ...base, cache: { devices: ['nvme-LEFT'], sizeBytes: 1 * TiB, mode: '', policy: '', state: 'absent' } })))
+  A.updateButtons(gl)
+  ok('P2: Detach cache stays offered on an unmounted pool with a leftover slice', gl.btns.detachCache.disabled === false)
+  // A halted expansion on an unmounted pool keeps Resume/Abandon (P2).
+  const gh = toolbarGrid(rec(pool({ ...base, expansion: { state: 'halted' } })))
+  A.updateButtons(gh)
+  ok('P2: Resume of a halted expansion stays offered on an unmounted pool', gh.btns.resumeExpand.hidden === false)
+  ok('P2: Abandon of a halted expansion stays offered on an unmounted pool', gh.btns.abandonExpand.hidden === false)
+}
+
+// ---- cr5.on (b) P3 — the not-assembled notice above the grid ---------------
+// The list reply carries `notAssembled`: pools mdadm.conf pins that the read
+// built no row for (every band stopped or assembled-but-not-started). One
+// strip above the grid, one block per entry, cleared on the next load without
+// the field; the conf notice and this one coexist.
+
+{
+  const notice = { hidden: true, html: '', update(h) { this.html = h }, setHidden(b) { this.hidden = b } }
+  const conf = { hidden: true, html: '', update(h) { this.html = h }, setHidden(b) { this.hidden = b } }
+  const EMPTY = 'No Hybrid RAID pools — Create composes one from mixed-size disks.'
+  const store = { rows: [], loadData(r) { this.rows = r }, findRecord() { return null }, getCount() { return this.rows.length } }
+  const view = { emptyText: EMPTY, refreshed: 0, refresh() { this.refreshed++ } }
+  const g = {
+    notice, conf, store, view,
+    destroyed: false, destroying: false,
+    setLoading() {},
+    getStore() { return store },
+    getView() { return view },
+    getSelection() { return [] },
+    getSelectionModel() { return { select() {} } },
+    down(sel) {
+      const id = sel.replace(/^#/, '')
+      if (id === 'ahrNotAssembledNotice') { return notice }
+      if (id === 'ahrConfNotice') { return conf }
+      return { id, html: '', update(h) { this.html = h }, setDisabled() {}, setHidden() {}, setTooltip() {} }
+    },
+  }
+  const NA = [{
+    name: 'tank',
+    bands: [
+      { band: 1, device: '/dev/md/tank-r1', uuid: 'aaaaaaaa:bbbbcccc', shape: 'absent', members: [] },
+      { band: 2, device: '/dev/md/tank-r2', uuid: 'ddddeeee:ffffgggg', shape: 'inactive', members: ['/dev/sdc1', '/dev/sdd1', '/dev/sde1'] },
+    ],
+  }]
+
+  ok('P3: no field builds no strip', A.ahrNotAssembledNoticeHtml(undefined) === '' && A.ahrNotAssembledNoticeHtml([]) === '')
+
+  routes = { 'GET /ahr': { data: [pool()] } }
+  A.loadPools(g, 'n1')
+  await settle()
+  ok('P3: a load without the field shows no strip', notice.hidden === true && notice.html === '')
+
+  routes = { 'GET /ahr': { data: [pool()], notAssembled: NA } }
+  A.loadPools(g, 'n1')
+  await settle()
+  ok('P3: the strip is shown while the field is on the response', notice.hidden === false)
+  // The helper turns the trailing </div> into a newline; drop it so the
+  // comparison is the exact text, not the helper's artifact.
+  const t3 = text(notice.html).replace(/\n$/, '')
+  // The cr5.on (c2b) Bring online link line rides between the bands and the
+  // mdadm.conf sentence (its markup is tested under B3 below).
+  ok('P3: the exact text, one block per entry', t3 === 'Hybrid RAID pool \'tank\' is not assembled: mdadm.conf pins it and none of its bands is running, so its data is unavailable.\nmd lists no array for band \'tank-r1\'.\nmd assembled band \'tank-r2\' from 3 members and did not start it.\nBring online\nIf this pool no longer exists, remove its ARRAY lines from /etc/mdadm/mdadm.conf.', JSON.stringify(t3))
+  ok('P3: the readable pools still load beside the notice', g.store.rows.length === 1 && g.store.rows[0].name === 'tank')
+
+  // Singular member.
+  routes = { 'GET /ahr': { data: [], notAssembled: [{ name: 'tank', bands: [{ band: 1, device: '/dev/md/tank-r1', uuid: 'u', shape: 'inactive', members: ['/dev/sdc1'] }] }] } }
+  A.loadPools(g, 'n1')
+  await settle()
+  ok('P3: one member reads singular', /from 1 member and did not start it/.test(text(notice.html)), text(notice.html))
+  ok('P3: no rows + a pinned pool above the grid suppresses the empty text', view.emptyText === '' && view.refreshed > 0, JSON.stringify(view.emptyText))
+
+  // Encoding: a daemon value with markup never reaches the strip raw.
+  routes = { 'GET /ahr': { data: [pool()], notAssembled: [{ name: '<img src=x onerror=alert(1)>', bands: [{ band: 1, device: '/dev/md/x', uuid: 'u', shape: 'absent', members: [] }] }] } }
+  A.loadPools(g, 'n1')
+  await settle()
+  ok('P3: the pool name is encoded — no raw markup', !/<img/.test(notice.html) && /&lt;img/.test(notice.html), notice.html)
+
+  // The conf notice and this notice coexist; neither hides the other.
+  routes = { 'GET /ahr': { data: [pool()], ahrConfUnreadable: { path: '/etc/mdadm/mdadm.conf', reason: 'EACCES' }, notAssembled: NA } }
+  A.loadPools(g, 'n1')
+  await settle()
+  ok('P3: the conf notice stays up beside it', conf.hidden === false && /mdadm.conf cannot be read/.test(text(conf.html)))
+  ok('P3: and the not-assembled strip too', notice.hidden === false && /is not assembled/.test(text(notice.html)))
+
+  // The strip clears on the next load without the field.
+  routes = { 'GET /ahr': { data: [pool()], ahrConfUnreadable: { path: '/etc/mdadm/mdadm.conf', reason: 'EACCES' } } }
+  A.loadPools(g, 'n1')
+  await settle()
+  ok('P3: a load without the field hides the strip again', notice.hidden === true && notice.html === '')
+  ok('P3: while the conf notice stays up', conf.hidden === false)
+}
+
+// ---- cr5.on (c2b) B1 + B2 — the "Bring online" toolbar button --------------
+// The door for a pool md left down. The panel only decides WHEN to show the
+// button (B1: `unmounted`, or `offline` with no array in `failed`; hidden
+// otherwise, never disabled) and posts an empty body to /ahr/<pool>/online
+// through ANAS.confirmAndRun (B2, openRemount's shape — a first answer of
+// 202 with no confirm simply starts the job: that is runJob's own contract,
+// 10-api.js, read and verified before building). The view config is the REAL
+// one: ahrView('n1') is called for the button placement and the press.
+
+{
+  const downed = extra => pool({
+    state: 'offline', mounted: false,
+    mountpoint: '/dev/tank/tank-vol', subvolLayout: null, ...extra,
+  })
+  const gate = (label, P, wantShown) => {
+    const g = toolbarGrid(rec(P))
+    A.updateButtons(g)
+    ok(`B1: Bring online ${wantShown ? 'shown' : 'hidden'} — ${label}`,
+      g.btns.online.hidden === !wantShown, JSON.stringify({ hidden: g.btns.online.hidden }))
+    ok(`B1: never shown disabled — ${label}`, g.btns.online.disabled === undefined, g.btns.online.disabled)
+  }
+  gate('healthy', pool(), false)
+  gate('unmounted', pool({ state: 'unmounted', mounted: false, mountpoint: '/dev/tank/tank-vol', subvolLayout: null }), true)
+  gate('offline, no failed band', downed(), true)
+  // An INACTIVE band (assembled, not started — the shape confirmAndRun's
+  // confirm is minted for) is exactly what Bring online is FOR: shown.
+  const inc = downed()
+  inc.arrays = inc.arrays.map(ar => ({ ...ar, state: 'inactive' }))
+  gate('offline, an inactive band', inc, true)
+  const lost = downed()
+  lost.arrays = lost.arrays.map((ar, i) => (i === 0 ? { ...ar, state: 'failed' } : ar))
+  gate('offline, one failed band', lost, false)
+  gate('failed', pool({ state: 'failed' }), false)
+  gate('unknown', pool({ state: 'unknown' }), false)
+  const gNone = toolbarGrid(rec(pool()))
+  gNone.getSelection = () => []
+  A.updateButtons(gNone)
+  ok('B1: Bring online hidden with no selection', gNone.btns.online.hidden === true, gNone.btns.online.hidden)
+
+  // The real toolbar config: beside Remount, and its handler is the press.
+  const view = A.ahrView('n1')
+  const tbar = view.items[0].tbar
+  const iOn = tbar.findIndex(i => i.itemId === 'online')
+  const iRe = tbar.findIndex(i => i.itemId === 'remount')
+  ok('B1: the toolbar carries Bring online beside Remount',
+    iOn >= 0 && iRe >= 0 && Math.abs(iOn - iRe) === 1, JSON.stringify({ iOn, iRe }))
+  const onItem = tbar[iOn]
+  ok('B1: the button text, cls, icon and initial hidden state',
+    onItem.text === 'Bring online' && onItem.cls === 'anas-btn-ahr-online'
+      && onItem.iconCls === 'fa fa-play' && onItem.hidden === true,
+    JSON.stringify({ text: onItem.text, cls: onItem.cls, iconCls: onItem.iconCls, hidden: onItem.hidden }))
+
+  calls.confirm.length = 0
+  const pg = { getSelection: () => [rec({ name: 'tank' })] }
+  onItem.handler({ up: who => (who === 'grid' ? pg : null) })
+  const sent = calls.confirm[0]
+  ok('B2: the press posts {} to /ahr/tank/online',
+    sent && sent.node === 'n1' && sent.method === 'post'
+      && sent.path === '/ahr/tank/online' && JSON.stringify(sent.body) === '{}',
+    sent && `${sent.node} ${sent.method} ${sent.path} ${JSON.stringify(sent.body)}`)
+  ok('B2: the confirm names the door, the pool and what it starts',
+    sent && sent.confirmTitle === 'Bring pool online'
+      && text(sent.confirmIntro) === 'Bringing tank online starts a band that md assembled and did not start:',
+    sent && sent.confirmIntro)
+  ok('B2: the failure and success lines name the door and the pool',
+    sent && sent.failTitle === 'Bring online failed'
+      && sent.successMsg === 'Bring online started on tank',
+    sent && JSON.stringify({ failTitle: sent.failTitle, successMsg: sent.successMsg }))
+  ok('B2: reload on submitted and on failed (and on complete), like Remount',
+    sent && typeof sent.onSubmitted === 'function' && typeof sent.onFailed === 'function'
+      && typeof sent.onComplete === 'function')
+  calls.confirm.length = 0
+  onItem.handler({ up: () => ({ getSelection: () => [] }) })
+  ok('B2: a press with no selection sends nothing', calls.confirm.length === 0, calls.confirm.length)
+  calls.confirm.length = 0
+  A.openOnline(pg, 'n1', 'a<b')
+  ok('B2: the path encodes the pool name',
+    calls.confirm[0] && calls.confirm[0].path === '/ahr/a%3Cb/online', calls.confirm[0] && calls.confirm[0].path)
+}
+
+// ---- cr5.on (c2b) B3 — a Bring online action in the not-assembled strip -----
+// One "Bring online" link per listed pool (the crumb-link idiom of
+// 12-picker.js: an <a> carrying the pool name in a data-pool attribute, and
+// ONE delegated click handler on the docked notice). The markup is encoded;
+// the handler receives the name RAW — what getAttribute returns after the DOM
+// decoded the attribute. The mdadm.conf sentence stays.
+
+{
+  const view = A.ahrView('n1')
+  const dock = view.items[0].dockedItems.find(d => d.itemId === 'ahrNotAssembledNotice')
+  ok('B3: the docked notice carries a render listener',
+    dock && dock.listeners && typeof dock.listeners.render === 'function')
+  let click = null
+  let delegate = null
+  const comp = {
+    getEl: () => ({ on(ev, fn, scope, o) { click = fn; delegate = o && o.delegate } }),
+    up: () => ({ getSelection: () => [] }),
+  }
+  dock.listeners.render(comp)
+  ok('B3: ONE delegated click on the action link class',
+    click !== null && delegate === 'a.anas-ahr-online-link', delegate)
+
+  // What getAttribute returns for an attribute value the markup wrote with
+  // enc(): the DOM decoded the entities at parse time (decoded last, so a
+  // double-encoded ampersand decodes exactly once).
+  const attrNames = html => [...html.matchAll(/data-pool="([^"]*)"/g)].map(m => m[1]
+    .replace(/&#39;/g, '\'').replace(/&quot;/g, '"').replace(/&gt;/g, '>')
+    .replace(/&lt;/g, '<').replace(/&amp;/g, '&'))
+  const NA2 = [
+    { name: 'tank', bands: [{ band: 1, device: '/dev/md/tank-r1', uuid: 'u', shape: 'inactive', members: ['/dev/sdc1'] }] },
+    { name: 'vault', bands: [{ band: 1, device: '/dev/md/vault-r1', uuid: 'v', shape: 'absent', members: [] }] },
+  ]
+  const h2 = A.ahrNotAssembledNoticeHtml(NA2)
+  ok('B3: one action link per listed pool',
+    h2.split('class="anas-ahr-online-link"').length - 1 === 2, h2)
+  ok('B3: both links read Bring online',
+    h2.split('>Bring online</a>').length - 1 === 2, h2)
+  const names2 = attrNames(h2)
+  ok('B3: the two pools carry their own names',
+    JSON.stringify(names2) === JSON.stringify(['tank', 'vault']), JSON.stringify(names2))
+  for (const nm of names2) {
+    calls.confirm.length = 0
+    let prevented = false
+    click({ preventDefault() { prevented = true } },
+      { getAttribute: k => (k === 'data-pool' ? nm : null) })
+    ok(`B3: clicking the '${nm}' link posts to its door`,
+      prevented && calls.confirm.length === 1
+        && calls.confirm[0].path === `/ahr/${encodeURIComponent(nm)}/online`
+        && JSON.stringify(calls.confirm[0].body) === '{}',
+      `${prevented} ${JSON.stringify(calls.confirm.map(c => c.path))}`)
+  }
+  // A click on the strip that is not a link does nothing and never swallows
+  // the event.
+  calls.confirm.length = 0
+  let prevented = false
+  click({ preventDefault() { prevented = true } }, { getAttribute: () => null })
+  ok('B3: a click on the strip itself does nothing',
+    calls.confirm.length === 0 && prevented === false, `${calls.confirm.length} ${prevented}`)
+
+  // A name with < & ': encoded in the markup, RAW in the handler's hand.
+  const nasty = 'a<b&\'c'
+  const hN = A.ahrNotAssembledNoticeHtml(
+    [{ name: nasty, bands: [{ band: 1, device: '/dev/md/x', uuid: 'u', shape: 'absent', members: [] }] }])
+  ok('B3: the markup carries the name encoded only',
+    hN.includes('data-pool="a&lt;b&amp;&#39;c"') && !hN.includes(`a<b&'c`), hN)
+  const rawN = attrNames(hN)
+  ok('B3: the handler receives the RAW name', rawN.length === 1 && rawN[0] === nasty, JSON.stringify(rawN))
+  calls.confirm.length = 0
+  click({ preventDefault() { prevented = true } },
+    { getAttribute: k => (k === 'data-pool' ? rawN[0] : null) })
+  // encodeURIComponent leaves ' unencoded (unreserved mark) — the same path
+  // openRemount would build for this name.
+  ok('B3: the press posts the RAW name (percent-encoded path)',
+    calls.confirm.length === 1 && calls.confirm[0].path === "/ahr/a%3Cb%26'c/online",
+    JSON.stringify(calls.confirm.map(c => c.path)))
 }
 
 console.log(`cr3-ahr-panel: ${passed} passed, ${failed} failed`)

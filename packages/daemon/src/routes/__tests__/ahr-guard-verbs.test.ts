@@ -334,7 +334,7 @@ describe('cr.38 — the short AHR verbs re-gate in the job (ruling (j))', () => 
   it('cr.63 L18: an AHR job submitted on the pool AFTER the confirmed destroy (a timer\'s scrub while it waits for a slot) does not refuse it — the destroy runs', async () => {
     // Review L18: the job's re-check used to count every AHR job in flight on
     // the pool but itself, so a scrub a timer submitted while the confirmed
-    // destroy waited for a slot failed the destroy "has a ahr.scrub job in
+    // destroy waited for a slot failed the destroy "has an ahr.scrub job in
     // flight". Only a job submitted BEFORE it is in its way now (the queue's
     // own order, `findActive`'s `before:`). The newer job is the one that
     // must lose: here it is a raw record that would sit in flight forever.
@@ -392,7 +392,7 @@ describe('cr.38 — the short AHR verbs re-gate in the job (ruling (j))', () => 
     assert.equal(res.statusCode, 202, res.body)
     const id = (res.json() as JobAccepted).job.id
     assert.equal(queue().get(id)?.status, 'queued')
-    const job = await refusedInJob(id, releaseSlots, 'CONFLICT', new RegExp(`^AHR pool 'ahr0' has a ahr\\.scrub job in flight \\(job ${scrub.id}\\)`))
+    const job = await refusedInJob(id, releaseSlots, 'CONFLICT', new RegExp(`^AHR pool 'ahr0' has an ahr\\.scrub job in flight \\(job ${scrub.id}\\)`))
     assert.ok(!job.error!.message.includes(id), 'the destroy never counts itself')
     endScrub?.()
   })

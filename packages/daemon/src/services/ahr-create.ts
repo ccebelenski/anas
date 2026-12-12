@@ -21,6 +21,7 @@ import { ahrNameOccupancy } from './ahr-identity.js'
 import { clearIntent } from './ahr-intent.js'
 import { floorToGranularity, planFreshLayout } from './ahr-layout.js'
 import { foreignProgramLinkUnresolved, foreignProgramRefusal, foreignProgramUnreadable, mdadmChangeRefusal, mdadmDestroyWarnings, mdadmProgress } from './ahr-mdadm-conf.js'
+import { BRING_ONLINE_CLAUSE } from './ahr-online.js'
 import { ahrLvPath, ahrMountBase } from './ahr-paths.js'
 import { SUBVOL_DATA, SUBVOL_SNAPSHOTS } from './ahr-snapshots.js'
 import { isAhrMountReadOnly } from './ahr-topology.js'
@@ -196,7 +197,7 @@ export async function ensureAhrTargetOrdering(
     return {
       code: 'failed',
       reason: at.owner.code === 'unresolved'
-        ? `the line for ${pool.mountpoint} in ${fstabPath} names ${at.entry.spec}, which could not be resolved to a device`
+        ? `ANAS cannot tell whether the line for ${pool.mountpoint} in ${fstabPath}, which names ${at.entry.spec}, is the line of pool '${pool.name}' (${at.owner.reason})`
         : `the line for ${pool.mountpoint} in ${fstabPath} names ${at.entry.spec}, not the volume of pool '${pool.name}'`,
     }
   }
@@ -760,7 +761,7 @@ export async function remountAhrPool(
   // readable at the confirm and again in the job, so a null layout here means
   // the pool is not mounted — the one cause this sentence may name.
   if (pool.subvolLayout === null)
-    throw new Error(`pool '${pool.name}' is not mounted, so its layout cannot be read and its mount cannot be verified — nothing was unmounted. Mount it from the Hybrid RAID view, then try again`)
+    throw new Error(`pool '${pool.name}' is not mounted, so ANAS cannot read its layout or verify its mount — nothing was unmounted. ${BRING_ONLINE_CLAUSE}, then try again`)
   const line = await ahrPoolLineForRemount(executor, opts.fstabPath ?? fstabFile.configuredPath(), pool.name, updateProgress, pool.mountpoint)
 
   updateProgress(`Unmounting ${pool.mountpoint}`)
@@ -790,7 +791,7 @@ export async function remountAhrPool(
  * the move cannot be made without one.
  */
 function unknownLayoutRefusal(name: string, fstabPath: string): Error {
-  return new Error(`pool '${name}' is not mounted, so its layout cannot be read, and it has no line of its own in ${fstabPath} to carry — nothing was unmounted. Mount it from the Hybrid RAID view, then try again`)
+  return new Error(`pool '${name}' is not mounted, so ANAS cannot read its layout, and it has no line of its own in ${fstabPath} to carry — nothing was unmounted. Write the pool's line back into ${fstabPath} (its device is '${ahrLvPath(name)}'), then try again`)
 }
 
 /**
@@ -799,7 +800,7 @@ function unknownLayoutRefusal(name: string, fstabPath: string): Error {
  * the pool is down and the sentence says so.
  */
 function unknownLayoutDuringMove(name: string, fstabPath: string, mountpoint: string): Error {
-  return new Error(`the line of pool '${name}' in ${fstabPath} went away during the move, and the pool is not mounted so its layout cannot be read — the pool is unmounted. Mount it from the Hybrid RAID view at '${mountpoint}'`)
+  return new Error(`the line of pool '${name}' in ${fstabPath} went away during the move, and the pool is not mounted so ANAS cannot read its layout — the pool is unmounted. Write the pool's line back into ${fstabPath} (its device is '${ahrLvPath(name)}'), then mount it at '${mountpoint}'`)
 }
 
 /** The pool facts a move decides from — the mountpoint it was read at and the layout read from it. */
@@ -935,7 +936,7 @@ function poolMoveError(
   subject: PoolMoveSubject,
   unmounted: boolean,
 ): Error | null {
-  const clause = `pool '${subject.name}' was already unmounted by this job and stays unmounted — mount it from the Hybrid RAID view at '${subject.oldMountpoint}'`
+  const clause = `pool '${subject.name}' was already unmounted by this job and stays unmounted (mountpoint '${subject.oldMountpoint}'). ${BRING_ONLINE_CLAUSE}`
   let failed: Error | null
   if (result.code === 'written' || result.code === 'unchanged')
     failed = null
