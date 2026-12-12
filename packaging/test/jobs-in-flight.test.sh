@@ -541,6 +541,27 @@ else
   bad "jobs_in_flight is word-for-word identical in install.sh and uninstall.sh"
   cat "${WORK}/func.diff"
 fi
+# jobs_in_flight reads the socket through daemon_get (cr5.hc), so that helper
+# is carried word for word by the same two scripts and pinned the same way.
+extract_dg() { awk '/^# daemon_get /{f=1} f{print} f&&/^\}$/{exit}' "$1"; }
+ins_dg="$(extract_dg "${INSTALL}")"
+un_dg="$(extract_dg "${UNINSTALL}")"
+if printf '%s\n' "${ins_dg}" | grep -q '^daemon_get() {$'; then
+  ok "install extract holds daemon_get"
+else
+  bad "install extract holds daemon_get"
+fi
+if printf '%s\n' "${un_dg}" | grep -q '^daemon_get() {$'; then
+  ok "uninstall extract holds daemon_get"
+else
+  bad "uninstall extract holds daemon_get"
+fi
+if diff -u <(printf '%s\n' "${ins_dg}") <(printf '%s\n' "${un_dg}") > "${WORK}/dg.diff" 2>&1; then
+  check "daemon_get is word-for-word identical in install.sh and uninstall.sh" "true"
+else
+  bad "daemon_get is word-for-word identical in install.sh and uninstall.sh"
+  cat "${WORK}/dg.diff"
+fi
 
 echo "== 13. a reply captured from a running daemon =="
 FAKE_CURL_BODY="${HERE}/fixtures/jobs-running.captured.json" ask_fn "${INSTALL}" > "${WORK}/cap.out"

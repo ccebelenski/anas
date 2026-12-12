@@ -306,6 +306,30 @@ prefix_kind() {
   echo foreign
 }
 
+# daemon_get <path> — ONE GET on the daemon's Unix socket, the single place
+# the installer talks to anasd (install.sh and uninstall.sh carry this helper
+# word for word, with jobs_in_flight). Sets DAEMON_GET_BODY and
+# DAEMON_GET_CODE (the HTTP status, empty when curl did not report one) and
+# returns curl's exit status: 0 when it ran, whatever it failed with
+# otherwise. An HTTP error is still a reply (code 500), not a failed read.
+daemon_get() {
+  DAEMON_GET_BODY=""
+  DAEMON_GET_CODE=""
+  local out rc=0
+  out="$("${CURL_BIN}" -s --max-time 5 --unix-socket "${ANASD_SOCKET}" \
+    -w $'\nANAS_HTTP_CODE=%{http_code}' "http://localhost$1" 2>/dev/null)" || rc=$?
+  # curl's -w puts `ANAS_HTTP_CODE=<code>` on the last line. A reply whose last
+  # line is not that marker (a test double that ignores -w, a curl too old for
+  # it) hands back the whole output as the body and NO code: a body that
+  # happens to end in three digits is never read as a status.
+  DAEMON_GET_CODE="${out##*$'\n'}"
+  case "${DAEMON_GET_CODE}" in
+    ANAS_HTTP_CODE=[0-9][0-9][0-9]) DAEMON_GET_CODE="${DAEMON_GET_CODE#ANAS_HTTP_CODE=}"; DAEMON_GET_BODY="${out%$'\n'*}" ;;
+    *) DAEMON_GET_CODE=""; DAEMON_GET_BODY="${out}" ;;
+  esac
+  return "${rc}"
+}
+
 # jobs_in_flight — does the ANAS daemon have jobs in flight? ONE reader of
 # this fact (inst.jobs, operator ruling 2026-11-29); install.sh and
 # uninstall.sh carry this function word for word, the precedent being
@@ -369,13 +393,13 @@ jobs_in_flight() {
 
   # The exit status is kept, not swallowed (the `|| rc=$?` shield, as in
   # port_listening): curl failing is the third answer, not "no jobs".
-  local body rc=0
-  body="$("${CURL_BIN}" -s --max-time 5 --unix-socket "${ANASD_SOCKET}" \
-    'http://localhost/v1/jobs' 2>/dev/null)" || rc=$?
+  local rc=0
+  daemon_get /v1/jobs || rc=$?
   if [ "${rc}" -ne 0 ]; then
     JOBS_IN_FLIGHT_WHY="${CURL_BIN} exited ${rc}"
     return 2
   fi
+  local body="${DAEMON_GET_BODY}"
 
   if ! command -v "${NODE_BIN}" >/dev/null 2>&1; then
     JOBS_IN_FLIGHT_WHY="no ${NODE_BIN} to read the reply with"

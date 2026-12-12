@@ -43,6 +43,9 @@ SYSTEMCTL_BIN="${SYSTEMCTL_BIN:-systemctl}"
 # systemd/anas.service), and curl ships on every PVE node.
 CURL_BIN="${CURL_BIN:-curl}"
 ANASD_SOCKET="${ANASD_SOCKET:-/run/anas/anasd.sock}"
+# The health check's wait between tries, indirected so the packaging test does
+# not really sleep ten seconds per case.
+SLEEP_BIN="${SLEEP_BIN:-sleep}"
 # The two `attr` binaries the preflight probes and the install step checks
 # (cr3.lunrestore.filemark): the exact paths the daemon executes
 # (services/restore-mark.ts), never whatever PATH finds (review S2); indirected
@@ -424,6 +427,30 @@ prefix_kind() {
   echo foreign
 }
 
+# daemon_get <path> — ONE GET on the daemon's Unix socket, the single place
+# the installer talks to anasd (install.sh and uninstall.sh carry this helper
+# word for word, with jobs_in_flight). Sets DAEMON_GET_BODY and
+# DAEMON_GET_CODE (the HTTP status, empty when curl did not report one) and
+# returns curl's exit status: 0 when it ran, whatever it failed with
+# otherwise. An HTTP error is still a reply (code 500), not a failed read.
+daemon_get() {
+  DAEMON_GET_BODY=""
+  DAEMON_GET_CODE=""
+  local out rc=0
+  out="$("${CURL_BIN}" -s --max-time 5 --unix-socket "${ANASD_SOCKET}" \
+    -w $'\nANAS_HTTP_CODE=%{http_code}' "http://localhost$1" 2>/dev/null)" || rc=$?
+  # curl's -w puts `ANAS_HTTP_CODE=<code>` on the last line. A reply whose last
+  # line is not that marker (a test double that ignores -w, a curl too old for
+  # it) hands back the whole output as the body and NO code: a body that
+  # happens to end in three digits is never read as a status.
+  DAEMON_GET_CODE="${out##*$'\n'}"
+  case "${DAEMON_GET_CODE}" in
+    ANAS_HTTP_CODE=[0-9][0-9][0-9]) DAEMON_GET_CODE="${DAEMON_GET_CODE#ANAS_HTTP_CODE=}"; DAEMON_GET_BODY="${out%$'\n'*}" ;;
+    *) DAEMON_GET_CODE=""; DAEMON_GET_BODY="${out}" ;;
+  esac
+  return "${rc}"
+}
+
 # jobs_in_flight — does the ANAS daemon have jobs in flight? ONE reader of
 # this fact (inst.jobs, operator ruling 2026-11-29); install.sh and
 # uninstall.sh carry this function word for word, the precedent being
@@ -487,13 +514,13 @@ jobs_in_flight() {
 
   # The exit status is kept, not swallowed (the `|| rc=$?` shield, as in
   # port_listening): curl failing is the third answer, not "no jobs".
-  local body rc=0
-  body="$("${CURL_BIN}" -s --max-time 5 --unix-socket "${ANASD_SOCKET}" \
-    'http://localhost/v1/jobs' 2>/dev/null)" || rc=$?
+  local rc=0
+  daemon_get /v1/jobs || rc=$?
   if [ "${rc}" -ne 0 ]; then
     JOBS_IN_FLIGHT_WHY="${CURL_BIN} exited ${rc}"
     return 2
   fi
+  local body="${DAEMON_GET_BODY}"
 
   if ! command -v "${NODE_BIN}" >/dev/null 2>&1; then
     JOBS_IN_FLIGHT_WHY="no ${NODE_BIN} to read the reply with"
@@ -1640,27 +1667,91 @@ install_iscsi_dropin() {
     "${SYSTEMD_DIR}/${ISCSI_DROPIN_DIR}/${ISCSI_DROPIN_FILE}"
 }
 
-# Health check: services active AND the gateway answers on the port. Any HTTP
-# response (even 401/404) means it is up. Returns 0 if healthy.
+# health_check — the new install is healthy only when ALL THREE hold:
+#   (a) both units are active;
+#   (b) the gateway answers HTTP on its port — any code proves the listener
+#       (it cannot prove more without a PVE ticket: /api/health sits behind
+#       the gateway's auth hook, so an unauthenticated probe gets 401 whatever
+#       the daemon does);
+#   (c) anasd answers GET /v1/health on its own socket with HTTP 200 and a
+#       JSON body whose status is "ok".
+# A check that could not run is NOT healthy: it fails, the ERR trap rolls
+# back, and finish_success never deletes the backup. Each failure names the
+# part that failed, prints the last journal lines of the unit concerned, and
+# says how to get out. (b) and (c) wait up to ten tries for a restarting
+# service; SLEEP_BIN keeps that wait out of the tests.
 health_check() {
-  systemctl is-active --quiet anasd || { err "anasd is not active"; journalctl -u anasd -n 20 --no-pager >&2 || true; return 1; }
-  systemctl is-active --quiet anas  || { err "anas is not active";  journalctl -u anas  -n 20 --no-pager >&2 || true; return 1; }
+  # (a) the units.
+  "${SYSTEMCTL_BIN}" is-active --quiet anasd \
+    || { err "health check, units: anasd is not active — check journalctl -u anasd (its last lines follow), fix it, then run this again"; journalctl -u anasd -n 20 --no-pager >&2 || true; return 1; }
+  "${SYSTEMCTL_BIN}" is-active --quiet anas \
+    || { err "health check, units: anas is not active — check journalctl -u anas (its last lines follow), fix it, then run this again"; journalctl -u anas -n 20 --no-pager >&2 || true; return 1; }
 
+  # (b) the gateway's listener. PVE certs -> HTTPS; try https first
+  # (self-signed -> -k), then http.
   local code="" i
   for i in $(seq 1 10); do
-    # PVE certs -> HTTPS; try https first (self-signed -> -k), then http.
-    code="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 "https://127.0.0.1:${HEALTH_PORT}/api/health" 2>/dev/null || true)"
+    code="$("${CURL_BIN}" -sk -o /dev/null -w '%{http_code}' --max-time 5 "https://127.0.0.1:${HEALTH_PORT}/api/health" 2>/dev/null || true)"
     if [ "${code}" = "000" ] || [ -z "${code}" ]; then
-      code="$(curl -s  -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${HEALTH_PORT}/api/health" 2>/dev/null || true)"
+      code="$("${CURL_BIN}" -s  -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${HEALTH_PORT}/api/health" 2>/dev/null || true)"
     fi
     if [ -n "${code}" ] && [ "${code}" != "000" ]; then
       info "gateway responded on :${HEALTH_PORT} (HTTP ${code})"
-      return 0
+      break
     fi
-    sleep 1
+    if [ "${i}" -lt 10 ]; then "${SLEEP_BIN}" 1 || true; fi
   done
-  err "gateway did not answer on :${HEALTH_PORT} (last curl code: ${code:-none})"
-  journalctl -u anas -n 20 --no-pager >&2 || true
+  if [ -z "${code}" ] || [ "${code}" = "000" ]; then
+    err "health check, gateway: the gateway did not answer on :${HEALTH_PORT} — check journalctl -u anas (its last lines follow), fix it, then run this again"
+    journalctl -u anas -n 20 --no-pager >&2 || true
+    return 1
+  fi
+
+  # (c) the daemon itself. Same patience as (b): a restarted daemon needs a
+  # few seconds to bind its socket.
+  local why="" rc=0 parsed="" prc=0
+  for i in $(seq 1 10); do
+    why=""
+    if [ ! -S "${ANASD_SOCKET}" ]; then
+      why="the socket file ${ANASD_SOCKET} is missing"
+    else
+      rc=0
+      daemon_get /v1/health || rc=$?
+      if [ "${rc}" -ne 0 ]; then
+        why="${CURL_BIN} exited ${rc}"
+      elif [ "${DAEMON_GET_CODE}" != "200" ]; then
+        why="GET /v1/health answered HTTP ${DAEMON_GET_CODE:-nothing}"
+      elif ! command -v "${NODE_BIN}" >/dev/null 2>&1; then
+        why="there is no ${NODE_BIN} to read the reply with"
+      else
+        # The parser is a pure function of stdin, as jobs_in_flight's is: the
+        # status string, or exit 3 when the reply is not that JSON. A node
+        # big enough to run a daemon has /usr/bin/node; NODE_BIN is the hook.
+        prc=0
+        parsed="$(printf '%s' "${DAEMON_GET_BODY}" | "${NODE_BIN}" -e '
+let s = "";
+process.stdin.on("data", (d) => { s += d; });
+process.stdin.on("end", () => {
+  let j;
+  try { j = JSON.parse(s); } catch (e) { process.exit(3); }
+  if (!j || typeof j !== "object" || typeof j.status !== "string") process.exit(3);
+  process.stdout.write(j.status);
+});
+' 2>/dev/null)" || prc=$?
+        if [ "${prc}" -ne 0 ]; then
+          why="the reply was not the health JSON"
+        elif [ "${parsed}" != "ok" ]; then
+          why="its status is ${parsed}"
+        else
+          info "anasd answered GET /v1/health on ${ANASD_SOCKET} (status ok)"
+          return 0
+        fi
+      fi
+    fi
+    if [ "${i}" -lt 10 ]; then "${SLEEP_BIN}" 1 || true; fi
+  done
+  err "health check, daemon: anasd is not healthy on ${ANASD_SOCKET} (${why}) — check journalctl -u anasd (its last lines follow), fix it, then run this again"
+  journalctl -u anasd -n 20 --no-pager >&2 || true
   return 1
 }
 

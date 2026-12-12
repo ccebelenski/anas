@@ -684,6 +684,35 @@ printf 'old bytes\n' > "${T27}/.anas-md-event.anas-restore.AbC123"
 ) > "${T27}/out.log" 2>&1
 check "a temp left by a killed earlier rollback is named on start, and kept" "grep -q '${T27}/.anas-md-event.anas-restore.AbC123 was left by an earlier ANAS installation' '${T27}/out.log' && [ -f '${T27}/.anas-md-event.anas-restore.AbC123' ]"
 
+echo "== cr5.hc: a failed daemon health check (c) rolls back and the backup is not deleted =="
+T40="${WORK}/hc-daemon-down"
+new_tree "${T40}"
+mkdir -p "${T40}/opt/anas"
+echo "OLD" > "${T40}/opt/anas/VERSION"
+# The REAL health check runs here (no stub). The gateway answers and the jobs
+# gate sees an idle daemon, but /v1/health answers HTTP 500: part (c) fails.
+# SLEEP_BIN=true keeps the ten tries instant.
+cat > "${T40}/curl-health" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *--unix-socket*)
+    case "$*" in
+      */v1/jobs*) printf '{"data":[]}\nANAS_HTTP_CODE=200\n' ;;
+      *) printf '\nANAS_HTTP_CODE=500\n' ;;
+    esac ;;
+  *) printf '200' ;;
+esac
+EOF
+chmod +x "${T40}/curl-health"
+run_phase1 "${T40}" "enabled" 'CURL_BIN="${t}/curl-health"; SLEEP_BIN=true'
+check "the installer failed (exit 1)" "[ \"\$(cat '${T40}/rc')\" = 1 ]"
+check "the gateway answer came first (part (b) held)" "grep -qF 'gateway responded on :3007 (HTTP 200)' '${T40}/out.log'"
+check "the daemon check failed and named (c) with its HTTP code" "grep -qF 'health check, daemon:' '${T40}/out.log' && grep -qF 'GET /v1/health answered HTTP 500' '${T40}/out.log'"
+check "the rollback ran once" "[ \"\$(grep -c 'rolling back' '${T40}/out.log')\" = 1 ]"
+check "finish_success did not run (no success banner)" "! grep -qF 'to remove: sudo' '${T40}/out.log'"
+check "the backup was not deleted: the previous install is back at the prefix" "[ \"\$(cat '${T40}/opt/anas/VERSION')\" = OLD ]"
+check "no .bak is left because the rollback moved it back, not removed it" "! ls -d '${T40}'/opt/anas.bak.* 2>/dev/null"
+
 echo
 echo "install-rollback: ${PASS} passed, ${FAIL} failed"
 [ "${FAIL}" -eq 0 ]

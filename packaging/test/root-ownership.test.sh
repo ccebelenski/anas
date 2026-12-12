@@ -104,11 +104,23 @@ printf '%s | entries=%s\n' "\$*" "\$n" >> "${WORK}/chown.log"
 exit 0
 EOF
 chmod +x "${FAKEBIN}/systemctl" "${FAKEBIN}/curl" "${FAKEBIN}/udevadm" "${FAKEBIN}/chown"
-# inst.jobs: phase 1 asks the running daemon about its jobs before its first
-# act (a check that could not run refuses). Model the idle daemon: a real
-# (bound, listener-less) socket plus a curl answering the empty job list, via
-# CURL_BIN only — the health check's raw `curl` above stays what it was.
-printf '#!/bin/sh\nprintf '"'"'{"data":[]}\n'"'"'\nexit 0\n' > "${WORK}/curl-jobs"
+# inst.jobs and cr5.hc: phase 1 asks the running daemon about its jobs before
+# its first act, and its health check now asks the daemon's own /v1/health.
+# Model a healthy idle daemon: a real (bound, listener-less) socket plus a
+# curl that answers the empty job list on /v1/jobs, the ok JSON (with curl's
+# -w code line) on /v1/health, and 200 for the gateway probe.
+cat > "${WORK}/curl-jobs" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *--unix-socket*)
+    case "$*" in
+      */v1/health*) printf '{"status":"ok","version":"9.9.9","abandonedCommands":[]}\nANAS_HTTP_CODE=200\n' ;;
+      *) printf '{"data":[]}\nANAS_HTTP_CODE=200\n' ;;
+    esac ;;
+  *) printf '200' ;;
+esac
+exit 0
+EOF
 chmod +x "${WORK}/curl-jobs"
 python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "${WORK}/anasd.sock" \
   || { echo "FATAL: could not create the fake jobs socket" >&2; exit 1; }
