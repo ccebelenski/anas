@@ -8432,6 +8432,24 @@ const FINDING_C = {
   outsideMount: true,
 }
 
+// cr5.rr: a repair job, as the daemon's completed list carries it — its
+// result names the pool, and its outcome is what a reopened findings window
+// must show when it ran after the scrub on display.
+function completedRepairJob(over) {
+  return {
+    id: over.id,
+    status: 'completed',
+    operation: 'ahr.repair',
+    progress: null,
+    createdAt: over.at,
+    createdBy: 'harness',
+    startedAt: over.at,
+    completedAt: over.at,
+    result: over.result,
+    error: null,
+  }
+}
+
 function scrubJob(over) {
   return {
     id: over.id,
@@ -8479,6 +8497,41 @@ const SCRUB_JOBS = {
       at: '2026-09-11T11:00:00.000Z',
       result: { scrubbed: 'ahr0', findings: [FINDING_A] },
       extra: { operation: 'ahr.create' },
+    }),
+    // cr5.rr: a completed REPAIR newer than ahr0's newest scrub — its outcome
+    // is what the reopened findings window must carry, led as the last repair.
+    // One of its files is a path the window does not list (skipped, not an
+    // error); one is FINDING_A (its Repair cell takes the outcome).
+    completedRepairJob({
+      id: 'jr2',
+      at: '2026-09-12T00:00:00.000Z',
+      result: {
+        pool: 'ahr0',
+        blocks: 3,
+        repaired: 1,
+        unrepairable: 1,
+        aboveMd: 0,
+        mappingAbort: 0,
+        notExamined: 1,
+        parityResiduals: [],
+        files: [
+          { path: FINDING_A.path, blocks: [{ block: 300, outcome: 'repaired', reason: 'repaired from parity' }] },
+          {
+            path: '/mnt/anas-ahr/ahr0/not-in-the-window.bin',
+            blocks: [
+              { block: 5, outcome: 'unrepairable', reason: 'no other copy' },
+              { block: 6, outcome: 'not-examined', reasonCode: 'run-stopped', reason: 'a gate refused' },
+            ],
+          },
+        ],
+      },
+    }),
+    // ...and an OLDER repair for the same pool: the newest wins (9 is never
+    // shown).
+    completedRepairJob({
+      id: 'jr0',
+      at: '2026-09-09T00:00:00.000Z',
+      result: { pool: 'ahr0', blocks: 1, repaired: 9, unrepairable: 0, aboveMd: 0, mappingAbort: 0, notExamined: 0, files: [] },
     }),
     // ahr1's last scrub was CLEAN — an empty findings list is not a finding.
     scrubJob({
@@ -8853,6 +8906,12 @@ async function scrubFindingsChecks() {
     /last completed scrub since the daemon started/.test(cell), cell)
   ok('scrubs: the indicator is the door (carries the link class)',
     /anas-scrub-findings-link/.test(cell), cell)
+  // cr5.rr: a repair newer than this scrub is not in its findings any more —
+  // the cell says so after the link, muted, and the scrub's own count stands.
+  ok('cr5.rr: the row cell says a repair ran since the findings',
+    /repair since: 1 repaired, 2 not repaired/.test(cell), cell)
+  ok('cr5.rr: ...with the five-bucket counts as its tooltip',
+    /title="[^"]*1 repaired · 1 unrepairable · 0 above md · 0 not corrupt at the mapped location · 1 not examined \(of 3 4 KiB block\(s\)\)/.test(cell), cell)
   const cleanCell = scrubCell(grid, ahr1)
   ok('scrubs: an AHR row with nothing found keeps the md-keeps-no-record line',
     /md keeps no completion record/.test(cleanCell) && !/anas-scrub-findings-link/.test(cleanCell), cleanCell)
@@ -8903,6 +8962,21 @@ async function scrubFindingsChecks() {
     fGrid.store.getAt(2).get('path'), FINDING_C.path)
   const head = (win.items.getAt(0) || {}).html || ''
   ok('scrubs: the window states reported vs attributed', /3 of 3 reported/.test(head), head)
+
+  // cr5.rr: the newest completed repair (jr2) ran after this scrub, so the
+  // reopened window carries its outcome in the same panel a live run fills —
+  // led with the line that says it is the last repair, not a run in progress.
+  const rrPanel = win.down('#repairResult')
+  ok('cr5.rr: the reopened window shows the repair since the findings',
+    !!rrPanel && rrPanel.hidden === false, rrPanel && rrPanel.hidden)
+  ok('cr5.rr: ...led with the last-repair line, never as a run in progress',
+    !!rrPanel && /^This is the last repair; it ended/.test(String(rrPanel.html)), rrPanel && rrPanel.html)
+  ok('cr5.rr: ...carrying the NEWEST repair\'s counts, not the older one\'s',
+    !!rrPanel && /1 repaired · 1 unrepairable/.test(String(rrPanel.html)) && !/9 repaired/.test(String(rrPanel.html)), rrPanel && rrPanel.html)
+  const repairCol = (fGrid.columns || []).find(c => c.dataIndex === 'outcome')
+  ok('cr5.rr: the listed finding\'s Repair cell takes the repair outcome',
+    !!repairCol && /repaired/.test(String(repairCol.renderer(fGrid.store.getAt(0).get('outcome'), {}, fGrid.store.getAt(0)))))
+  eq('cr5.rr: a repair row for a path the window does not list opens no second row', fGrid.store.getCount(), 3)
 
   // --- Fail-open -------------------------------------------------------------
   const NO_JOBS = { 'GET /scrub': SCRUB_STATES }

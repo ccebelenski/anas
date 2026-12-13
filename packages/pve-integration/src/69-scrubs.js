@@ -321,10 +321,14 @@
 
     // ---- Row shape + renderers ---------------------------------------------
 
-    function scrubRow(state, findingsByPool, parityByPool, poolStates) {
+    function scrubRow(state, findingsByPool, parityByPool, poolStates, repairsByPool) {
         state = state || {};
         var target = state.target || {};
         var kind = target.kind || 'zfs';
+        // The findings entry this row shows (null for ZFS, and for an AHR pool
+        // whose newest scrub was clean). Read ONCE here: the row and the
+        // repair-since test below both ask the same owner for it.
+        var findingsEntry = (kind === 'ahr' && findingsByPool) ? findingsFor(findingsByPool, target.pool) : null;
         return {
             pool: target.pool,
             kind: kind,
@@ -353,7 +357,14 @@
             // that job found something (selfheal.3). Null for ZFS, and null for
             // an AHR pool whose newest scrub was CLEAN — a clean pass displaces
             // an older one's findings — or whose jobs have aged out.
-            findings: (kind === 'ahr' && findingsByPool) ? findingsFor(findingsByPool, target.pool) : null,
+            findings: findingsEntry,
+            // cr5.rr: the pool's newest completed REPAIR when it ended after
+            // the scrub whose findings this row shows — { at, job }, or null.
+            // Its outcome is not in the findings any more, so the cell says so
+            // and the window renders it (the same result panel a live run
+            // fills). A repair older than the findings says nothing about them.
+            repairSince: (kind === 'ahr' && repairsByPool)
+                ? repairSinceEntry(repairsByPool, target.pool, findingsEntry) : null,
             // The per-band record of that same newest scrub (design review
             // 2026-09-14, D1/D8). PARITY mismatches surface even when phase 2
             // attributed no file — that is exactly the parity-only-rot case —
@@ -414,8 +425,15 @@
     // shadow state). So the row says exactly that and never implies a record
     // the system does not keep.
     function jobTime(job) {
-        var t = Date.parse(job.completedAt || job.startedAt || job.createdAt || '');
+        var t = Date.parse(jobEndedIso(job));
         return isFinite(t) ? t : 0;
+    }
+
+    // When a job ended, as the ISO string the daemon sent: the one field
+    // selection both the clock above and the panel's absolute-time formatter
+    // read (a second copy of it would be a second owner of the same fact).
+    function jobEndedIso(job) {
+        return job.completedAt || job.startedAt || job.createdAt || '';
     }
 
     // The pool a scrub job ran on: its result when it has one (completed),
@@ -504,7 +522,7 @@
     function failedEntryOf(job) {
         var err = job.error || {};
         return {
-            at: job.completedAt || job.startedAt || job.createdAt || '',
+            at: jobEndedIso(job),
             message: err.message || err.code || ''
         };
     }
@@ -544,6 +562,34 @@
     // keeps `scrubJobPool` for its own pool attribution; a failed REPAIR has
     // no result and so named no pool here even before this.)
     function latestParityByPool(res) {
+        var newest = newestCompletedByPool(res, function (job) {
+            var rows = null;
+            var pool = null;
+            if (job.operation === 'ahr.scrub') {
+                pool = scrubJobPool(job);
+                rows = job.result ? job.result.parityMismatches : null;
+            } else if (job.operation === 'ahr.repair') {
+                pool = job.result && job.result.pool;
+                rows = job.result ? job.result.parityResiduals : null;
+            } else {
+                return null;
+            }
+            return { pool: pool, value: (rows && rows.length) ? rows : null };
+        });
+        var byPool = {};
+        for (var name in newest) {
+            if (Object.prototype.hasOwnProperty.call(newest, name)) {
+                byPool[name] = { at: newest[name].at, rows: newest[name].value };
+            }
+        }
+        return byPool;
+    }
+
+    // The newest COMPLETED job per pool that a caller's `pick` claims, with a
+    // later job winning a tie. `pick(job)` answers { pool, value } — or null
+    // when the job is not this caller's. One walk, so the newest-wins rule is
+    // written once for every reader of the daemon's completed-job list.
+    function newestCompletedByPool(res, pick) {
         var byPool = {};
         var list = (res && res.data) || [];
         for (var i = 0; i < list.length; i++) {
@@ -551,26 +597,44 @@
             if (job.status !== 'completed') {
                 continue;
             }
-            var rows = null;
-            var pool = null;
-            if (job.operation === 'ahr.scrub') {
-                pool = scrubJobPool(job);
-                rows = job.result.parityMismatches;
-            } else if (job.operation === 'ahr.repair') {
-                pool = job.result && job.result.pool;
-                rows = job.result.parityResiduals;
-            } else {
+            var picked = pick(job);
+            if (!picked || !picked.pool) {
                 continue;
             }
-            if (!pool) {
-                continue;
-            }
-            var prior = byPool[pool];
+            var prior = byPool[picked.pool];
             if (!prior || jobTime(job) >= prior.at) {
-                byPool[pool] = { at: jobTime(job), rows: (rows && rows.length) ? rows : null };
+                byPool[picked.pool] = { at: jobTime(job), job: job, value: picked.value };
             }
         }
         return byPool;
+    }
+
+    // The newest COMPLETED `ahr.repair` per pool, from the same completed-job
+    // list the panel already reads — its result names the pool, and the JOB
+    // rides along because the findings window renders it and the row reads its
+    // counts. A failed or resultless job names no pool and is skipped.
+    function latestRepairByPool(res) {
+        return newestCompletedByPool(res, function (job) {
+            if (job.operation !== 'ahr.repair' || !job.result || !job.result.pool) {
+                return null;
+            }
+            return { pool: job.result.pool, value: job.result };
+        });
+    }
+
+    // The repair whose outcome the findings on screen no longer show: the
+    // pool's newest completed repair, but only when it ENDED after the scrub
+    // whose findings the row (and the window) shows. A repair older than those
+    // findings says nothing about them and is not shown. `entry` is a findings
+    // entry — its `heldFrom` when the shown findings are an earlier scrub's,
+    // else its own `at` — or a bare { at } time carrier.
+    function repairSinceEntry(repairsByPool, pool, entry) {
+        var repair = repairsByPool ? repairsByPool[pool] : null;
+        if (!repair || !entry) {
+            return null;
+        }
+        var scrubAt = entry.heldFrom || entry.at;
+        return (repair.at > scrubAt) ? repair : null;
     }
 
     function parityFor(byPool, pool) {
@@ -902,6 +966,17 @@
                     + '<i class="fa fa-exclamation-triangle" aria-hidden="true" style="margin-right:5px;"></i>'
                     + enc(files + ' ' + (files === 1 ? t('file with checksum errors') : t('files with checksum errors')))
                     + '</span>');
+                // cr5.rr: a repair that ran after this scrub is not in the
+                // findings any more — say what it did, muted, right beside the
+                // link that opens its outcome (the five-bucket line is the
+                // tooltip). The scrub's own count above is untouched: only a
+                // new scrub changes that.
+                var repairSince = rec.get('repairSince');
+                if (repairSince && repairSince.job && repairSince.job.result) {
+                    spans.push('<span style="color:var(--anas-muted,gray);" title="'
+                        + enc(repairCountsText(repairSince.job.result)) + '">'
+                        + enc(t('repair since') + ': ' + repairSinceSummary(repairSince.job.result)) + '</span>');
+                }
             }
             if (parity) {
                 spans.push(paritySpanHtml(parity, findings, unproven));
@@ -1068,17 +1143,24 @@
             };
             var findingsByPool = {};
             var parityByPool = {};
+            var repairsByPool = {};
             try {
                 findingsByPool = latestScrubByPool(jobsRes);
                 parityByPool = latestParityByPool(jobsRes);
+                repairsByPool = latestRepairByPool(jobsRes);
             } catch (eJ) {
                 ANAS.warn('scrub findings read failed: ' + ANAS.errText(eJ));
             }
+            // The findings window is opened from a row (and from a finished
+            // scrub's onComplete) with no jobs list of its own; the derived
+            // map rides the grid so that door reads the same fact this render
+            // did (cr5.rr).
+            scrubGrid.anasRepairsByPool = repairsByPool;
             var poolStates = poolStatesOf(both[3]);
             var list = (res && res.data) || [];
             var rows = [];
             for (var i = 0; i < list.length; i++) {
-                rows.push(scrubRow(list[i], findingsByPool, parityByPool, poolStates));
+                rows.push(scrubRow(list[i], findingsByPool, parityByPool, poolStates, repairsByPool));
             }
             try {
                 scrubGrid.getStore().loadData(rows);
@@ -1574,9 +1656,37 @@
             : t('tick the files to repair. A finding with no live file under the mountpoint cannot be')));
     }
 
+    // The repair result's five buckets in one line — the window's own count
+    // sentence, and the row cell's tooltip. One composer, so the two can never
+    // disagree about what a run did.
+    function repairCountsText(res) {
+        return Number(res.repaired || 0) + ' ' + t('repaired')
+            + ' · ' + Number(res.unrepairable || 0) + ' ' + t('unrepairable')
+            + ' · ' + Number(res.aboveMd || 0) + ' ' + t('above md')
+            + ' · ' + Number(res.mappingAbort || 0) + ' ' + t('not corrupt at the mapped location')
+            + ' · ' + Number(res.notExamined || 0) + ' ' + t('not examined')
+            + ' (' + t('of') + ' ' + Number(res.blocks || 0) + ' ' + t('4 KiB block(s)') + ')';
+    }
+
+    // The row's short note for a repair since the findings: what the run did
+    // to the blocks it touched. "not repaired" is every block the run left in
+    // the other four buckets (unrepairable, above md, not corrupt at the
+    // mapped location, not examined) — one clause, spelled as the operator
+    // reads it; the full five-bucket line is the tooltip.
+    function repairSinceSummary(res) {
+        var repaired = Number(res.repaired || 0);
+        var notRepaired = Number(res.unrepairable || 0) + Number(res.aboveMd || 0)
+            + Number(res.mappingAbort || 0) + Number(res.notExamined || 0);
+        return repaired + ' ' + t('repaired')
+            + (notRepaired > 0 ? ', ' + notRepaired + ' ' + t('not repaired') : '');
+    }
+
     // The job's answer, in the window the request was made from: the three
-    // buckets, and each file's own outcome on its own row.
-    function showRepairResult(win, job) {
+    // buckets, and each file's own outcome on its own row. `leadText` (cr5.rr)
+    // — an optional first line, used when the window reopened onto a repair
+    // that has already finished, so the result never reads as a run in
+    // progress.
+    function showRepairResult(win, job, leadText) {
         var panel = win.down('#repairResult');
         var grid = win.down('#findingsGrid');
         if (!panel) {
@@ -1586,8 +1696,8 @@
         if (!job || job.status !== 'completed' || !job.result) {
             // A repair outruns the poll budget the same way a scrub does. Say
             // where the answer will be rather than inventing one here.
-            panel.update(enc(t('The repair is still running. Its outcome arrives as a PVE notification, '
-                + 'and the files above keep the findings that started it.')));
+            panel.update(enc(t('The repair is still running. PVE sends a notification when it ends, and ANAS then shows '
+                + 'its outcome beside the finding count on the pool\'s row and in this window when you reopen it.')));
             return;
         }
         var res = job.result;
@@ -1646,13 +1756,11 @@
                 store.getAt(idx).set('outcome', fileOutcome(files[i]));
             }
         }
-        var counts = Number(res.repaired || 0) + ' ' + t('repaired')
-            + ' · ' + Number(res.unrepairable || 0) + ' ' + t('unrepairable')
-            + ' · ' + Number(res.aboveMd || 0) + ' ' + t('above md')
-            + ' · ' + Number(res.mappingAbort || 0) + ' ' + t('not corrupt at the mapped location')
-            + ' · ' + Number(res.notExamined || 0) + ' ' + t('not examined')
-            + ' (' + t('of') + ' ' + Number(res.blocks || 0) + ' ' + t('4 KiB block(s)') + ')';
-        var lines = [enc(counts)];
+        var lines = [];
+        if (leadText) {
+            lines.push(enc(leadText));
+        }
+        lines.push(enc(repairCountsText(res)));
         // Each bucket reads its own count (review R9): "restore from backup"
         // rides only the TRUE unrepairable and (cr3.sentences) above md. A
         // mapping-abort block was never corrupt at the mapped location — the
@@ -1973,7 +2081,8 @@
             confirmButtonText: t('Repair'),
             failTitle: t('Repair failed'),
             onSubmitted: function () {
-                ANAS.toast(t('Repair started on') + ' ' + pool);
+                ANAS.toast(t('Repair started on') + ' ' + pool + '. '
+                    + t('When it ends, ANAS shows its outcome in the findings window and beside the finding count on the pool\'s row.'));
                 updateRepairButton(win);
             },
             onComplete: function (job) {
@@ -2015,7 +2124,8 @@
             if (hit === 'parity' && parity) {
                 showParityMismatches(node, rec.get('pool'), parity, !!entry, rec.get('btrfsUnproven'), rec.get('poolState'));
             } else if (hit === 'findings' && entry) {
-                showScrubFindings(node, rec.get('pool'), entry.result, false, rec.get('poolState'));
+                showScrubFindings(node, rec.get('pool'), entry.result, false,
+                    rec.get('poolState'), rec.get('repairSince'));
             }
         } catch (eW) {
             ANAS.warn('scrub findings failed: ' + ANAS.errText(eW));
@@ -2510,7 +2620,7 @@
     // the repairable rows already ticked: the toolbar established what can be
     // repaired, the operator only confirms. The row indicator and the post-Run
     // auto-open leave the rows unticked, as ever.
-    function showScrubFindings(node, pool, result, preselect, poolState) {
+    function showScrubFindings(node, pool, result, preselect, poolState, repairEntry) {
         var findings = (result && result.findings) || [];
         if (!findings.length) {
             return false;
@@ -2635,6 +2745,21 @@
         // cr3.followup: the pool state the row read, for the Repair gate.
         win.anasPoolState = poolState;
         win.show();
+        // cr5.rr: a repair that ran AFTER the scrub whose findings this window
+        // shows is not in those findings any more. Render its outcome in the
+        // same result panel and Repair column a live run fills, led with the
+        // line that says it is the last repair — so a reopened window carries
+        // the answer instead of a dash, and never reads the result as a run in
+        // progress. A repair row for a path this window does not list is
+        // skipped by showRepairResult itself.
+        if (repairEntry && repairEntry.job) {
+            try {
+                showRepairResult(win, repairEntry.job,
+                    t('This is the last repair; it ended') + ' ' + absTime(jobEndedIso(repairEntry.job)) + '.');
+            } catch (eR) {
+                ANAS.warn('repair result failed: ' + ANAS.errText(eR));
+            }
+        }
         if (preselect) {
             try {
                 var fg = win.down('#findingsGrid');
@@ -2707,7 +2832,11 @@
                     return;
                 }
                 try {
-                    showScrubFindings(node, pool, job.result, false, rec.get('poolState'));
+                    // The scrub that just finished is the findings this window
+                    // shows; only a repair that ended after it is that repair
+                    // (the grid holds the last load's completed repairs).
+                    showScrubFindings(node, pool, job.result, false, rec.get('poolState'),
+                        repairSinceEntry(scrubGrid.anasRepairsByPool, pool, { at: jobTime(job) }));
                 } catch (e) {
                     ANAS.warn('scrub findings failed: ' + ANAS.errText(e));
                 }
@@ -2853,7 +2982,8 @@
                                     return;
                                 }
                                 try {
-                                    showScrubFindings(node, rec.get('pool'), entry.result, true, rec.get('poolState'));
+                                    showScrubFindings(node, rec.get('pool'), entry.result, true,
+                                        rec.get('poolState'), rec.get('repairSince'));
                                 } catch (e) {
                                     ANAS.warn('scrub findings failed: ' + ANAS.errText(e));
                                 }
@@ -2908,6 +3038,9 @@
     ANAS.scrubs.fileOutcome = fileOutcome;
     ANAS.scrubs.notExaminedCodes = NOT_EXAMINED_CODES;
     ANAS.scrubs.latestScrubByPool = latestScrubByPool;
+    // cr5.rr: for cr3-followup.harness.mjs — the newest completed repair per
+    // pool, from the same completed-job list the row reads.
+    ANAS.scrubs.latestRepairByPool = latestRepairByPool;
 
     ANAS.views['scrubs'] = {
         itemId: 'anas-scrubs',

@@ -174,6 +174,89 @@ function panelWin(id) {
     ok('(a+) the job order in the list does not matter', !!order.findings && order.btrfsUnproven !== null)
   }
 
+  // ---- (i) the newest completed repair per pool (cr5.rr) ---------------------
+  if (typeof S.latestRepairByPool === 'function') {
+    const repair = (id, at, pool, counts) => ({
+      id, operation: 'ahr.repair', status: 'completed',
+      completedAt: at, createdAt: at,
+      result: pool === null ? null : { pool, blocks: 1, repaired: 1, unrepairable: 0, aboveMd: 0, mappingAbort: 0, notExamined: 0, ...counts },
+    })
+    const NEWEST = repair('r2', '2026-11-14T00:00:00.000Z', 'ahr0', { repaired: 2 })
+    const OLDER = repair('r1', '2026-11-12T00:00:00.000Z', 'ahr0', { repaired: 1 })
+    const byPool = S.latestRepairByPool({ data: [OLDER, NEWEST] })
+    ok('(i) the newest completed repair wins, whatever its position in the list',
+      !!byPool.ahr0 && byPool.ahr0.job.id === 'r2' && byPool.ahr0.value.repaired === 2, JSON.stringify(byPool.ahr0))
+    ok('(i) ...and its entry carries the job time the panel compares',
+      !!byPool.ahr0 && byPool.ahr0.at === Date.parse('2026-11-14T00:00:00.000Z'))
+    const failed = S.latestRepairByPool({ data: [{ ...NEWEST, id: 'rf', status: 'failed' }] })
+    ok('(i) a failed repair names no pool', !failed.ahr0, JSON.stringify(failed))
+    const resultless = S.latestRepairByPool({ data: [repair('rx', '2026-11-14T00:00:00.000Z', null)] })
+    ok('(i) a resultless repair names no pool', !resultless.ahr0, JSON.stringify(resultless))
+    const scrubs = S.latestRepairByPool({ data: [{ id: 's1', operation: 'ahr.scrub', status: 'completed', completedAt: '2026-11-14T00:00:00.000Z', result: { scrubbed: 'ahr0', repaired: 9 } }] })
+    ok('(i) a scrub is not a repair', !scrubs.ahr0, JSON.stringify(scrubs))
+  }
+
+  // ---- (j) the last repair leads the result it already produced (cr5.rr) -----
+  if (typeof S.showRepairResult === 'function') {
+    const panel = { html: '', setHidden() {}, update(h) { panel.html = h } }
+    const win = { down: q => (q === '#repairResult' ? panel : null) }
+    S.showRepairResult(win, { status: 'completed', result: { pool: 'ahr0', blocks: 3, repaired: 1, unrepairable: 1, aboveMd: 0, mappingAbort: 0, notExamined: 1, files: [] } },
+      'This is the last repair; it ended 2026-11-11 00:00.')
+    ok('(j) a reopened result leads with "This is the last repair"', /^This is the last repair; it ended/.test(panel.html), panel.html)
+    ok('(j) ...and the five-bucket counts follow on the next line',
+      /<br>1 repaired · 1 unrepairable · 0 above md · 0 not corrupt at the mapped location · 1 not examined \(of 3 4 KiB block\(s\)\)/.test(panel.html), panel.html)
+
+    // A repair row for a path this window does not list is skipped, not an error.
+    let threw = null
+    const grid = { getStore: () => ({ findExact: () => -1, getAt: () => ({ set() {} }) }) }
+    const win2 = { down: q => (q === '#repairResult' ? panel : (q === '#findingsGrid' ? grid : null)) }
+    try {
+      S.showRepairResult(win2, { status: 'completed', result: { pool: 'ahr0', blocks: 1, repaired: 1, unrepairable: 0, aboveMd: 0, mappingAbort: 0, notExamined: 0,
+        files: [{ path: '/mnt/anas-ahr/ahr0/not-listed.bin', blocks: [{ block: 1, outcome: 'repaired', reason: 'repaired' }] }] } })
+    } catch (e) { threw = e }
+    ok('(j) a result naming a path the window does not list does not throw', threw === null, threw && String(threw))
+  }
+
+  // ---- (k) the row says a repair since the findings (cr5.rr) -----------------
+  if (typeof S.latestRepairByPool === 'function' && typeof S.scrubRow === 'function') {
+    const finding = { path: '/mnt/anas-ahr/ahr0/@data/f', inode: 7, badBlocks: [3] }
+    const scrubAt = '2026-11-10T00:00:00.000Z'
+    const findings = { ahr0: { at: Date.parse(scrubAt), result: { scrubbed: 'ahr0', findings: [finding] } } }
+    const repairJob = (at, counts) => ({
+      id: 'rp', operation: 'ahr.repair', status: 'completed', completedAt: at, createdAt: at,
+      result: { pool: 'ahr0', blocks: 3, repaired: 1, unrepairable: 1, aboveMd: 0, mappingAbort: 0, notExamined: 1, files: [], ...counts },
+    })
+    const rowOf = (repairs, entry) => S.scrubRow(ahrState({}), entry || findings, {}, healthy,
+      repairs ? S.latestRepairByPool({ data: repairs }) : null)
+    const cellOf = row => S.renderLastScrub(null, {}, rec(row))
+
+    const rowNewer = rowOf([repairJob('2026-11-11T00:00:00.000Z', {})])
+    ok('(k) a repair newer than the shown scrub rides the row', !!rowNewer.repairSince)
+    const cellNewer = cellOf(rowNewer)
+    ok('(k) the findings cell appends the repair since, muted',
+      /repair since: 1 repaired, 2 not repaired/.test(cellNewer) && /var\(--anas-muted/.test(cellNewer), cellNewer)
+    ok('(k) ...with the five-bucket counts as its tooltip',
+      /1 repaired · 1 unrepairable · 0 above md · 0 not corrupt at the mapped location · 1 not examined \(of 3 4 KiB block\(s\)\)/.test(cellNewer), cellNewer)
+    ok('(k) the scrub\'s own finding count stays as it was', /1 file with checksum errors/.test(cellNewer), cellNewer)
+
+    // All repaired: the "not repaired" clause drops.
+    const rowAll = rowOf([repairJob('2026-11-11T00:00:00.000Z', { repaired: 2, unrepairable: 0, notExamined: 0 })])
+    ok('(k) an all-repaired run says only "2 repaired"', /repair since: 2 repaired(?!,)/.test(cellOf(rowAll)), cellOf(rowAll))
+
+    // Older than the findings: says nothing.
+    const rowOlder = rowOf([repairJob('2026-11-09T00:00:00.000Z', {})])
+    ok('(k) a repair older than the findings is not shown', rowOlder.repairSince === null && !/repair since/.test(cellOf(rowOlder)), cellOf(rowOlder))
+
+    // Held findings: the time compared is the scrub that named them (heldFrom).
+    const held = { ahr0: { at: Date.parse('2026-11-12T00:00:00.000Z'), heldFrom: Date.parse(scrubAt), result: { scrubbed: 'ahr0', findings: [finding] } } }
+    ok('(k) held findings are compared against the scrub that named them',
+      !!rowOf([repairJob('2026-11-11T00:00:00.000Z', {})], held).repairSince)
+
+    // No repairs at all: the cell is exactly what it was.
+    ok('(k) a pool with no repair keeps the findings cell as it was',
+      !/repair since/.test(cellOf(rowOf(null))), cellOf(rowOf(null)))
+  }
+
   // ---- (a)/(f) the band verbs are dark on an unproven pass -------------------
   if (typeof S.updateParityButton === 'function') {
     const bandWin = (extra, level) => {
