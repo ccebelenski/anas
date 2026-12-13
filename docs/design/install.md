@@ -24,7 +24,7 @@ sudo systemctl enable --now anasd anas
 ```ini
 [Unit]
 Description=ANAS Daemon
-After=network.target pve-cluster.service
+After=network.target pve-cluster.service rtslib-fb-targetctl.service
 
 [Service]
 Type=simple

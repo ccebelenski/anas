@@ -37,18 +37,36 @@ export function namedLun(h: { lunIndex: number, targetIqn: string, backstoreName
  * (GT-23: device back, then a restart of the restore service restores the
  * whole saved configuration with the serial intact); it drops every session
  * on the node, hence the maintenance window.
+ *
+ * cr5.dl: `exitNamed` is for a message that already carries
+ * `eraseRecordSentence` for its own holes; the save it names erases these
+ * records too, and one message names that exit once.
  */
-export function foreignHolesSentence(holes: Pick<IscsiMissingLun, 'targetIqn' | 'lunIndex' | 'backstoreName' | 'backingPath'>[]): string {
+export function foreignHolesSentence(holes: Pick<IscsiMissingLun, 'targetIqn' | 'lunIndex' | 'backstoreName' | 'backingPath'>[], opts: { exitNamed?: boolean } = {}): string {
   const named = holes.map(namedLun).join('; ')
   const one = holes.length === 1
+  const exit = opts.exitNamed === true
+    ? ''
+    : ` If ${one ? 'its device is' : 'a device is'} gone for good, the way out is your own `
+      + `'targetcli saveconfig', which writes the live configuration over the saved one and so ERASES ${one ? 'that LUN\'s' : 'those LUNs\''} `
+      + `record — a deliberate act, and not one ANAS takes.`
   return `${named} ${one ? 'is' : 'are'} missing from ${one ? 'a target' : 'targets'} ANAS does not manage. ANAS never `
     + `writes to a target it does not own, so Repair leaves ${one ? 'it' : 'them'} alone. Restore ${one ? 'it' : 'them'} by hand: `
     + `bring the backing device back, then run 'systemctl restart rtslib-fb-targetctl' in a maintenance window — it `
     + `restores the whole saved configuration with the same serials, and drops every iSCSI session on this node while it `
     + `does. Until then this node stays degraded and ANAS makes no iSCSI change: any save would erase ${one ? 'that LUN' : 'those LUNs'} `
-    + `from /etc/rtslib-fb-target/saveconfig.json. If ${one ? 'its device is' : 'a device is'} gone for good, the way out is your own `
-    + `'targetcli saveconfig', which writes the live configuration over the saved one and so ERASES ${one ? 'that LUN\'s' : 'those LUNs\''} `
-    + `record — a deliberate act, and not one ANAS takes.`
+    + `from /etc/rtslib-fb-target/saveconfig.json.${exit}`
+}
+
+/**
+ * cr5.dl: the one sentence that names the way out for a missing LUN that is
+ * not coming back. ANAS never erases a saved LUN's record, and a refusal that
+ * only says "bring the storage back" leaves the operator with no exit when
+ * the storage is gone. `when` is the condition, in the caller's own words.
+ */
+export function eraseRecordSentence(when: string): string {
+  return `${when}, the way out is your own 'targetcli saveconfig': it writes the live configuration over the saved one, `
+    + `which erases the record of every missing LUN on this node. ANAS does not take that step.`
 }
 
 /** The hole's own TPG of a built target (cr3, ISCSI-H2: never the first by default). */

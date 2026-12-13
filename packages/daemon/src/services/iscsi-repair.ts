@@ -52,7 +52,7 @@ import type { IscsiHealth, IscsiHoleRepair, IscsiTargetDetail } from '@anas/shar
 import type { IscsiMutateOptions, IscsiRefusal } from './iscsi-mutate.js'
 import type { IscsiBackstoreAttributes } from './iscsi-rules.js'
 import type { IscsiReadContext } from './iscsi.js'
-import { foreignHolesSentence, holeReplayRecord } from './iscsi-hole.js'
+import { eraseRecordSentence, foreignHolesSentence, holeReplayRecord } from './iscsi-hole.js'
 import { grantLunsToAcl, runTargetcli, saveIscsiConfig } from './iscsi-mutate.js'
 import { attributeTokens, backstorePath, tpgPath } from './iscsi-rules.js'
 import { clearMarkCommand, isFileMark, unreadableMarkWay } from './restore-mark.js'
@@ -141,12 +141,17 @@ function stubClause(stubs: number): string {
  * and restore the image as a new LUN; for an unreadable mark or a running
  * restore, wait. '' when there are none.
  */
+/** The marked holes whose sentence names the by-hand save as a way out. */
+function settledMarks(marked: IscsiRepairItem[]): IscsiRepairItem[] {
+  return marked.filter(b => b.verdict!.restoreMark === 'interrupted' || b.verdict!.restoreMark === 'unverified')
+}
+
 function restoreMarkClause(marked: IscsiRepairItem[]): string {
   if (marked.length === 0)
     return ''
   const named = marked.map(b => `LUN ${b.lunIndex} of ${b.targetIqn} (backstore '${b.backstoreName}', ${b.backingPath}): ${b.verdict!.detail}`).join('; ')
   const ways: string[] = []
-  const settled = marked.filter(b => b.verdict!.restoreMark === 'interrupted' || b.verdict!.restoreMark === 'unverified')
+  const settled = settledMarks(marked)
   if (settled.length > 0) {
     // cr3.lunrestore.filemark: the mark is on the volume, or on the image
     // file itself; review S3: or there is none, and a restore job's record
@@ -193,11 +198,14 @@ export function assertRepairable(plan: IscsiRepairPlan): IscsiRefusal | null {
     // cr3 review 2: holes of a target ANAS will not write to, named with that
     // target's own refusal.
     const handsOff = plan.blocked.filter(b => b.verdict?.state === 'target-hands-off')
-    const foreignClause = (foreign.length > 0 ? ` ${foreignHolesSentence(foreign)}` : '')
+    // cr5.dl: one message names the by-hand save once. `exitNamed` is true
+    // where the message's own sentence, or the restore-mark clause, names it.
+    const foreignClauseOf = (exitNamed: boolean) => (foreign.length > 0 ? ` ${foreignHolesSentence(foreign, { exitNamed })}` : '')
       + (handsOff.length > 0
         ? ` ${handsOff.map(b => `LUN ${b.lunIndex} of ${b.targetIqn}`).join(', ')} ${handsOff.length === 1 ? 'is' : 'are'} not repaired: `
         + `${[...new Set(handsOff.map(b => b.verdict!.detail))].join(' ')}`
         : '')
+    const foreignClause = foreignClauseOf(false)
     const own = plan.blocked.filter(b => b.verdict?.state !== 'foreign-target' && b.verdict?.state !== 'target-hands-off')
     // cr3.lunrestore (review2 E): holes held back by a restore mark are their
     // own kind — a modelled state on the item, never a sentence match — with
@@ -272,12 +280,14 @@ export function assertRepairable(plan: IscsiRepairPlan): IscsiRefusal | null {
       .map(b => `LUN ${b.lunIndex} of ${b.targetIqn} (backstore '${b.backstoreName}', ${b.backingPath}${b.verdict?.state === 'placeholder' ? ' — a placeholder, not the image' : ''})`)
       .join('; ')
     const stubs = absent.filter(b => b.verdict?.state === 'placeholder').length
+    // The restore-mark clause names the same save, with what it does to the mark.
+    const markExit = settledMarks(marked).length > 0
     return {
       reason: 'backing-absent',
       message: `None of the missing LUNs can be repaired yet — their backing objects are still not on `
         + `this node: ${named}. Bring the storage back first (import the pool, restore the image, mount `
         + `the filesystem) and run Repair again. Recreating a backstore over an absent device is what `
-        + `produced the hole.${stubs > 0 ? stubClause(stubs) : ''}${incompleteClause}${markedClause}${foreignClause}`,
+        + `produced the hole.${markExit ? '' : ` ${eraseRecordSentence('If the storage is gone for good')}`}${stubs > 0 ? stubClause(stubs) : ''}${incompleteClause}${markedClause}${foreignClauseOf(true)}`,
     }
   }
   return null

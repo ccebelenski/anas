@@ -36,7 +36,7 @@ import { MockExecutor } from '../../executor/mock.js'
 import { materializeConfigfsManifest } from '../../fixtures/configfs-manifest.js'
 import { parseLioSaveconfig } from '../../parsers/lio-saveconfig.js'
 import { computeIscsiHealth } from '../iscsi-health.js'
-import { TARGETCLI } from '../iscsi-mutate.js'
+import { assertSaveable, TARGETCLI } from '../iscsi-mutate.js'
 import { assertRepairable, planIscsiRepair, repairIscsiHoles } from '../iscsi-repair.js'
 import { buildIscsiTargets, readIscsiContext } from '../iscsi.js'
 import { holeIoFor } from './lio-model.js'
@@ -188,6 +188,58 @@ describe('assertRepairable — the guiding 409', () => {
       assert.match(refusal!.message, /\/dev\/zvol\/gtiscsi\/vol1/)
       // …and says what to do about it.
       assert.match(refusal!.message, /import the pool, restore the image/)
+      // cr5.dl: and names the way out when the storage is not coming back.
+      assert.match(refusal!.message, /If the storage is gone for good, the way out is your own 'targetcli saveconfig': .* erases the record of every missing LUN on this node\. ANAS does not take that step\./)
+    }
+    finally {
+      await rm(s.dir, { recursive: true, force: true })
+    }
+  })
+
+  it('cr5.dl: a message names the by-hand save once, whatever holes stand beside the absent one', async () => {
+    const s = await holeState()
+    try {
+      // A saved-only LUN of a foreign target beside the ANAS hole.
+      const clone = <T>(x: T): T => structuredClone(x)
+      const foreignIqn = 'iqn.2026-08.example.foreign:target9'
+      const foreignTarget = clone(s.ctx.persisted!.targets[0])
+      foreignTarget.iqn = foreignIqn
+      foreignTarget.tpgs[0].luns = [{ ...foreignTarget.tpgs[0].luns[0], index: 3, storageObject: '/backstores/block/foreign_gone', backstoreName: 'foreign_gone' }]
+      s.ctx.persisted!.targets.push(foreignTarget)
+      const store = clone(s.ctx.persisted!.storageObjects[0])
+      store.name = 'foreign_gone'
+      store.dev = '/dev/zvol/tank/foreign-gone'
+      s.ctx.persisted!.storageObjects.push(store)
+      const targets = await buildIscsiTargets(s.ctx)
+      const health = computeIscsiHealth(s.ctx, targets, { holeIo: holeIoFor(s.ctx, targets) })
+      const exits = (m: string) => m.split('\'targetcli saveconfig\'').length - 1 - (m.includes('Every mutation ends in \'targetcli saveconfig\'') ? 1 : 0)
+
+      const saveable = assertSaveable(s.ctx, targets)!
+      assert.equal(saveable.reason, 'degraded-restore')
+      assert.match(saveable.message, /Besides: .*foreign:target9/)
+      assert.equal(exits(saveable.message), 1, saveable.message)
+      assert.match(saveable.message, /erases the record of every missing LUN on this node/)
+
+      const plan = planIscsiRepair(s.ctx, health, targets)
+      const repair = assertRepairable(plan)!
+      assert.equal(repair.reason, 'backing-absent')
+      assert.match(repair.message, /foreign:target9 \(backstore 'foreign_gone', \/dev\/zvol\/tank\/foreign-gone\)/)
+      assert.equal(exits(repair.message), 1, repair.message)
+      assert.match(repair.message, /erases the record of every missing LUN on this node/)
+
+      // A restore-marked hole beside the absent one: its clause names the
+      // save, with what the save does to the mark, and it alone does.
+      const absent = plan.blocked.find(b => b.verdict?.state === 'backing-absent')!
+      const marked: IscsiRepairItem = { ...absent, lunIndex: 2, backstoreName: 'held', verdict: {
+        state: 'restore-mark',
+        detail: 'a whole-image restore onto tank/gone did not finish, so it holds a partial image',
+        restoreMark: 'interrupted',
+        markOn: 'tank/gone',
+      } }
+      const both = assertRepairable({ repairable: [], blocked: [absent, marked] })!
+      assert.equal(both.reason, 'backing-absent')
+      assert.equal(exits(both.message), 1, both.message)
+      assert.match(both.message, /together with every other missing LUN; the volume keeps its mark/)
     }
     finally {
       await rm(s.dir, { recursive: true, force: true })

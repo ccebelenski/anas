@@ -61,7 +61,7 @@ import { readPoolGuid } from '../safety/stable-id.js'
 import { ahrPoolHolding, readAhrPools, readAhrTopology } from './ahr-topology.js'
 import { CONFIGFS_TARGET_ROOT, describeLunHolder, describeUnmappedHolder, readMappedLuns } from './iscsi-configfs.js'
 import { computeIscsiHealth, unmappedLiveBackstores } from './iscsi-health.js'
-import { foreignHolesSentence, namedLun } from './iscsi-hole.js'
+import { eraseRecordSentence, foreignHolesSentence, namedLun } from './iscsi-hole.js'
 import { classifyBacking, ownershipFromInputs } from './iscsi-ownership.js'
 import {
   aclNamesRefusal,
@@ -521,7 +521,8 @@ export function assertSaveable(ctx: IscsiReadContext, targets: IscsiTargetDetail
         + `because the filesystem was not mounted: ${stubs}. ANAS takes such a LUN offline and leaves the saved `
         + `record intact so Repair can put it back, and refuses every other mutation meanwhile — a `
         + `'targetcli saveconfig' now would write the loss into /etc/rtslib-fb-target/saveconfig.json `
-        + `permanently. Mount the filesystem, then use Repair.`,
+        + `permanently. Use Repair on the iSCSI screen first: it takes the placeholder offline and keeps the saved record. `
+        + `Then mount the filesystem and use Repair again.`,
     }
   }
 
@@ -564,7 +565,7 @@ export function assertSaveable(ctx: IscsiReadContext, targets: IscsiTargetDetail
     }
   }
   const missing = ownHoles.map(namedLun).join('; ')
-  const foreignClause = foreignHoles.length > 0 ? ` Besides: ${foreignHolesSentence(foreignHoles)}` : ''
+  const foreignClause = foreignHoles.length > 0 ? ` Besides: ${foreignHolesSentence(foreignHoles, { exitNamed: true })}` : ''
   return {
     reason: 'degraded-restore',
     message: `The live iSCSI configuration is an INCOMPLETE restore — the saved configuration has `
@@ -575,7 +576,8 @@ export function assertSaveable(ctx: IscsiReadContext, targets: IscsiTargetDetail
       // the whole live tree and drops every session on the node first
       // (services/iscsi-repair.ts, and ANAS never issues it).
       + `/etc/rtslib-fb-target/saveconfig.json permanently. Bring the backing storage back (import the pool, `
-      + `restore the image), then use Repair on the iSCSI screen, and retry.${foreignClause}${handsOffClause}${byHandClause}`,
+      + `restore the image), then use Repair on the iSCSI screen, and retry. `
+      + `${eraseRecordSentence('If the storage is gone for good')}${foreignClause}${handsOffClause}${byHandClause}`,
   }
 }
 

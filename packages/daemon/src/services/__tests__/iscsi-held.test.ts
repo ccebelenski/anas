@@ -282,6 +282,7 @@ describe('heldByLunRefusal — the guiding 409 body', () => {
     + 'this LUN is in the saved iSCSI configuration and missing from the live one, and it holds this object until the LUN is put back. '
     + 'The restore at boot replays the saved configuration, so the LUN returns with this object as its disk. '
     + 'Put the LUN back first: use Repair on the iSCSI screen, and where Repair does not restore it, restore it by hand with targetcli. '
+    + "If the LUN is not coming back, the way out is your own 'targetcli saveconfig': it writes the live configuration over the saved one, which erases the record of every missing LUN on this node. ANAS does not take that step. "
     + 'This refusal has no confirm bypass.')
   })
 

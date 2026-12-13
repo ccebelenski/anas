@@ -2957,7 +2957,8 @@ describe('the iSCSI mutation routes — every gate before the job', () => {
           + `1 LUN the kernel does not: LUN 1 of ${ANAS_IQN} (backstore 'ghost', ${HOLE_PATH}). `
           + `Every mutation ends in 'targetcli saveconfig', and saving now would write the hole into `
           + `/etc/rtslib-fb-target/saveconfig.json permanently. Bring the backing storage back (import the pool, `
-          + `restore the image), then use Repair on the iSCSI screen, and retry.`,
+          + `restore the image), then use Repair on the iSCSI screen, and retry. `
+          + `If the storage is gone for good, the way out is your own 'targetcli saveconfig': it writes the live configuration over the saved one, which erases the record of every missing LUN on this node. ANAS does not take that step.`,
       })
     })
 

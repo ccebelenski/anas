@@ -333,6 +333,8 @@ describe('F1 — only an ANAS-owned stub degrades the node and gates ANAS mutati
     assert.equal(refusal!.reason, 'stub-backing')
     assert.match(refusal!.message, /PLACEHOLDER/)
     assert.match(refusal!.message, /ANAS takes such a LUN offline/)
+    // cr5.dl: Repair first, then mount; mounting first hides the placeholder.
+    assert.match(refusal!.message, /Use Repair on the iSCSI screen first: .* Then mount the filesystem and use Repair again\.$/)
   })
 
   it('a FOREIGN stub is reported but does NOT degrade the node, and mutations flow', async () => {

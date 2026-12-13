@@ -40,6 +40,7 @@ import type { CommandExecutor } from '../executor/types.js'
 import type { Advisory } from '../safety/guard.js'
 import type { IscsiPaths } from './iscsi.js'
 import { configPathKey } from '@anas/shared'
+import { eraseRecordSentence } from './iscsi-hole.js'
 import { iscsiClaims, readIscsiState } from './iscsi-mutate.js'
 import { liveUnreadablePaths, targetTpgs } from './iscsi.js'
 
@@ -412,6 +413,7 @@ export function heldByLunRefusal(
       message: `${action} ${what} is refused: it is ${held.detail}. `
         + `The restore at boot replays the saved configuration, so the LUN returns with this object as its disk. `
         + `Put the LUN back first: use Repair on the iSCSI screen, and where Repair does not restore it, restore it by hand with targetcli. `
+        + `${eraseRecordSentence('If the LUN is not coming back')} `
         + `This refusal has no confirm bypass.`,
       heldByLun: held,
     }
