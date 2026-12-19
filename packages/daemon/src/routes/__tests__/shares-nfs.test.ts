@@ -418,7 +418,9 @@ describe('nfs export routes', () => {
       const job = await waitForJob(server!, (res.json() as JobAccepted).job.id)
       assert.equal(job.status, 'failed')
       assert.equal(job.error?.code, 'JOB_FAILED')
-      assert.equal(job.error?.message, `EISDIR: illegal operation on a directory, read '${exportsPath}'`)
+      // Node's own text: newer Node releases (22.23 and later, 24) leave the path out of it.
+      const own = 'EISDIR: illegal operation on a directory, read'
+      assert.ok(job.error?.message === own || job.error?.message === `${own} '${exportsPath}'`, job.error?.message)
     })
 
     // After the write the reload is inside the restore branch: a reload that
