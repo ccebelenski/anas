@@ -45,7 +45,9 @@ every node.
 ### Pools
 
 - **ZFS pools** — create/import/export/destroy, scrub, topology view with
-  per-bay disk health, device errors and properties. A drag-to-build vdev
+  per-bay disk health, device errors and properties. Recovery from the panel:
+  the list of files ZFS reports as damaged, clear errors, bring a disk back
+  online, and detach a failed mirror leg or settle a hot spare. A drag-to-build vdev
   composer shows capacity and redundancy as you go, and a rules-based advisor
   warns about layouts with no redundancy or wasted space before you build them.
   Special/dedup vdevs and RAIDZ expansion are supported. PVE-owned pools are
@@ -60,7 +62,9 @@ every node.
   stays mounted, with a layout preview that names what each combination yields
   and what stays locked until a matching disk arrives. Expansion is a resumable
   multi-layer job; power loss mid-reshape is survivable. **Hot spares** are
-  full-coverage — sliced into every band so md owns failover.
+  full-coverage — sliced into every band so md owns failover. A pool that
+  came up unmounted or unassembled is brought online from the panel; ANAS
+  never force-assembles an array.
 - **AHR self-heal** — a scrub attributes a checksum error to the exact member
   holding the bad copy, and a repair job rebuilds it from the good copies
   while the pool keeps serving; a mirror that has drifted between copies is
@@ -243,7 +247,8 @@ sudo ./install.sh              # add --install-deps on a fresh node
 The installer preflights the node without touching it, then performs a
 transactional install (dependencies → backup → install → health check → PVE UI
 integration) that rolls itself back completely on any failure. Re-running it is
-the upgrade path. ANAS is served through pveproxy on `:8006` under `/anas`, so
+the upgrade path. It refuses while ANAS jobs are running or waiting, because
+restarting the daemon ends them; `--interrupt-jobs` goes ahead anyway. ANAS is served through pveproxy on `:8006` under `/anas`, so
 there is no separate origin and **no extra certificate to accept** — if the
 Proxmox web UI loads, ANAS does. See [`packaging/README.md`](packaging/README.md)
 for flags and uninstall.

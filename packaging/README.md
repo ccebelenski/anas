@@ -84,6 +84,7 @@ separate app.
 | `--yes`, `-y` | Non-interactive (assume yes). |
 | `--prefix DIR` | Install location (default `/opt/anas`). Units are rewritten to match. |
 | `--force` | Skip the ZFS ≥ 2.2 gate (ANAS needs `zpool -j` JSON output). |
+| `--interrupt-jobs` | Go ahead while ANAS jobs are running or waiting. Without it the installer refuses and names each job: restarting the daemon ends a running job where it is and drops a waiting one. Not implied by `--yes` or `--force`. |
 
 ### What install.sh does
 
@@ -102,7 +103,9 @@ separate app.
    unmodified). This step runs on upgrades too, so an existing node picks up a
    dependency added by a newer ANAS release.
 2. **Transactional install:** back up any existing `/opt/anas`, copy the app,
-   install + enable + start the units, **health-check** the gateway, then run the
+   install + enable + start the units, **health-check** the install (both units
+   active, the gateway answering on its port, the daemon answering its own
+   health endpoint), then run the
    PVE UI injection. Any failure triggers a rollback that reverses every completed
    step and restores the previous install — leaving the node unchanged.
 3. Idempotent: re-running is a clean in-place upgrade (never a duplicate unit or
@@ -114,7 +117,8 @@ separate app.
 sudo ./uninstall.sh          # or: sudo /opt/anas/../uninstall.sh --prefix /opt/anas
 ```
 
-Stops/disables the services, reverts the PVE UI integration (restoring the
+Refuses while ANAS jobs are running or waiting, naming each one;
+`--interrupt-jobs` goes ahead anyway. Stops/disables the services, reverts the PVE UI integration (restoring the
 pristine `index.html.tpl`), removes the unit files and the iSCSI ordering
 drop-in, and deletes the prefix.
 
